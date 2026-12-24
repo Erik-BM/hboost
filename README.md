@@ -45,6 +45,8 @@ pip install .
   `rolling_origin_splits` does the same for cross-validation.
 - **Levels can move.** `baseline="last"`, `"mean"` or `("seasonal", s)` makes the trees learn the
   deviation from a simple forecast, since trees alone cannot extrapolate.
+- **Targets can be transformed.** `transform=(function, inverse)` trains on any rising function of the
+  target and turns the forecast back.
 
 ## Choosing a strategy
 
@@ -110,6 +112,31 @@ model.fit(w.X[:-30], w.y[:-30], X_future=w.X_future[:-30])
 Quantiles, baselines and monotonic constraints do not carry over from the levels to their sum, so
 `Thief` refuses them.
 
+### Transforming the target
+
+Pass any function that rises with its input, and its inverse:
+
+```python
+slog = lambda x: np.sign(x) * np.log1p(np.abs(x))    # a logarithm that also takes negative prices
+sexp = lambda x: np.sign(x) * np.expm1(np.abs(x))
+
+HBoost(strategy="step", objective="l1", transform=(slog, sexp), baseline="last")
+```
+
+The function applies to the target and to its history in `X`, before `baseline` and `normalize`.
+`target_features` says which features hold that history (default: the first ones); `[]` leaves `X` alone.
+`fit` checks on the training targets that the function rises, has a finite value everywhere, and that the
+inverse undoes it. `Thief` and `Super` transform once, before they split the day.
+
+The loss is that of the transformed target. With L1 and quantiles the forecast stays a median or
+quantile of the original target. With L2 it is no longer the mean: a logarithm makes it lower. A JSON file cannot
+hold functions, so pass them again: `HBoost.load(path, transform=(slog, sexp))`. Pickling needs named functions
+instead of lambdas.
+
+Try it on your own data first. An exponential inverse blows up small errors: on German prices, which can be
+negative, the signed logarithm with normalising and the L2 loss forecast -1,212 euros per MWh for an hour that
+cost -30.
+
 ### Normalising windows
 
 When the level and spread of a series drift, put every window on a common scale:
@@ -127,6 +154,26 @@ original units. `Thief` normalises once, before it splits the day.
 
 It does not work with the Huber loss or with `monotone` (`monotone_future` is fine), and overlapping
 windows are no longer stored once, so many of them need more memory.
+
+### Everything at once
+
+`Super` combines the settings that lowered the error in the benchmark below: linear leaves, two `Thief` models,
+one normalised by the mean and one by the median, and an extra input, the combination of the known series that
+follows the target best in a linear fit, such as load minus a share of the wind. The forecast is the average.
+
+```python
+from hboost import HBoost, Super
+
+model = Super(
+    HBoost(strategy="step", seasonal_lags=[24, 168], early_stopping_rounds=30, normalize_future={0: 1}),
+    blocks=[8 <= hour < 20 for hour in range(24)],
+)
+model.fit(w.X[:-30], w.y[:-30], X_future=w.X_future[:-30])
+final = Super(model.model, model.blocks, rounds=model.rounds_)   # to train again on all windows
+```
+
+`normalize_future` names the known series and their own past; the combination needs at least two. It trains eight
+models, so it takes about ten times as long as one `HBoost`. The limits of `Thief` and `normalize` apply.
 
 ## Also supported
 
@@ -167,16 +214,17 @@ year favours them too. Early test results prompted a look at hBoost's
 weaknesses, although the resulting fixes were diagnosed on earlier years only.
 
 Speed on the German market: 1,456 training days, up to 32 leaves, L2 loss, 300 rounds with one row per
-(day, hour) and 100 rounds with one row per day. Prediction covers 364 days. Each time is the better
-of two runs, taken in turn on a 10-core machine.
+(day, hour) and 100 rounds with one row per day. Prediction covers 364 days. Each time is the best
+of two to four runs, taken in turn on a 10-core machine.
 
 | Layout | Model | Train, 1 thread | Train, 4 threads | Predict, 1 thread | Predict, 4 threads |
 |---|---|---|---|---|---|
-| one row per (day, hour) | hBoost `step` | **7.4 s** | **2.8 s** | 48 ms | 13 ms |
-| | hBoost `Thief`, normalised by the mean | 31.2 s | 10.8 s | 122 ms | 43 ms |
-| | CatBoost | 38.4 s | 10.1 s | **25 ms** | **8 ms** |
-| | XGBoost | 11.6 s | 5.5 s | 29 ms | 9 ms |
-| | LightGBM | 9.9 s | 4.2 s | 96 ms | 27 ms |
+| one row per (day, hour) | hBoost `step` | **7.4 s** | **2.7 s** | 48 ms | 13 ms |
+| | hBoost `Thief`, normalised by the mean | 30.6 s | 10.4 s | 122 ms | 40 ms |
+| | hBoost `Super` | 77.5 s | 25.9 s | 260 ms | 91 ms |
+| | CatBoost | 37.9 s | 9.9 s | **24 ms** | **7 ms** |
+| | XGBoost | 11.1 s | 5.4 s | 29 ms | 8 ms |
+| | LightGBM | 9.8 s | 3.9 s | 96 ms | 27 ms |
 | one row per day | hBoost `trajectory` | **2.2 s** | **0.8 s** | 1.4 ms | 0.8 ms |
 | | CatBoost `MultiRMSE` | 23.2 s | 6.7 s | **1.0 ms** | **0.7 ms** |
 | | XGBoost `multi_output_tree` | 37.7 s | 20.7 s | 1.5 ms | **0.7 ms** |
@@ -184,25 +232,24 @@ of two runs, taken in turn on a 10-core machine.
 
 With its default linear leaves, a single hBoost model trains fastest in every setup, by a wide margin with
 one row per day. With one row per (day, hour) it predicts more slowly than CatBoost and XGBoost. `Thief` trains
-four models, which takes about four times as long.
+four models, which takes about four times as long, and `Super` eight.
 
 Price spikes and lows are the 5% of hours furthest above and below the previous week's median price.
 With one row per (day, hour), average of the five markets:
 
 | Model | Spikes caught, L2 / L1 loss | Error in spikes, L2 / L1 | Lows caught, L2 / L1 | Error in lows, L2 / L1 |
 |---|---|---|---|---|
-| hBoost `Thief`, normalised | **64% / 65%** | **0.77 / 0.78** | **60% / 60%** | **0.66 / 0.67** |
+| hBoost `Super` | **66% / 66%** | **0.76 / 0.79** | **61% / 60%** | **0.65 / 0.66** |
 | hBoost `step`, linear leaves | 59% / 61% | 0.86 / 0.90 | 58% / 59% | 0.73 / 0.67 |
 | hBoost `step`, constant leaves | 60% / 58% | 0.84 / 1.00 | 57% / 57% | 0.77 / 0.71 |
-| CatBoost, normalised by the mean | 63% / 64% | 0.81 / 0.83 | 59% / 57% | 0.74 / 0.73 |
+| CatBoost, inputs and average of `Super` | 64% / 65% | 0.78 / 0.80 | 60% / 59% | 0.69 / 0.71 |
 | CatBoost | 61% / 60% | 0.84 / 0.96 | 57% / 59% | 0.79 / 0.69 |
 | XGBoost | 59% / 60% | 0.88 / 0.96 | 56% / 56% | 0.75 / 0.74 |
 | LightGBM | 58% / 58% | 0.87 / 1.00 | 55% / 57% | 0.90 / 0.74 |
 | Naive | 50% | 1.00 | 37% | 1.00 |
 
 An hour is caught when it is also among the model's own 5% most extreme forecasts; errors are relative
-to the naive forecast. `Thief` is normalised by the setting with the lower error in the tuning year: the mean
-for L2, the median for L1. Without normalising, L2 is better on spikes. Every model forecasts spikes too low
+to the naive forecast. Without normalising, L2 is better on spikes. Every model forecasts spikes too low
 and lows too high.
 
 Data from the other four markets does not improve the German forecast. The table shows the mean
@@ -234,8 +281,9 @@ which is the fairer basis for choosing a setting:
 | + `linear_leaves`, `Thief(direct=0)` | 0.733 / 0.672 | 0.766 / 0.700 | -0.5% / -0.6% |
 | + `linear_leaves`, `normalize="mean"` | 0.653 / 0.619 | 0.683 / 0.662 | -2.1% / -4.9% |
 | + `linear_leaves`, `normalize="median"` | 0.646 / 0.609 | 0.733 / 0.682 | -2.1% / -6.4% |
-| + `linear_leaves`, `normalize="mean"`, `Thief` | 0.632 / 0.644 | **0.664** / 0.692 | **-5.9%** / -6.6% |
-| + `linear_leaves`, `normalize="median"`, `Thief` | **0.626 / 0.595** | 0.708 / **0.669** | -4.3% / **-8.4%** |
+| + `linear_leaves`, `normalize="mean"`, `Thief` | 0.632 / 0.644 | **0.664** / 0.692 | -5.9% / -6.6% |
+| + `linear_leaves`, `normalize="median"`, `Thief` | 0.626 / **0.595** | 0.708 / 0.669 | -4.3% / -8.4% |
+| `Super` | **0.607** / 0.597 | 0.683 / **0.657** | **-8.3% / -9.8%** |
 | Fourier weights, normalised by the mean (trial) | 0.712 / 0.663 | 0.743 / 0.690 | -4.1% / -4.6% |
 | + `extrapolate` | 0.784 / 0.760 | 0.845 / 0.765 | +1.8% / +2.4% |
 | + `neighbors=3` | 0.782 / 0.733 | 0.861 / 0.767 | +3.4% / +2.3% |
@@ -245,13 +293,22 @@ which is the fairer basis for choosing a setting:
 | `trajectory` | 0.841 / 0.790 | 0.824 / 0.779 | +5.9% / +3.5% |
 | `trajectory`, `linear_leaves` | 0.810 / 0.720 | 0.791 / 0.727 | +2.3% / +1.5% |
 
+- **`Super`** has the lowest error in the tuning year with both losses. In the test year it lowers the MAE with L2 by 4%
+  against the best `Thief` (95% interval 1 to 6%), but only ties with it on L1: gains in Germany and Nord Pool
+  are offset by France, where the half that is normalised by the mean suffers from the November 2016 spike. The same inputs and average for
+  CatBoost give an MAE of 0.637 / 0.604 and an RMSE of 0.713 / 0.693. `Super` is ahead of that in MAE by 0.029 (interval 0.016 to
+  0.044) with L2, and within the noise with L1. Left out, since they added nothing or too little in the tuning year:
+  `extrapolate`, and twice as many models.
+- **Signed logarithm** as `transform`, tried in the tuning year only: outside Germany it lowers the error of `Super` by 3% with
+  L2 and 1% with L1. In Germany, where prices fall far below zero, it raises it by 98% and 5%. On plain `step` it raises the error by
+  3% and 1% on average. It is therefore not part of `Super`.
 - **Normalising** lowers the MAE of `step` by 9 to 12%. Nord Pool gains most (26 to 30%). It is not an
   advantage over other libraries: with inputs normalised by the mean, CatBoost improves as much (MAE 0.671 /
   0.628, RMSE 0.712 / 0.694).
 - **Mean or median:** the tuning year favours the median with the L1 loss and the mean with L2. The mean
   is fragile. After the French spike of 7 November 2016, `Thief` with the L1 loss forecast far too high for a week, which
   made its MAE there 21% worse than without normalising. The median avoids that, but has the higher RMSE with L2.
-- **`Thief`** with normalising is the most accurate setup, but it averages two models, which helps by
+- **`Thief`** averages two models, which helps by
   itself: in a separate trial without normalising, averaging two direct models with different seeds gained 2% in the
   tuning year, against 3% for `Thief`. The hierarchy alone only ties with the direct model.
 - **Fourier weights** of the day as targets, one model each, do not beat normalised hours. Without

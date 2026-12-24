@@ -68,6 +68,8 @@ VARIANTS = {
     "thief-normalize": dict(strategy="step", linear_leaves=True, normalize="mean", thief=0.5),
     "step-linear-median": dict(strategy="step", linear_leaves=True, normalize="median"),
     "thief-median": dict(strategy="step", linear_leaves=True, normalize="median", thief=0.5),
+    # The average of both, which also see the combination of the known series that fits the price best.
+    "super": dict(strategy="step", linear_leaves=True, normalize="both"),
     "linear-tree": dict(linear_tree=True),
 }
 
@@ -88,7 +90,7 @@ os.environ["RAYON_NUM_THREADS"] = os.environ["OMP_NUM_THREADS"] = str(args.threa
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 
-from hboost import HBoost, Thief, make_windows  # noqa: E402
+from hboost import HBoost, Super, Thief, make_windows  # noqa: E402
 
 # Directions of the future inputs: two series, which differ between the markets, and the weekday.
 DIRECTIONS = {
@@ -206,9 +208,11 @@ def fit_setup(setup, train, rounds, size, colsample, val):
         setup = setup | {"monotone_future": DIRECTIONS[args.market]}
     if "normalize" in setup:  # The first two known series are inputs 1 and 2 of the past.
         setup = setup | {"normalize_future": {f: f + 1 for f in range(F.shape[2] - 1)}}
-    direct = setup.get("thief")
+    direct, every = setup.get("thief"), setup.get("normalize") == "both"
+    if every:
+        setup = setup | {"normalize": "none"}
     setup = {k: v for k, v in setup.items() if k != "thief"}
-    several = direct is not None and not np.isscalar(rounds)
+    several = not np.isscalar(rounds)
     m = HBoost(
         objective=args.objective,
         seasonal_lags=SEASONS if setup["strategy"] == "step" else [],
@@ -217,10 +221,17 @@ def fit_setup(setup, train, rounds, size, colsample, val):
         min_samples_leaf=MIN_LEAF, lambda_l2=L2, max_bins=BINS,
         early_stopping_rounds=PATIENCE if val else 0,
     )  # fmt: skip
+    names, blocks = ["period", "blocks", "steps", "direct"], [8 <= h < 20 for h in range(H)]
+    if every:
+        kinds = ["mean", "median"]
+        split = np.reshape(rounds, (2, 4)).tolist() if several else []
+        m = Super(m, blocks, rounds={k: dict(zip(names, r)) for k, r in zip(kinds, split)} or None)
+        m.fit(X, y, X_future=F, eval_set=val)
+        best = [r for k in kinds for r in m.rounds_[k].values()]
+        return (lambda d: m.predict(d[0], X_future=d[2])[:, :, 0]), best
     if direct is not None:
-        names = ["period", "blocks", "steps", "direct"]
         levels = {k: {"n_estimators": r} for k, r in zip(names, rounds)} if several else None
-        m = Thief(m, blocks=[8 <= h < 20 for h in range(H)], direct=direct, levels=levels)
+        m = Thief(m, blocks=blocks, direct=direct, levels=levels)
     m.fit(X, y, X_future=F, eval_set=val)
     best = m.n_rounds_ if direct is None else [level.n_rounds_ for level in m.models_.values()]
     return (lambda d: m.predict(d[0], X_future=d[2])[:, :, 0]), best

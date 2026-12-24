@@ -12,17 +12,16 @@ import numpy as np
 import pandas as pd
 
 MARKETS = ["DE", "BE", "FR", "NP", "PJM"]
-# Where the forecasts are saved. The best hBoost setup is the one with the lowest error in the
-# tuning year; the second CatBoost gets inputs normalised by their mean.
+# Where the forecasts are saved. The best setup is the one with the lowest error in the tuning year:
+# Super for hBoost, and the same inputs and average for CatBoost.
 MODELS = {
     "hboost": "forecasts/{market}-hboost-{objective}-step-linear.npy",
-    "hboost best": "forecasts/{market}-hboost-{objective}-{best}.npy",
+    "hboost best": "forecasts/{market}-hboost-{objective}-super.npy",
     "catboost": "forecasts/{market}-catboost-{objective}.npy",
-    "catboost normalised": "trial/{market}-{objective}-norm-catboost.npy",
+    "catboost best": "trial/{market}-{objective}-super-catboost.npy",
     "xgboost": "forecasts/{market}-xgboost-{objective}.npy",
     "lightgbm": "forecasts/{market}-lightgbm-{objective}.npy",
 }
-BEST = {"l1": "thief-median", "l2": "thief-normalize"}
 HOURS, SHARE = 364 * 24, 0.05
 here = Path(__file__).parent
 
@@ -36,7 +35,7 @@ def load(market):
     forecasts = {("naive", "-"): np.load(here / "forecasts" / f"{market}-naive.npy")}
     for objective in ("l2", "l1"):
         for model, file in MODELS.items():
-            values = np.load(here / file.format(market=market, objective=objective, best=BEST[objective]))
+            values = np.load(here / file.format(market=market, objective=objective))
             forecasts[model, objective] = values.reshape(-1)[-HOURS:]  # Trials also hold the tuning year.
     return price.iloc[first:], level, forecasts
 

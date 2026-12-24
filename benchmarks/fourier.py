@@ -6,6 +6,10 @@
   norm           every series minus the mean of its past week, divided by its standard deviation;
                  the forecast is turned back into prices. One step model with linear leaves.
   norm-catboost  the same inputs and targets for CatBoost, one row per hour
+  mean-mix-catboost, median-mix-catboost
+                 the inputs of Super for CatBoost: normalised by the mean or by the median, with the
+                 combination of the known series that fits the price best
+  super-catboost the average of those two, which must have run before
   fourier        normalised, then one model for each of the 24 Fourier weights of the day
   raw-fourier    Fourier weights without normalising
 
@@ -34,6 +38,10 @@ B /= np.linalg.norm(B, axis=1, keepdims=True)  # 24 orthonormal waves
 assert np.allclose(B @ B.T, np.eye(24))
 
 df = pd.read_csv(here / "data" / f"{market}.csv", index_col=0, parse_dates=True)
+if "-mix" in kind:  # Weights from the days before the tuning year.
+    old = df.iloc[: -48 * TEST].to_numpy(float)
+    old = old - old.mean(axis=0)
+    df["mix"] = df.iloc[:, 1:3].to_numpy() @ np.linalg.lstsq(old[:, 1:], old[:, 0], rcond=None)[0]
 known = np.column_stack([df.iloc[:, 1:], df.index.day_of_week]).astype(np.float32)
 w = make_windows(df.to_numpy(np.float32), 168, 24, stride=24, targets=[0], future=known)
 X, y, F = np.array(w.X, float), w.y[:, :, 0].astype(float), np.array(w.X_future, float)
@@ -46,13 +54,16 @@ early, val, late, out = (
 )
 
 mean, sd = X.mean(1), X.std(1)
+if kind.startswith("median"):
+    low, mean, high = np.quantile(X, [0.25, 0.5, 0.75], axis=1)
+    sd = (high - low) / 1.349
 level = np.hstack([mean, sd])
 if kind.startswith("raw"):
     mean, sd = np.zeros_like(mean), np.ones_like(sd)
 sd = np.maximum(sd, 0.05 * np.median(sd, axis=0))
 Xn = (X - mean[:, None]) / sd[:, None]
 Fn = F.copy()
-Fn[:, :, :2] = (F[:, :, :2] - mean[:, None, 1:]) / sd[:, None, 1:]
+Fn[:, :, :-1] = (F[:, :, :-1] - mean[:, None, 1:]) / sd[:, None, 1:]
 yn = (y - mean[:, :1]) / sd[:, :1]
 weight = sd[:, 0] if L1 else sd[:, 0] ** 2
 weight = weight / weight.mean()
@@ -120,9 +131,15 @@ def level_fit(target, extra, steps):
     return best[1], m.predict(X32[out], X_future=extra[out]), best[2]
 
 
-if kind.startswith("norm"):
+if kind == "super-catboost":
+    parts = [
+        np.load(here / "trial" / f"{market}-{objective}-{k}-mix-catboost.npy") for k in ("mean", "median")
+    ]
+    pv, po = sum(parts) / 2
+    setting = []
+elif kind.endswith("catboost") or kind == "norm":
     extra = np.concatenate([Fn, np.repeat(level[:, None], 24, 1)], 2)
-    pv, po, s = catboost_fit(extra) if kind == "norm-catboost" else level_fit(yn, extra, True)
+    pv, po, s = catboost_fit(extra) if kind.endswith("catboost") else level_fit(yn, extra, True)
     setting = [s]
 else:
     weights = yn @ B.T
@@ -136,7 +153,8 @@ else:
         qv[:, j], qo[:, j] = a[:, 0], b[:, 0]
         setting.append(s)
     pv, po = qv @ B, qo @ B
-pv, po = back(pv, val), back(po, out)
+if setting:
+    pv, po = back(pv, val), back(po, out)
 (here / "trial").mkdir(exist_ok=True)
 np.save(here / "trial" / f"{market}-{objective}-{kind}.npy", np.stack([pv, po]).astype(np.float32))
 ev, eo = pv - y[val], po - y[out]

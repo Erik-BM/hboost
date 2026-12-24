@@ -69,6 +69,7 @@ a{color:inherit}
 <div><h3>Linear leaves</h3><p>Each leaf of a tree holds a line in one input, not a constant. This is now the default.</p></div>
 <div><h3>Thief</h3><p>Forecasts the day’s mean, then how peak and off-peak differ from it, then how each hour differs from its block. The result is averaged with a direct hourly model.</p></div>
 <div><h3>Normalised</h3><p>A setting, off by default. Every series has the center of its past week subtracted and is divided by its spread: mean and standard deviation, or median and interquartile range. The forecast is turned back into prices afterwards.</p></div>
+<div><h3>Super</h3><p>Averages two Thief models, one normalised by the mean and one by the median. Both also see the combination of the two known series that fits the price best, such as load minus a share of wind and solar.</p></div>
 <div><h3>Fourier weights</h3><p>After normalising by the mean, 24 models each predict one Fourier weight of the day’s price curve, and the inverse transform gives the hours.</p></div>
 </div></section>
 <section class="band" aria-labelledby="rsd" style="border-top:1px solid var(--rule)"><h2 id="rsd">__RESIDUAL_TITLE__</h2>
@@ -76,8 +77,8 @@ a{color:inherit}
 <p class="soft">Germany, one row per hour, error in euros per MWh. Shorter is better.</p>
 <div class="set" id="rset" style="margin-top:14px"></div><div class="grid" id="residual" style="margin-top:24px"></div>
 </section>
-<section class="band" aria-labelledby="ext" style="border-top:1px solid var(--rule)"><h2 id="ext">Normalising with Thief handles spikes and lows best</h2>
-<p>With either loss, hBoost best has the smallest error in spikes and in lows, and it catches the most of both, although its lead in hours caught is small. Normalising helps CatBoost with spikes as well. Among the models without normalising, squared error does better on spikes: averaged over the libraries, the error in those hours is 14% below the naive forecast, against 5% with absolute error. Every model still forecasts spikes too low and lows too high.</p>
+<section class="band" aria-labelledby="ext" style="border-top:1px solid var(--rule)"><h2 id="ext">Super handles spikes and lows best, by a small margin</h2>
+<p>With either loss, hBoost best has the smallest error in spikes and in lows, and it catches the most of both, although its lead over CatBoost with the same inputs is small. Among the models without normalising, squared error does better on spikes: averaged over the libraries, the error in those hours is 14% below the naive forecast, against 5% with absolute error. Every model still forecasts spikes too low and lows too high.</p>
 <p class="soft">Average of five markets, one row per hour. A spike is one of the 5% of hours furthest above the previous week’s median price, a low one of the 5% furthest below. An hour counts as caught when it is also among the model’s own 5% most extreme forecasts. Picking hours by their actual price makes any forecast look too tame, so compare the libraries with each other here.</p>
 <div class="set" id="floss" style="margin-top:14px"></div><div class="two" id="extremes"></div>
 <h2 id="fc" style="margin-top:52px">Forecast against actual price</h2><p class="soft" id="fchow"></p>
@@ -95,14 +96,14 @@ a{color:inherit}
 <section class="band"><div class="notes">
 <div><h3>The task</h3><p>Predict all 24 hourly prices for the next day from the past 168 hours of price and two market series, day-ahead forecasts of those two series, and the weekday. Data: <a href="https://zenodo.org/records/4624805">open-access EPF benchmark</a>.</p></div>
 <div><h3>The protocol</h3><p>The last 364 days are the test set. The 364 days before them choose tree size, column sampling and number of rounds. Each model is then refitted once. All models share the learning rate, bin count and leaf limits.</p></div>
-<div><h3>Read with care</h3><p>A few price spikes dominate the squared-error results, so gaps of a few percent are not reliable. The setups were compared on the test year too, so the best one may look a little better than it is. Early test results prompted two fixes in hBoost, which were diagnosed on earlier years only. Each time is the better of two runs, taken in turn on the same machine.</p></div>
+<div><h3>Read with care</h3><p>A few price spikes dominate the squared-error results, so gaps of a few percent are not reliable. The setups were compared on the test year too, so the best one may look a little better than it is. Early test results prompted two fixes in hBoost, which were diagnosed on earlier years only. Each time is the best of two to four runs, taken in turn on the same machine.</p></div>
 </div>
 <details style="margin-top:24px"><summary>All numbers as tables</summary><h3 id="tt"></h3><div class="scroll"><table id="t1"></table></div><h3 style="margin-top:26px">hBoost setups and CatBoost</h3><div class="scroll"><table id="t5"></table></div><h3 style="margin-top:26px">Germany with residual load, euros per MWh</h3><div class="scroll"><table id="t6"></table></div><h3 style="margin-top:26px">Spikes and lows</h3><div class="scroll"><table id="t3"></table></div><h3 style="margin-top:26px">Germany with other markets’ data, euros per MWh</h3><div class="scroll"><table id="t4"></table></div><h3 style="margin-top:26px">Speed</h3><div class="scroll"><table id="t2"></table></div></details></section>
 <div id="tip" role="status"></div>
 <script>
 {
 const D=__DATA__;
-const M=['hBoost','hBoost best','CatBoost','CatBoost normalised','XGBoost','LightGBM'],B=M.filter(m=>!/ best| normalised/.test(m)),id=m=>m.toLowerCase(),red=m=>m.startsWith('hBoost');
+const M=['hBoost','hBoost best','CatBoost','CatBoost best','XGBoost','LightGBM'],B=M.filter(m=>!/ best/.test(m)),id=m=>m.toLowerCase(),red=m=>m.startsWith('hBoost');
 const K=[['DE','Germany'],['BE','Belgium'],['FR','France'],['NP','Nord Pool'],['PJM','PJM (US)']];
 const S={loss:'l1',metric:'mae',layout:'long',threads:'4',floss:'l1',market:'DE',jloss:'l1',jmetric:'mae',sloss:'l1',smetric:'mae',rloss:'l1',rmetric:'mae'};
 const $=i=>document.getElementById(i);
@@ -117,11 +118,11 @@ const row=(m,v,max,txt,tip,ref,us=red(m))=>`<div class="row${us?' us':''}" tabin
 const refl=(max,at=1,t='naive 1.00')=>`<div class="ref"><span></span><div><span style="left:${100*at/max}%">${t}</span></div><span></span></div>`;
 const draw=()=>{
  const A=S.layout==='long'?M:B,max=Math.max(1.12,...K.flatMap(([k])=>A.map(m=>rel(m,k)||0)))*1.01,unit=S.metric==='mae'?'mean absolute error':'root mean square error';
- $('how').textContent=`${S.metric==='mae'?'Mean absolute':'Root mean square'} error relative to a naive forecast (yesterday’s or last week’s price). Shorter is better. ${S.layout==='long'?'hBoost is the default setup, with linear leaves. hBoost best is the setup with the lowest error in the tuning year: Thief with normalising, by the median for absolute-error loss and by the mean for squared error. CatBoost normalised gets inputs scaled by the mean.':'hBoost has linear leaves, the default.'}`;
+ $('how').textContent=`${S.metric==='mae'?'Mean absolute':'Root mean square'} error relative to a naive forecast (yesterday’s or last week’s price). Shorter is better. ${S.layout==='long'?'hBoost is the default setup, with linear leaves. The best setups have the lowest error in the tuning year: Super for hBoost, and the same inputs and average for CatBoost.':'hBoost has linear leaves, the default.'}`;
  $('avg').innerHTML=refl(max)+A.map(m=>{const v=mean(m);return row(m,v,max,v?.toFixed(3),v==null?m+' has no multi-output absolute-error loss':`${m}: ${(100-100*v).toFixed(1)}% below the naive forecast on average`,1)}).join('');
  $('markets').innerHTML=K.map(([k,n])=>`<div><h3>${n}</h3>${A.map(m=>{const v=rel(m,k);return row(m,v,max,v?.toFixed(2),v==null?m+' has no multi-output absolute-error loss':`${m}, ${n}: ${unit} ${acc(m,k).toFixed(2)} per MWh, naive ${D.naive[k][S.metric].toFixed(2)}`,1)}).join('')}</div>`).join('');
- const P=A.filter(m=>m!=='CatBoost normalised'),rs=P.map(m=>spd(m,S.threads,S.layout)),R=rs[0].rounds;
- $('spdhow').textContent=`German market, 1,456 training days, ${R} boosting rounds of up to 32 leaves, squared-error loss, ${S.layout==='long'?'one row per hour':'one row per day'}. ${S.layout==='long'?'hBoost best is Thief with normalising, which trains four models, and all others train one. ':''}${S.layout==='long'?'':'LightGBM needs 24 models here, one per hour. '}Shorter is better.`;
+ const P=A.filter(m=>m!=='CatBoost best'),rs=P.map(m=>spd(m,S.threads,S.layout)),R=rs[0].rounds;
+ $('spdhow').textContent=`German market, 1,456 training days, ${R} boosting rounds of up to 32 leaves, squared-error loss, ${S.layout==='long'?'one row per hour':'one row per day'}. ${S.layout==='long'?'hBoost best is Super, which trains eight models, and all others train one. ':''}${S.layout==='long'?'':'LightGBM needs 24 models here, one per hour. '}Shorter is better.`;
  const part=(t,f,u,d)=>{const mx=Math.max(...rs.map(r=>r[f]))*1.02;return `<div><h3>${t}</h3>${P.map((m,i)=>row(m,rs[i][f],mx,rs[i][f].toFixed(d)+u,`${m}: ${rs[i][f].toFixed(d+1)}${u}, ${(rs[i][f]/rs[0][f]).toFixed(1)}× hBoost`)).join('')}</div>`};
  $('speed').innerHTML=part('Training, seconds','fit',' s',1)+part('Predicting 364 days, milliseconds','pred',' ms',1);
  $('tt').textContent=(S.metric==='mae'?'Mean absolute':'Root mean square')+' error, euros per MWh (US dollars for PJM)';
@@ -138,7 +139,7 @@ const extremes=()=>{$('extremes').innerHTML=[['spike','Spikes'],['low','Lows']].
  `<div><h3>Error during ${t.toLowerCase()}, relative to naive</h3>${refl(mx)}${M.map(m=>{const v=ext(m,k,'relative'),b=ext(m,k,'bias');return row(m,v,mx,v.toFixed(2),`${m}: forecasts are ${Math.abs(b).toFixed(1)} per MWh too ${b<0?'low':'high'} on average in these hours`,1)}).join('')}</div>`]}).join('')};
 $('t3').innerHTML=`<thead><tr><th>Model</th><th>Loss</th><th>Hours</th><th>Measure</th>${K.map(k=>`<th>${k[1]}</th>`).join('')}</tr></thead><tbody>${['spike','low'].flatMap(k=>['caught','mae','bias'].flatMap(f=>['l1','l2','-'].flatMap(l=>(l==='-'?['Naive']:M).map(m=>`<tr><td>${m}</td><td>${{l1:'absolute',l2:'squared','-':'–'}[l]}</td><td>${k==='spike'?'spikes':'lows'}</td><td>${{caught:'caught',mae:'mean absolute error',bias:'mean error'}[f]}</td>${K.map(([c])=>{const v=D.ext.find(r=>r.market===c&&r.kind===k&&r.model===id(m)&&r.objective===l)[f];return `<td>${f==='caught'?(100*v).toFixed(0)+'%':v.toFixed(1)}</td>`}).join('')}</tr>`)))).join('')}</tbody>`;
 // hBoost setups
-const Q=[...new Set(D.setups.map(r=>r.setup))],ours=q=>!q.startsWith('CatBoost'),short=q=>q.replace('hBoost, ','').replace('CatBoost, normalised by mean (trial)','CatBoost, normalised').replace('Thief, normalised by','Thief,').replace('normalised by','normalised,').replace(/^./,c=>c.toUpperCase());
+const Q=[...new Set(D.setups.map(r=>r.setup))],ours=q=>!q.startsWith('CatBoost'),short=q=>q.replace('hBoost, ','').replace('CatBoost, normalised by mean (trial)','CatBoost, normalised').replace('CatBoost, inputs of Super (trial)','CatBoost, as Super').replace('Thief, normalised by','Thief,').replace('normalised by','normalised,').replace(/^./,c=>c.toUpperCase());
 const sv=(q,k,l,f)=>D.setups.find(r=>r.setup===q&&r.market===k&&r.objective===l)[f],sr=(q,k,l,f)=>sv(q,k,l,f)/D.naive[k][f],sm=(q,l,f)=>K.reduce((a,[k])=>a+sr(q,k,l,f),0)/5;
 const setups=()=>{const l=S.sloss,f=S.smetric,mx=Math.max(1.12,...Q.flatMap(q=>K.map(([k])=>sr(q,k,l,f))))*1.01;
  $('setups').innerHTML=refl(mx)+Q.map(q=>{const v=sm(q,l,f);return row(q,v,mx,v.toFixed(3),`${q}: ${(100-100*v).toFixed(1)}% below the naive forecast on average`,1,ours(q))}).join('');

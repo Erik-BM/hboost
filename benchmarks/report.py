@@ -11,20 +11,23 @@ import spikes
 
 TITLE = "Normalising prices improves forecasts more than switching library"
 LEAD = (
-    "Four boosting libraries forecast day-ahead electricity prices in five markets. When every series is "
-    "scaled by its past week, the mean absolute error of hBoost’s best setup is 40% below a naive "
-    "forecast, and CatBoost’s 37%. Without scaling, they reach 34% and 29%. The default "
-    "hBoost trains 1.5 times as fast as the next library with one row per hour and 9 times as fast with "
-    "one row per day, on four threads. Its best setup takes about as long as CatBoost."
+    "Four boosting libraries forecast day-ahead electricity prices in five markets. Trained on absolute "
+    "error and scaled by the past week, the best setups of hBoost and CatBoost both have a mean absolute "
+    "error 40% below a naive forecast. Without scaling, they reach 34% and 29%. Trained on squared error, hBoost’s "
+    "best setup leads, 39% against 36%. The default hBoost trains 1.4 times as fast as the next library with one row per hour and "
+    "9 times as fast with one row per day, on four threads. Its best setup takes 2.6 times as long as a single CatBoost model."
 )
 
-SETUP_TITLE = "Normalising helps most, and Thief adds to it"
+SETUP_TITLE = "Normalising helps most, and combining everything pays off with squared error"
 SETUP_TEXT = (
     "Normalising lowers the mean absolute error of hBoost with linear leaves by 9% to 12%, with Nord Pool "
     "gaining most. It is not an advantage of one library, since CatBoost gains 10%. Scaling by the mean is "
     "fragile: after a French price spike in November 2016, Thief trained on absolute error forecast far too high for a week. "
     "The median avoids that. In the tuning year, the median was the better choice for "
-    "absolute-error loss and the mean for squared error. Predicting Fourier weights does worse than "
+    "absolute-error loss and the mean for squared error. Super averages both and had the lowest tuning-year error "
+    "with either loss. In the test year it improves the mean absolute error by 4% with squared error, but only ties "
+    "with Thief, median, on absolute error, because France still suffers from that spike. CatBoost with the same inputs "
+    "and average is level with Super on absolute error and 5% behind on squared error. Predicting Fourier weights does worse than "
     "predicting normalised hours."
 )
 
@@ -67,12 +70,12 @@ models = pd.concat(
         acc.loc[~acc.model.isin(["naive", "hboost"]), columns],
         chosen(variants, "hboost", "long", both("step-linear")),
         chosen(variants, "hboost", "wide", both("trajectory-linear")),
-        chosen(variants, "hboost best", "long", spikes.BEST),
-        chosen(trial, "catboost normalised", "long", both("norm-catboost")),
+        chosen(variants, "hboost best", "long", both("super")),
+        chosen(trial, "catboost best", "long", both("super-catboost")),
     ]
 ).round(4)
-speed = pd.read_json(here / "speed.jsonl", lines=True)
-speed["model"] += np.where(speed.variant == "thief-normalize", " best", "")
+speed = pd.read_json(here / "speed.jsonl", lines=True).query("variant != 'thief-normalize'").copy()
+speed["model"] += np.where(speed.variant == "super", " best", "")
 speed = speed.groupby(["layout", "threads", "rounds", "model"], as_index=False).agg(
     fit=("fit_s", "min"), cpu=("fit_cpu_s", "min"), pred=("predict_ms", "min")
 )
@@ -117,9 +120,11 @@ SETUPS = [
     ("hBoost, normalised by median", "variants", dict(variant="step-linear-median")),
     ("hBoost, Thief, normalised by mean", "variants", dict(variant="thief-normalize")),
     ("hBoost, Thief, normalised by median", "variants", dict(variant="thief-median")),
+    ("hBoost, Super", "variants", dict(variant="super")),
     ("hBoost, Fourier weights (trial)", "trial", dict(variant="fourier")),
     ("CatBoost", "accuracy", dict(model="catboost", layout="long")),
     ("CatBoost, normalised by mean (trial)", "trial", dict(variant="norm-catboost")),
+    ("CatBoost, inputs of Super (trial)", "trial", dict(variant="super-catboost")),
 ]
 setups = []
 for name, file, keys in SETUPS:

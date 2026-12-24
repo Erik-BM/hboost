@@ -10,6 +10,7 @@ from typing import Any
 
 import numpy as np
 
+from . import _transform
 from ._model import HBoost, _plain, _same_length, _targets, _windows
 from ._scale import Scaler
 
@@ -28,7 +29,8 @@ class Thief:
     ----------
     model : an unfitted ``HBoost`` whose parameters every level uses. The levels above the
         steps always use ``strategy="trajectory"``. Baselines, quantiles and monotonic constraints
-        do not survive the split and are refused. ``normalize`` applies once, before the split.
+        do not survive the split and are refused. ``transform`` and ``normalize`` apply once,
+        before the split.
     blocks : one label per step of a period; steps with the same label form a block.
     period : steps per period. The horizon must be a multiple of it, and every window's forecast
         should start at the beginning of a period.
@@ -79,7 +81,10 @@ class Thief:
         self._check_shapes(X, y.shape[1])
         history = models["steps"].target_features
         self._history = list(range(y.shape[2]) if history is None else map(int, history))
-        horizon = y.shape[1]
+        horizon, transform = y.shape[1], self.model.transform
+        if transform is not None:
+            y = _transform.target(transform, y)
+            X = _transform.history(transform, X, self._history)
         self._scaler = None
         if self.model.normalize != "none":
             n_future = 0 if X_future is None else _windows(X_future, "X_future").shape[2]
@@ -107,6 +112,9 @@ class Thief:
             ex, ey = _windows(ex, "eval X"), _targets(np.asarray(ey))
             if ey.shape[1:] != y.shape[1:]:
                 raise ValueError(f"eval y has shape {ey.shape}, expected (N, {y.shape[1]}, {y.shape[2]})")
+            if transform is not None:
+                ey = _transform.apply(transform[0], ey, "transform")
+                ex = _transform.history(transform, ex, self._history)
             held_out = prepare(ex, ey, *rest)
         for level, model in models.items():
             on = None
@@ -126,6 +134,8 @@ class Thief:
         X = _windows(X, "X")
         horizon, n_targets = self._shape
         self._check_shapes(X, horizon)
+        if self.model.transform is not None:
+            X = _transform.history(self.model.transform, X, self._history)
         X, X_future, levels = self._scaled_inputs(X, X_future, horizon)
         inputs = self._inputs(X, X_future, horizon, levels)
         part = {k: np.asarray(m.predict(X, X_future=inputs[k]), float) for k, m in self.models_.items()}
@@ -141,24 +151,31 @@ class Thief:
             out = (1 - self.direct) * out + self.direct * part["direct"]
         if levels is not None:
             out = self._scaler.restore(out, levels)
+        if self.model.transform is not None:
+            out = _transform.restore(self.model.transform, out)
         return (out[:, :, 0] if self._squeeze else out).astype(np.float32)
 
     def save(self, path: str | Path) -> None:
-        """Write the parameters and all models to a JSON file."""
+        """Write the parameters and all models to a JSON file, except the functions of ``transform``."""
         if not hasattr(self, "models_"):
             raise ValueError("this Thief is not fitted yet")
-        state = self.__dict__ | {
-            "blocks": list(self.blocks),
-            "_scaler": None if self._scaler is None else asdict(self._scaler),
-            "model": self.model.__getstate__(),
-            "models_": {level: m.__getstate__() for level, m in self.models_.items()},
-        }
-        Path(path).write_text(json.dumps(state, default=_plain))
+        Path(path).write_text(json.dumps(self._state(), default=_plain))
 
     @classmethod
-    def load(cls, path: str | Path) -> Thief:
-        state = json.loads(Path(path).read_text())
-        state["model"] = HBoost._from_state(state["model"])
+    def load(cls, path: str | Path, *, transform: _transform.Transform | None = None) -> Thief:
+        return cls._from_state(json.loads(Path(path).read_text()), transform)
+
+    def _state(self) -> dict[str, Any]:
+        return self.__dict__ | {
+            "blocks": list(self.blocks),
+            "_scaler": None if self._scaler is None else asdict(self._scaler),
+            "model": self.model._state(),
+            "models_": {level: m._state() for level, m in self.models_.items()},
+        }
+
+    @classmethod
+    def _from_state(cls, state: dict[str, Any], transform: _transform.Transform | None = None) -> Thief:
+        state["model"] = HBoost._from_state(state["model"], transform)
         state["models_"] = {k: HBoost._from_state(m) for k, m in state["models_"].items()}
         scaler = state.get("_scaler")  # Older files have none.
         state["_scaler"] = None if scaler is None else Scaler(**scaler)
@@ -186,10 +203,11 @@ class Thief:
                 raise ValueError("Thief does not support a baseline")
             if params["monotone"] is not None or params["monotone_future"] is not None:
                 raise ValueError("monotone constraints on the levels do not carry over to their sum")
-            if any(params[k] != getattr(self.model, k) for k in ("normalize", "normalize_future")):
-                raise ValueError("normalize applies to all levels; set it on the model")
+            for k in ("transform", "normalize", "normalize_future"):
+                if params[k] != getattr(self.model, k):
+                    raise ValueError(f"{k} applies to all levels; set it on the model")
             self.model._check_scaling([])
-            params |= {"normalize": "none", "normalize_future": None}
+            params |= {"transform": None, "normalize": "none", "normalize_future": None}
             models[level] = HBoost(**params)
         return models
 

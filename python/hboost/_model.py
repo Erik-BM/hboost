@@ -11,7 +11,7 @@ from typing import Any
 
 import numpy as np
 
-from . import _core
+from . import _core, _transform
 from ._scale import KINDS, Scaler
 from ._windows import compact, purge_gap
 
@@ -50,6 +50,12 @@ class HBoost:
         ``"std"`` and ``"diff"``.
     baseline : ``"none"``, ``"last"``, ``"mean"`` or ``("seasonal", s)``. Trees learn the deviation
         from this forecast, which lets the model follow levels it was not trained on.
+    transform : ``(function, inverse)``, for instance ``(np.arcsinh, np.sinh)``. The model learns the
+        function of the target and of its own past in ``X``, and the inverse turns the forecast back.
+        It comes before ``baseline`` and ``normalize``. Both functions take an array and return one of
+        the same shape, and the first must rise with its input. The loss is that of the transformed
+        target: with ``"l2"`` the forecast is no longer the mean, which matters for skewed targets,
+        while a median or quantile stays one.
     normalize : ``"none"``, or put every window on a common scale: subtract the center of each past
         feature, divide by its spread, and turn the forecast back. ``"mean"`` takes the mean and
         standard deviation, ``"median"`` the median and interquartile range, which a single spike
@@ -58,8 +64,8 @@ class HBoost:
         are no longer stored once.
     normalize_future : ``{feature of X_future: feature of X}``, future inputs to put on the scale of
         a past feature, such as a load forecast on that of the load. Needs ``normalize``.
-    target_features : input feature holding the history of each target, needed by ``baseline`` and
-        ``normalize``. Defaults to ``0..K``.
+    target_features : input feature holding the history of each target, needed by ``baseline``,
+        ``normalize`` and ``transform``. Defaults to ``0..K``.
     subsample, subsample_block : fraction of windows per tree, drawn in blocks of consecutive
         windows. The default block covers one horizon.
     sketch_dim : gradient dimensions used to search splits (1, 2, 4, 8 or 16). Leaf values always
@@ -101,6 +107,7 @@ class HBoost:
         monotone: Sequence[int] | Mapping[int, int] | None = None,
         monotone_future: Sequence[int] | Mapping[int, int] | None = None,
         baseline: str | tuple[str, int] = "none",
+        transform: _transform.Transform | None = None,
         normalize: str = "none",
         normalize_future: Mapping[int, int] | None = None,
         target_features: Sequence[int] | None = None,
@@ -162,6 +169,9 @@ class HBoost:
         params["monotone"] = _directions(self.monotone, X.shape[2], "monotone")
         params["monotone_future"] = _directions(self.monotone_future, n_future, "monotone_future")
         self._check_scaling(params["monotone"])
+        if self.transform is not None:
+            y = _transform.target(self.transform, y)
+            X = _transform.history(self.transform, X, params["target_features"])
 
         train = slice(None)
         held_out = None
@@ -173,6 +183,9 @@ class HBoost:
             _same_length(X=ex, y=ey, X_future=ef, sample_weight=ew)
             if ey.shape[1:] != y.shape[1:]:
                 raise ValueError(f"eval y has shape {ey.shape}, expected (N, {horizon}, {n_targets})")
+            if self.transform is not None:
+                ey = _transform.apply(self.transform[0], ey, "transform")
+                ex = self._forward(ex, n_targets)
             held_out = (ex, ey, ef, ew)
         elif self.early_stopping_rounds:
             train, val = self._ordered_holdout(X, horizon)
@@ -231,6 +244,8 @@ class HBoost:
         X = _windows(X, "X")
         X_future = None if X_future is None else _windows(X_future, "X_future")
         _same_length(X=X, X_future=X_future)
+        if self.transform is not None:
+            X = self._forward(X, self._shape[1])
         scaler = getattr(self, "_scaler", None)
         if scaler is not None:
             levels = scaler.levels(X)
@@ -241,6 +256,8 @@ class HBoost:
         )
         if scaler is not None:
             out = scaler.restore(out, levels)
+        if self.transform is not None:
+            out = _transform.restore(self.transform, out)
         return out[:, :, 0] if self._squeeze else out
 
     def feature_importances(self) -> list[dict[str, Any]]:
@@ -256,17 +273,29 @@ class HBoost:
         return found
 
     def save(self, path: str | Path) -> None:
-        """Write the parameters and trees to a JSON file."""
+        """Write the parameters and trees to a JSON file. It cannot hold the functions of
+        ``transform``, which ``load`` therefore needs again."""
         self._fitted()
-        Path(path).write_text(json.dumps(self.__getstate__(), default=_plain))
+        Path(path).write_text(json.dumps(self._state(), default=_plain))
 
     @classmethod
-    def load(cls, path: str | Path) -> HBoost:
-        return cls._from_state(json.loads(Path(path).read_text()))
+    def load(cls, path: str | Path, *, transform: _transform.Transform | None = None) -> HBoost:
+        return cls._from_state(json.loads(Path(path).read_text()), transform)
+
+    def _state(self) -> dict[str, Any]:
+        """What a JSON file holds; of ``transform`` only that there is one."""
+        return self.__getstate__() | {"transform": None if self.transform is None else True}
 
     @classmethod
-    def _from_state(cls, state: dict[str, Any]) -> HBoost:
+    def _from_state(cls, state: dict[str, Any], transform: _transform.Transform | None = None) -> HBoost:
+        if state.get("transform") and transform is None:
+            raise ValueError(
+                "this model was saved with a transform; pass transform=(function, inverse) again"
+            )
+        if transform is not None and not state.get("transform"):
+            raise ValueError("this model was saved without a transform")
         model = cls()
+        state["transform"] = transform
         for name in cls._param_names():
             value = state.get(name)  # Older files lack newer parameters.
             if isinstance(value, list):  # JSON has no tuples,
@@ -291,6 +320,10 @@ class HBoost:
         if state.get("_scaler") is not None:
             state["_scaler"] = Scaler(**state["_scaler"])
         self.__dict__.update(state)
+
+    def _forward(self, X: np.ndarray, n_targets: int = 1) -> np.ndarray:
+        own = range(n_targets) if self.target_features is None else self.target_features
+        return _transform.history(self.transform, X, [int(f) for f in own])
 
     def _check_scaling(self, monotone: list[int]) -> None:
         if self.normalize not in KINDS:
