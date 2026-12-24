@@ -19,7 +19,7 @@ _OBJECTIVES = ("l2", "l1", "huber", "quantile")
 _BASELINES = ("none", "last", "mean")
 
 
-class HorizonBoost:
+class HBoost:
     """Gradient boosted trees over lookback windows.
 
     Parameters
@@ -114,12 +114,12 @@ class HorizonBoost:
 
     @classmethod
     def _param_names(cls) -> list[str]:
-        return [p for p in inspect.signature(HorizonBoost.__init__).parameters if p != "self"]
+        return [p for p in inspect.signature(HBoost.__init__).parameters if p != "self"]
 
     def get_params(self, deep: bool = True) -> dict[str, Any]:
         return {name: getattr(self, name) for name in self._param_names()}
 
-    def set_params(self, **params: Any) -> HorizonBoost:
+    def set_params(self, **params: Any) -> HBoost:
         unknown = params.keys() - set(self._param_names())
         if unknown:
             raise ValueError(f"unknown parameters: {', '.join(sorted(unknown))}")
@@ -128,9 +128,9 @@ class HorizonBoost:
         return self
 
     def __repr__(self) -> str:
-        defaults = inspect.signature(HorizonBoost.__init__).parameters
+        defaults = inspect.signature(HBoost.__init__).parameters
         changed = {k: v for k, v in self.get_params().items() if v != defaults[k].default}
-        return f"HorizonBoost({', '.join(f'{k}={v!r}' for k, v in changed.items())})"
+        return f"HBoost({', '.join(f'{k}={v!r}' for k, v in changed.items())})"
 
     def fit(
         self,
@@ -142,7 +142,7 @@ class HorizonBoost:
         eval_set: tuple[np.ndarray, ...] | None = None,
         verbose: int = 0,
         callback: Callable[[int, float, float | None], Any] | None = None,
-    ) -> HorizonBoost:
+    ) -> HBoost:
         """Train on windows in time order.
 
         ``y`` is ``(N, T_out, K)``, or ``(N, T_out)`` for one target; NaN targets are ignored.
@@ -261,11 +261,11 @@ class HorizonBoost:
         Path(path).write_text(json.dumps(self.__getstate__(), default=_plain))
 
     @classmethod
-    def load(cls, path: str | Path) -> HorizonBoost:
+    def load(cls, path: str | Path) -> HBoost:
         return cls._from_state(json.loads(Path(path).read_text()))
 
     @classmethod
-    def _from_state(cls, state: dict[str, Any]) -> HorizonBoost:
+    def _from_state(cls, state: dict[str, Any]) -> HBoost:
         model = cls()
         for name in cls._param_names():
             value = state.get(name)  # Older files lack newer parameters.
@@ -312,7 +312,7 @@ class HorizonBoost:
 
     def _fitted(self) -> _core.Model:
         if not hasattr(self, "_model"):
-            raise ValueError("this HorizonBoost is not fitted yet")
+            raise ValueError("this HBoost is not fitted yet")
         return self._model
 
     def _ordered_holdout(self, X: np.ndarray, horizon: int) -> tuple[slice, slice]:

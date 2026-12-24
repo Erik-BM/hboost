@@ -6,7 +6,7 @@ export -f run
   echo "--inputs own --model naive"
   for objective in l1 l2; do
     for inputs in own recent prices all; do
-      for model in "horizonboost --variant step-linear" catboost lightgbm xgboost; do
+      for model in "hboost --variant step-linear" catboost lightgbm xgboost; do
         echo "--inputs $inputs --model $model --objective $objective"
       done
     done

@@ -23,7 +23,7 @@ here = Path(__file__).parent
 os.environ["RAYON_NUM_THREADS"] = os.environ["OMP_NUM_THREADS"] = "2"
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
-from horizonboost import HorizonBoost, make_windows  # noqa: E402
+from hboost import HBoost, make_windows  # noqa: E402
 
 L1, TEST = objective == "l1", 364
 SEASONS = [24 * d for d in range(1, 8)]
@@ -90,7 +90,7 @@ def catboost_fit(extra):
 
 def level_fit(target, extra, steps):
     best = None
-    make = lambda r, s, c, stop=0: HorizonBoost(
+    make = lambda r, s, c, stop=0: HBoost(
         objective=objective,
         strategy="step" if steps else "trajectory",
         seasonal_lags=SEASONS if steps else [],

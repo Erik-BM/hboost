@@ -1,11 +1,11 @@
-# HorizonBoost
+# hBoost
 
 Gradient boosting for forecasting, with a Rust core and a Python interface. The time axis is part
 of the data model: a lookback window `(N, T_in, F)` goes in and a horizon `(N, T_out, K)` comes out.
 
 ```python
 import numpy as np
-from horizonboost import HorizonBoost, make_windows
+from hboost import HBoost, make_windows
 
 hours = np.arange(24 * 400)
 temperature = 10 + 8 * np.sin(2 * np.pi * hours / 24) + np.random.normal(size=hours.size)
@@ -17,7 +17,7 @@ w = make_windows(
     targets=[0],                            # forecast the load
     future=temperature[:, None],            # known ahead of time, e.g. a weather forecast
 )
-model = HorizonBoost(strategy="step", seasonal_lags=[24, 168], early_stopping_rounds=30)
+model = HBoost(strategy="step", seasonal_lags=[24, 168], early_stopping_rounds=30)
 model.fit(w.X[:-30], w.y[:-30], X_future=w.X_future[:-30])
 forecast = model.predict(w.X[-30:], X_future=w.X_future[-30:])   # (30, 24, 1)
 ```
@@ -96,10 +96,10 @@ mean, then how each hour differs from its block. The sum is averaged with a mode
 hours directly.
 
 ```python
-from horizonboost import HorizonBoost, Thief
+from hboost import HBoost, Thief
 
 model = Thief(
-    HorizonBoost(strategy="step", seasonal_lags=[24, 168], objective="l1"),
+    HBoost(strategy="step", seasonal_lags=[24, 168], objective="l1"),
     blocks=[8 <= hour < 20 for hour in range(24)],   # peak and off-peak
 )
 model.fit(w.X[:-30], w.y[:-30], X_future=w.X_future[:-30])
@@ -115,7 +115,7 @@ Quantiles, baselines and monotonic constraints do not carry over from the levels
 When the level and spread of a series drift, put every window on a common scale:
 
 ```python
-HorizonBoost(strategy="step", normalize="median", normalize_future={0: 1})
+HBoost(strategy="step", normalize="median", normalize_future={0: 1})
 ```
 
 Every past feature has its center in the window subtracted and is divided by its spread there, and the
@@ -147,23 +147,23 @@ then refitted once. Numbers are the error relative to the naive forecast, averag
 
 | Layout | Model | MAE, L2 loss | RMSE, L2 loss | MAE, L1 loss | RMSE, L1 loss |
 |---|---|---|---|---|---|
-| one row per (day, hour) | HorizonBoost `step`, linear leaves | **0.745** | **0.776** | **0.682** | **0.712** |
-| | HorizonBoost `step` | 0.749 | 0.815 | 0.743 | 0.777 |
+| one row per (day, hour) | hBoost `step`, linear leaves | **0.745** | **0.776** | **0.682** | **0.712** |
+| | hBoost `step` | 0.749 | 0.815 | 0.743 | 0.777 |
 | | CatBoost | 0.758 | 0.807 | 0.708 | 0.756 |
 | | XGBoost | 0.752 | 0.816 | 0.751 | 0.790 |
 | | LightGBM | 0.796 | 0.907 | 0.735 | 0.783 |
-| one row per day | HorizonBoost `trajectory`, linear leaves | 0.810 | 0.791 | **0.720** | **0.727** |
-| | HorizonBoost `trajectory` | 0.841 | 0.824 | 0.790 | 0.779 |
+| one row per day | hBoost `trajectory`, linear leaves | 0.810 | 0.791 | **0.720** | **0.727** |
+| | hBoost `trajectory` | 0.841 | 0.824 | 0.790 | 0.779 |
 | | CatBoost `MultiRMSE` | **0.808** | **0.790** | n/a | n/a |
 | | XGBoost `multi_output_tree` | 0.850 | 0.817 | 0.781 | 0.768 |
 | | LightGBM, 24 models | 0.833 | 0.807 | 0.799 | 0.783 |
 
-With constant leaves HorizonBoost is on par with the established libraries. With linear leaves,
+With constant leaves hBoost is on par with the established libraries. With linear leaves,
 the default, and the L1 loss it is ahead of them: 0.027 below CatBoost, the runner-up (95% interval 0.012 to 0.042,
 resampling weeks). With the L2 loss its lead over CatBoost and XGBoost in MAE is within the noise.
 LightGBM's own version, `linear_tree`, has no L1 loss and did not help it with L2 (0.809 against
 0.796). Linear leaves were one of about a dozen setups tried, listed below; the year before the test
-year favours them too. Early test results prompted a look at HorizonBoost's
+year favours them too. Early test results prompted a look at hBoost's
 weaknesses, although the resulting fixes were diagnosed on earlier years only.
 
 Speed on the German market: 1,456 training days, up to 32 leaves, L2 loss, 300 rounds with one row per
@@ -172,17 +172,17 @@ of two runs, taken in turn on a 10-core machine.
 
 | Layout | Model | Train, 1 thread | Train, 4 threads | Predict, 1 thread | Predict, 4 threads |
 |---|---|---|---|---|---|
-| one row per (day, hour) | HorizonBoost `step` | **7.4 s** | **2.8 s** | 48 ms | 13 ms |
-| | HorizonBoost `Thief`, normalised by the mean | 31.2 s | 10.8 s | 122 ms | 43 ms |
+| one row per (day, hour) | hBoost `step` | **7.4 s** | **2.8 s** | 48 ms | 13 ms |
+| | hBoost `Thief`, normalised by the mean | 31.2 s | 10.8 s | 122 ms | 43 ms |
 | | CatBoost | 38.4 s | 10.1 s | **25 ms** | **8 ms** |
 | | XGBoost | 11.6 s | 5.5 s | 29 ms | 9 ms |
 | | LightGBM | 9.9 s | 4.2 s | 96 ms | 27 ms |
-| one row per day | HorizonBoost `trajectory` | **2.2 s** | **0.8 s** | 1.4 ms | 0.8 ms |
+| one row per day | hBoost `trajectory` | **2.2 s** | **0.8 s** | 1.4 ms | 0.8 ms |
 | | CatBoost `MultiRMSE` | 23.2 s | 6.7 s | **1.0 ms** | **0.7 ms** |
 | | XGBoost `multi_output_tree` | 37.7 s | 20.7 s | 1.5 ms | **0.7 ms** |
 | | LightGBM, 24 models | 23.0 s | 12.5 s | 86 ms | 28 ms |
 
-With its default linear leaves, a single HorizonBoost model trains fastest in every setup, by a wide margin with
+With its default linear leaves, a single hBoost model trains fastest in every setup, by a wide margin with
 one row per day. With one row per (day, hour) it predicts more slowly than CatBoost and XGBoost. `Thief` trains
 four models, which takes about four times as long.
 
@@ -191,9 +191,9 @@ With one row per (day, hour), average of the five markets:
 
 | Model | Spikes caught, L2 / L1 loss | Error in spikes, L2 / L1 | Lows caught, L2 / L1 | Error in lows, L2 / L1 |
 |---|---|---|---|---|
-| HorizonBoost `Thief`, normalised | **64% / 65%** | **0.77 / 0.78** | **60% / 60%** | **0.66 / 0.67** |
-| HorizonBoost `step`, linear leaves | 59% / 61% | 0.86 / 0.90 | 58% / 59% | 0.73 / 0.67 |
-| HorizonBoost `step`, constant leaves | 60% / 58% | 0.84 / 1.00 | 57% / 57% | 0.77 / 0.71 |
+| hBoost `Thief`, normalised | **64% / 65%** | **0.77 / 0.78** | **60% / 60%** | **0.66 / 0.67** |
+| hBoost `step`, linear leaves | 59% / 61% | 0.86 / 0.90 | 58% / 59% | 0.73 / 0.67 |
+| hBoost `step`, constant leaves | 60% / 58% | 0.84 / 1.00 | 57% / 57% | 0.77 / 0.71 |
 | CatBoost, normalised by the mean | 63% / 64% | 0.81 / 0.83 | 59% / 57% | 0.74 / 0.73 |
 | CatBoost | 61% / 60% | 0.84 / 0.96 | 57% / 59% | 0.79 / 0.69 |
 | XGBoost | 59% / 60% | 0.88 / 0.96 | 56% / 56% | 0.75 / 0.74 |
@@ -210,16 +210,16 @@ absolute error in euros per MWh for 2016, the last year all five datasets share:
 
 | Model | Loss | Germany only | + yesterday's prices | + past week's prices | + their other series |
 |---|---|---|---|---|---|
-| HorizonBoost `step` | L1 | **3.45** | 3.47 | 3.69 | 3.85 |
+| hBoost `step` | L1 | **3.45** | 3.47 | 3.69 | 3.85 |
 | CatBoost | L1 | **3.61** | 3.62 | 3.71 | 3.90 |
 | XGBoost | L1 | 3.54 | **3.49** | 3.76 | 3.87 |
 | LightGBM | L1 | **3.56** | 3.60 | 3.73 | 3.98 |
-| HorizonBoost `step` | L2 | 3.80 | **3.67** | 3.78 | 4.18 |
+| hBoost `step` | L2 | 3.80 | **3.67** | 3.78 | 4.18 |
 | CatBoost | L2 | 4.28 | **3.97** | 4.05 | 4.15 |
 | XGBoost | L2 | 3.80 | **3.68** | 4.04 | 4.24 |
 | LightGBM | L2 | **3.80** | 3.90 | 4.04 | 4.08 |
 
-The other HorizonBoost settings, on the same five markets. Leaves are constant unless
+The other hBoost settings, on the same five markets. Leaves are constant unless
 `linear_leaves` is listed. Test errors are relative to the naive
 forecast. The tuning column is the change in error against `step` in the year before the test year,
 which is the fairer basis for choosing a setting:
@@ -289,9 +289,9 @@ hourly test-year forecasts, `benchmarks/spikes.py` prints the spike and low resu
 ## Development
 
 ```bash
-cargo test --release -p horizonboost-core
+cargo test --release -p hboost-core
 maturin develop --release && pytest
 ```
 
-`crates/horizonboost-core` is plain Rust without Python dependencies, `crates/horizonboost-py` holds
-the bindings, and `python/horizonboost` the user-facing API.
+`crates/hboost-core` is plain Rust without Python dependencies, `crates/hboost-py` holds
+the bindings, and `python/hboost` the user-facing API.

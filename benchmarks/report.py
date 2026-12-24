@@ -12,15 +12,15 @@ import spikes
 TITLE = "Normalising prices improves forecasts more than switching library"
 LEAD = (
     "Four boosting libraries forecast day-ahead electricity prices in five markets. When every series is "
-    "scaled by its past week, the mean absolute error of HorizonBoost’s best setup is 40% below a naive "
+    "scaled by its past week, the mean absolute error of hBoost’s best setup is 40% below a naive "
     "forecast, and CatBoost’s 37%. Without scaling, they reach 34% and 29%. The default "
-    "HorizonBoost trains 1.5 times as fast as the next library with one row per hour and 9 times as fast with "
+    "hBoost trains 1.5 times as fast as the next library with one row per hour and 9 times as fast with "
     "one row per day, on four threads. Its best setup takes about as long as CatBoost."
 )
 
 SETUP_TITLE = "Normalising helps most, and Thief adds to it"
 SETUP_TEXT = (
-    "Normalising lowers the mean absolute error of HorizonBoost with linear leaves by 9% to 12%, with Nord Pool "
+    "Normalising lowers the mean absolute error of hBoost with linear leaves by 9% to 12%, with Nord Pool "
     "gaining most. It is not an advantage of one library, since CatBoost gains 10%. Scaling by the mean is "
     "fragile: after a French price spike in November 2016, Thief trained on absolute error forecast far too high for a week. "
     "The median avoids that. In the tuning year, the median was the better choice for "
@@ -34,7 +34,7 @@ RESIDUAL_TEXT = (
     "grid zone, Amprion, while wind and solar are national. In the years before the tuning year, the price correlates "
     "0.70 with the plain difference and 0.83 with load minus 0.4 times wind and solar. Adding the latter as an input lowers "
     "the mean absolute error of the normalised setups by 4% to 9%, and their tuning-year error by 2% to 5%. Without "
-    "normalising, the test error also falls, but HorizonBoost’s tuning-year error does not."
+    "normalising, the test error also falls, but hBoost’s tuning-year error does not."
 )
 
 JOINT_TITLE = "Other markets’ data does not improve the German forecast"
@@ -64,10 +64,10 @@ def chosen(runs, model, layout, by_objective):
 both = lambda name: {"l1": name, "l2": name}  # noqa: E731
 models = pd.concat(
     [
-        acc.loc[~acc.model.isin(["naive", "horizonboost"]), columns],
-        chosen(variants, "horizonboost", "long", both("step-linear")),
-        chosen(variants, "horizonboost", "wide", both("trajectory-linear")),
-        chosen(variants, "horizonboost best", "long", spikes.BEST),
+        acc.loc[~acc.model.isin(["naive", "hboost"]), columns],
+        chosen(variants, "hboost", "long", both("step-linear")),
+        chosen(variants, "hboost", "wide", both("trajectory-linear")),
+        chosen(variants, "hboost best", "long", spikes.BEST),
         chosen(trial, "catboost normalised", "long", both("norm-catboost")),
     ]
 ).round(4)
@@ -108,16 +108,16 @@ for market in spikes.MARKETS:
 joint = pd.read_json(here / "joint.jsonl", lines=True)
 joint = joint[["model", "objective", "inputs", "mae", "rmse", "tuning_error"]].round(4)
 
-# HorizonBoost setups next to CatBoost. A trial is not part of the library.
+# hBoost setups next to CatBoost. A trial is not part of the library.
 SETUPS = [
-    ("HorizonBoost, constant leaves", "accuracy", dict(model="horizonboost", layout="long")),
-    ("HorizonBoost, linear leaves", "variants", dict(variant="step-linear")),
-    ("HorizonBoost, Thief", "variants", dict(variant="thief")),
-    ("HorizonBoost, normalised by mean", "variants", dict(variant="step-linear-normalize")),
-    ("HorizonBoost, normalised by median", "variants", dict(variant="step-linear-median")),
-    ("HorizonBoost, Thief, normalised by mean", "variants", dict(variant="thief-normalize")),
-    ("HorizonBoost, Thief, normalised by median", "variants", dict(variant="thief-median")),
-    ("HorizonBoost, Fourier weights (trial)", "trial", dict(variant="fourier")),
+    ("hBoost, constant leaves", "accuracy", dict(model="hboost", layout="long")),
+    ("hBoost, linear leaves", "variants", dict(variant="step-linear")),
+    ("hBoost, Thief", "variants", dict(variant="thief")),
+    ("hBoost, normalised by mean", "variants", dict(variant="step-linear-normalize")),
+    ("hBoost, normalised by median", "variants", dict(variant="step-linear-median")),
+    ("hBoost, Thief, normalised by mean", "variants", dict(variant="thief-normalize")),
+    ("hBoost, Thief, normalised by median", "variants", dict(variant="thief-median")),
+    ("hBoost, Fourier weights (trial)", "trial", dict(variant="fourier")),
     ("CatBoost", "accuracy", dict(model="catboost", layout="long")),
     ("CatBoost, normalised by mean (trial)", "trial", dict(variant="norm-catboost")),
 ]
@@ -131,11 +131,11 @@ for name, file, keys in SETUPS:
 
 # Germany with and without load minus 0.4 times wind and solar.
 RESIDUAL = {
-    "HorizonBoost, linear leaves": "step-linear",
-    "HorizonBoost, normalised by mean": "step-linear-normalize",
-    "HorizonBoost, normalised by median": "step-linear-median",
-    "HorizonBoost, Thief, normalised by mean": "thief-normalize",
-    "HorizonBoost, Thief, normalised by median": "thief-median",
+    "hBoost, linear leaves": "step-linear",
+    "hBoost, normalised by mean": "step-linear-normalize",
+    "hBoost, normalised by median": "step-linear-median",
+    "hBoost, Thief, normalised by mean": "thief-normalize",
+    "hBoost, Thief, normalised by median": "thief-median",
     "CatBoost": None,
 }
 runs = pd.read_json(here / "residual.jsonl", lines=True).query("residual == 0.4")

@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/horizonboost-core", "crates/horizonboost-py"]
+members = ["crates/hboost-core", "crates/hboost-py"]
 resolver = "2"
 
 [workspace.package]

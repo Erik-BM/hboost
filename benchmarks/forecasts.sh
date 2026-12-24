@@ -5,7 +5,7 @@ export -f run
 for market in BE DE FR NP PJM; do
   echo "--market $market --model naive"
   for objective in l2 l1; do
-    for model in horizonboost catboost lightgbm xgboost; do
+    for model in hboost catboost lightgbm xgboost; do
       echo "--market $market --model $model --objective $objective"
     done
   done

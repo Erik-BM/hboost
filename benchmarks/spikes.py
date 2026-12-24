@@ -12,11 +12,11 @@ import numpy as np
 import pandas as pd
 
 MARKETS = ["DE", "BE", "FR", "NP", "PJM"]
-# Where the forecasts are saved. The best HorizonBoost setup is the one with the lowest error in the
+# Where the forecasts are saved. The best hBoost setup is the one with the lowest error in the
 # tuning year; the second CatBoost gets inputs normalised by their mean.
 MODELS = {
-    "horizonboost": "forecasts/{market}-horizonboost-{objective}-step-linear.npy",
-    "horizonboost best": "forecasts/{market}-horizonboost-{objective}-{best}.npy",
+    "hboost": "forecasts/{market}-hboost-{objective}-step-linear.npy",
+    "hboost best": "forecasts/{market}-hboost-{objective}-{best}.npy",
     "catboost": "forecasts/{market}-catboost-{objective}.npy",
     "catboost normalised": "trial/{market}-{objective}-norm-catboost.npy",
     "xgboost": "forecasts/{market}-xgboost-{objective}.npy",

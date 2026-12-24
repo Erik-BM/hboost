@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from horizonboost import make_windows, rolling_origin_splits
+from hboost import make_windows, rolling_origin_splits
 
 
 def test_windows_line_up_past_target_and_future():

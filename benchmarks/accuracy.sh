@@ -6,7 +6,7 @@ export -f run
 for market in BE DE FR NP PJM; do
   echo "--market $market --model naive"
   for objective in l2 l1; do
-    for model in horizonboost catboost lightgbm xgboost; do
+    for model in hboost catboost lightgbm xgboost; do
       for layout in long wide; do
         # CatBoost has no multi-output absolute-error loss.
         [ "$objective$model$layout" = l1catboostwide ] && continue

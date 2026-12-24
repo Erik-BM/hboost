@@ -10,7 +10,7 @@ from typing import Any
 
 import numpy as np
 
-from ._model import HorizonBoost, _plain, _same_length, _targets, _windows
+from ._model import HBoost, _plain, _same_length, _targets, _windows
 from ._scale import Scaler
 
 _LEVELS = ("period", "blocks", "steps", "direct")
@@ -26,7 +26,7 @@ class Thief:
 
     Parameters
     ----------
-    model : an unfitted ``HorizonBoost`` whose parameters every level uses. The levels above the
+    model : an unfitted ``HBoost`` whose parameters every level uses. The levels above the
         steps always use ``strategy="trajectory"``. Baselines, quantiles and monotonic constraints
         do not survive the split and are refused. ``normalize`` applies once, before the split.
     blocks : one label per step of a period; steps with the same label form a block.
@@ -41,7 +41,7 @@ class Thief:
 
     def __init__(
         self,
-        model: HorizonBoost,
+        model: HBoost,
         blocks: Sequence[Hashable],
         *,
         period: int = 24,
@@ -69,7 +69,7 @@ class Thief:
         sample_weight: np.ndarray | None = None,
         eval_set: tuple[np.ndarray, ...] | None = None,
     ) -> Thief:
-        """Train every level. The arguments are those of ``HorizonBoost.fit``.
+        """Train every level. The arguments are those of ``HBoost.fit``.
 
         A period with missing targets only trains the direct model.
         """
@@ -158,15 +158,15 @@ class Thief:
     @classmethod
     def load(cls, path: str | Path) -> Thief:
         state = json.loads(Path(path).read_text())
-        state["model"] = HorizonBoost._from_state(state["model"])
-        state["models_"] = {k: HorizonBoost._from_state(m) for k, m in state["models_"].items()}
+        state["model"] = HBoost._from_state(state["model"])
+        state["models_"] = {k: HBoost._from_state(m) for k, m in state["models_"].items()}
         scaler = state.get("_scaler")  # Older files have none.
         state["_scaler"] = None if scaler is None else Scaler(**scaler)
         thief = cls.__new__(cls)
         thief.__dict__.update(state)
         return thief
 
-    def _new_models(self) -> dict[str, HorizonBoost]:
+    def _new_models(self) -> dict[str, HBoost]:
         if len(self.blocks) != self.period or len(set(self.blocks)) < 2:
             raise ValueError(f"blocks needs a label for each of {self.period} steps, and at least two labels")
         if not 0 <= self.direct < 1:
@@ -190,7 +190,7 @@ class Thief:
                 raise ValueError("normalize applies to all levels; set it on the model")
             self.model._check_scaling([])
             params |= {"normalize": "none", "normalize_future": None}
-            models[level] = HorizonBoost(**params)
+            models[level] = HBoost(**params)
         return models
 
     def _check_shapes(self, X: np.ndarray, horizon: int) -> None:

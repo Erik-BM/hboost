@@ -1,4 +1,4 @@
-use horizonboost_core::*;
+use hboost_core::*;
 
 /// Deterministic noise in [0, 1).
 fn noise(n: usize, seed: u64) -> Vec<f32> {

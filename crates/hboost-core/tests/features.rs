@@ -1,4 +1,4 @@
-use horizonboost_core::{Binner, Channel, Stat, Windows};
+use hboost_core::{Binner, Channel, Stat, Windows};
 
 fn channel(stat: Stat, window: usize) -> Channel {
     Channel {

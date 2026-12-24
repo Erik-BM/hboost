@@ -5,7 +5,7 @@ import warnings
 import numpy as np
 import pytest
 
-from horizonboost import HorizonBoost, Thief
+from hboost import HBoost, Thief
 
 PEAK = [0] * 8 + [1] * 12 + [0] * 4
 
@@ -26,7 +26,7 @@ def moving(n=500, targets=1, seed=0):
 
 def small(**params):
     base = dict(strategy="step", seasonal_lags=[24], n_estimators=60, learning_rate=0.2, max_leaves=8)
-    return HorizonBoost(**base | dict(normalize="mean", normalize_future={0: 1}) | params)
+    return HBoost(**base | dict(normalize="mean", normalize_future={0: 1}) | params)
 
 
 def mae(a, b):
@@ -107,7 +107,7 @@ def test_layouts_saving_and_pickling(tmp_path):
         pred = model.predict(X, X_future=F)
         assert pred.shape == shape and pred.dtype == np.float32
         model.save(tmp_path / "m.json")
-        for copy in (HorizonBoost.load(tmp_path / "m.json"), pickle.loads(pickle.dumps(model))):
+        for copy in (HBoost.load(tmp_path / "m.json"), pickle.loads(pickle.dumps(model))):
             np.testing.assert_array_equal(copy.predict(X, X_future=F), pred)
             np.testing.assert_array_equal(copy.fit(X, target, X_future=F).predict(X, X_future=F), pred)
     assert (np.diff(pred, axis=-1) >= 0).all()
@@ -216,7 +216,7 @@ def test_thief_levels_stop_on_the_original_loss():
     model = small(n_estimators=100, early_stopping_rounds=5)
     parts = dict(X_future=F[:200], eval_set=(X[200:], y[200:], F[200:]))
     thief = Thief(model, PEAK).fit(X[:200], y[:200], **parts)
-    alone = HorizonBoost(**model.get_params()).fit(X[:200], y[:200], **parts)
+    alone = HBoost(**model.get_params()).fit(X[:200], y[:200], **parts)
     assert thief.models_["direct"].n_rounds_ == alone.n_rounds_
     with pytest.raises(ValueError, match="normalize"):
         Thief(model, PEAK, levels={"steps": {"normalize": "none"}}).fit(X, y, X_future=F)

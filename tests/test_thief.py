@@ -3,7 +3,7 @@ import pickle
 import numpy as np
 import pytest
 
-from horizonboost import HorizonBoost, Thief
+from hboost import HBoost, Thief
 
 PEAK = [0] * 8 + [1] * 12 + [0] * 4
 
@@ -22,7 +22,7 @@ def days(n=400, horizon=24, targets=1, seed=0):
 
 
 def small(**params):
-    return HorizonBoost(
+    return HBoost(
         **{"strategy": "step", "n_estimators": 60, "learning_rate": 0.2, "max_leaves": 8} | params
     )
 

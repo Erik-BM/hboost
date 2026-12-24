@@ -1,10 +1,10 @@
-"""Day-ahead electricity prices: HorizonBoost against LightGBM, XGBoost and CatBoost.
+"""Day-ahead electricity prices: hBoost against LightGBM, XGBoost and CatBoost.
 
 Every model sees the same information: 168 hours of price and two exogenous series, the
 day-ahead forecasts of those two series for the 24 target hours, and the day of the week.
 
 Layouts
-  wide  one row per day. HorizonBoost, CatBoost (MultiRMSE) and XGBoost (multi_output_tree) fit all
+  wide  one row per day. hBoost, CatBoost (MultiRMSE) and XGBoost (multi_output_tree) fit all
         24 hours with one model; LightGBM has no such mode and fits 24 models.
   long  one row per (day, hour), with the hour, its own exogenous forecasts and same-hour lags.
 
@@ -12,14 +12,14 @@ Protocol: the last 364 days are the test set and the 364 days before them pick t
 column sampling and number of rounds. Each model is then refitted once on everything before the
 test set. Run one model per process: the libraries bundle conflicting OpenMP runtimes.
 
-  python benchmarks/epf.py accuracy --market DE --model horizonboost --layout wide
-  python benchmarks/epf.py speed    --market DE --model horizonboost --layout wide
-  python benchmarks/epf.py forecast --market DE --model horizonboost --layout long
+  python benchmarks/epf.py accuracy --market DE --model hboost --layout wide
+  python benchmarks/epf.py speed    --market DE --model hboost --layout wide
+  python benchmarks/epf.py forecast --market DE --model hboost --layout long
 
 The forecast task refits the settings recorded in accuracy.jsonl and saves the test-year forecasts
 as benchmarks/forecasts/MARKET-MODEL-OBJECTIVE.npy, one value per hour (long layout only).
 
-With --variant the accuracy task tests one HorizonBoost setup, or LightGBM's linear-tree, and saves its forecasts.
+With --variant the accuracy task tests one hBoost setup, or LightGBM's linear-tree, and saves its forecasts.
 
 With --inputs the accuracy task forecasts one market from several, on the dates that all five share
 (2013 to 2016, so the test year is 2016 for every input set), and saves the forecasts too:
@@ -37,7 +37,7 @@ import time
 from pathlib import Path
 
 LR = 0.1
-# Leaves are constant unless a setup says otherwise, although HorizonBoost now defaults to lines.
+# Leaves are constant unless a setup says otherwise, although hBoost now defaults to lines.
 VARIANTS = {
     "trajectory": dict(strategy="trajectory"),
     "step": dict(strategy="step"),
@@ -88,7 +88,7 @@ os.environ["RAYON_NUM_THREADS"] = os.environ["OMP_NUM_THREADS"] = str(args.threa
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 
-from horizonboost import HorizonBoost, Thief, make_windows  # noqa: E402
+from hboost import HBoost, Thief, make_windows  # noqa: E402
 
 # Directions of the future inputs: two series, which differ between the markets, and the weekday.
 DIRECTIONS = {
@@ -170,7 +170,7 @@ def stacked(data, train, reach):
     X, y, F = train
     n = len(X)
     if n not in first_stage:
-        fit = lambda rows: HorizonBoost(  # noqa: E731
+        fit = lambda rows: HBoost(  # noqa: E731
             objective=args.objective, strategy="step", seasonal_lags=SEASONS, n_estimators=200,
             learning_rate=LR, max_leaves=32, colsample=0.3, min_samples_leaf=MIN_LEAF, max_bins=BINS,
             linear_leaves=False,
@@ -188,7 +188,7 @@ def stacked(data, train, reach):
     return data[0], data[1], np.concatenate([data[2], near], axis=2).astype(np.float32)
 
 
-def fit_horizonboost(train, rounds, size, colsample, val=None):
+def fit_hboost(train, rounds, size, colsample, val=None):
     setup = VARIANTS[args.variant or ("step" if args.layout == "long" else "trajectory")]
     if "stack" in setup:
         reach, plain = setup["stack"], train
@@ -209,7 +209,7 @@ def fit_setup(setup, train, rounds, size, colsample, val):
     direct = setup.get("thief")
     setup = {k: v for k, v in setup.items() if k != "thief"}
     several = direct is not None and not np.isscalar(rounds)
-    m = HorizonBoost(
+    m = HBoost(
         objective=args.objective,
         seasonal_lags=SEASONS if setup["strategy"] == "step" else [],
         **{"learning_rate": LR, "linear_leaves": False} | setup,
@@ -370,7 +370,7 @@ if args.model == "naive":
     if args.task == "forecast" or args.inputs:
         save(naive(w))
 else:
-    if args.model == "horizonboost":
+    if args.model == "hboost":
         view = lambda s: (w.X[s], w.y[s], w.X_future[s])  # noqa: E731
     else:
         X, y = tabular(w, args.layout)
