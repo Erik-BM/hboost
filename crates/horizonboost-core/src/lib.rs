@@ -1,0 +1,43 @@
+//! Gradient boosting for forecasting: `(N, T_in, F)` windows in, `(N, T_out, K)` horizons out.
+
+// `ensure!` negates its condition on purpose: a NaN parameter must fail the check.
+#![allow(clippy::neg_cmp_op_on_partial_ord)]
+
+mod binning;
+mod booster;
+mod data;
+mod features;
+mod grower;
+mod monotone;
+mod objective;
+mod params;
+mod rng;
+
+pub use binning::Binner;
+pub use booster::{fit, Feature, FitData, Importance, Model, Progress};
+pub use data::Windows;
+pub use features::{Channel, Stat};
+pub use params::{Baseline, Objective, Params, Strategy};
+
+/// Invalid input or parameters.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Error(pub String);
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Error {}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+macro_rules! ensure {
+    ($cond:expr, $($msg:tt)*) => {
+        if !$cond {
+            return Err($crate::Error(format!($($msg)*)));
+        }
+    };
+}
+pub(crate) use ensure;

@@ -1,0 +1,23 @@
+[build-system]
+requires = ["maturin>=1.7,<2"]
+build-backend = "maturin"
+
+[project]
+name = "horizonboost"
+version = "0.1.0"
+description = "Gradient boosting that maps a lookback window to a whole forecast horizon"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.24"]
+
+[dependency-groups]
+dev = ["pytest"]
+bench = ["catboost", "lightgbm", "xgboost", "pandas", "scikit-learn"]
+
+[tool.maturin]
+python-source = "python"
+module-name = "horizonboost._core"
+manifest-path = "crates/horizonboost-py/Cargo.toml"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

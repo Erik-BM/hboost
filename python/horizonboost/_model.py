@@ -1,0 +1,418 @@
+"""The estimator: ``(N, T_in, F)`` windows in, ``(N, T_out, K)`` forecasts out."""
+
+from __future__ import annotations
+
+import inspect
+import json
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from . import _core
+from ._scale import KINDS, Scaler
+from ._windows import compact, purge_gap
+
+_OBJECTIVES = ("l2", "l1", "huber", "quantile")
+_BASELINES = ("none", "last", "mean")
+
+
+class HorizonBoost:
+    """Gradient boosted trees over lookback windows.
+
+    Parameters
+    ----------
+    objective : ``"l2"``, ``"l1"``, ``"huber"`` or ``"quantile"``.
+    quantiles : increasing levels in (0, 1); required by ``"quantile"``.
+    huber_delta : residual size at which the Huber loss turns linear.
+    strategy : ``"trajectory"`` grows one tree per round for the whole horizon, each leaf holding
+        a ``(T_out, K)`` trajectory. ``"step"`` treats every (window, step) pair as a row, which
+        lets splits use the forecast step, step-aligned ``X_future`` and ``seasonal_lags``.
+        ``"causal"`` grows one tree per step and round. Each step starts from the forecast of the
+        step before and boosts what is left, so no step depends on a later one or its inputs.
+    lags : raw lags available to splits, 0 being the last observed step. Default: all.
+    rolling_windows, rolling_stats : trailing summaries offered next to raw lags. Statistics are
+        ``"mean"``, ``"std"``, ``"min"``, ``"max"`` and ``"diff"`` (last minus first).
+    seasonal_lags : seasons ``s`` for which a step sees the latest observation at its own phase
+        (``strategy="step"`` only).
+    neighbors : steps on either side whose forecast from the previous round a step may look at, as
+        ``n`` or ``(before, after)`` (``strategy="step"`` only). ``(n, 0)`` only looks back.
+    extrapolate : let a leaf that reaches the outermost bin of an input continue as a straight line,
+        up to twice as far beyond the bin's edge as the training data.
+    linear_leaves : give every leaf a slope in the past or future input, among those it was split on,
+        that fits best. Without ``extrapolate`` the line ends where the leaf's training data does.
+        ``False`` keeps leaves constant.
+    monotone, monotone_future : inputs of ``X`` and ``X_future`` with which forecasts may only rise
+        (1) or only fall (-1), as one entry per feature or ``{feature: direction}``. Every step and
+        quantile obeys. In ``X`` this covers all lags of the feature and rules out its rolling
+        ``"std"`` and ``"diff"``.
+    baseline : ``"none"``, ``"last"``, ``"mean"`` or ``("seasonal", s)``. Trees learn the deviation
+        from this forecast, which lets the model follow levels it was not trained on.
+    normalize : ``"none"``, or put every window on a common scale: subtract the center of each past
+        feature, divide by its spread, and turn the forecast back. ``"mean"`` takes the mean and
+        standard deviation, ``"median"`` the median and interquartile range, which a single spike
+        does not move. Both numbers become inputs as well. Helps when level and spread drift. The
+        loss keeps its original units. Not for ``"huber"`` or ``monotone``, and windows that overlap
+        are no longer stored once.
+    normalize_future : ``{feature of X_future: feature of X}``, future inputs to put on the scale of
+        a past feature, such as a load forecast on that of the load. Needs ``normalize``.
+    target_features : input feature holding the history of each target, needed by ``baseline`` and
+        ``normalize``. Defaults to ``0..K``.
+    subsample, subsample_block : fraction of windows per tree, drawn in blocks of consecutive
+        windows. The default block covers one horizon.
+    sketch_dim : gradient dimensions used to search splits (1, 2, 4, 8 or 16). Leaf values always
+        use every output.
+    early_stopping_rounds : 0 disables it. Without an ``eval_set``, the latest
+        ``validation_fraction`` of the windows is held out and training windows whose targets
+        overlap it are dropped.
+
+    After fitting, ``n_rounds_`` is the number of boosting rounds kept and ``n_trees_`` the number
+    of trees. They differ for ``strategy="causal"``.
+    """
+
+    def __init__(
+        self,
+        *,
+        objective: str = "l2",
+        quantiles: Sequence[float] | None = None,
+        huber_delta: float = 1.0,
+        strategy: str = "trajectory",
+        n_estimators: int = 300,
+        learning_rate: float = 0.05,
+        max_leaves: int = 31,
+        max_depth: int = 0,
+        min_samples_leaf: int = 20,
+        lambda_l2: float = 1.0,
+        min_split_gain: float = 0.0,
+        max_bins: int = 64,
+        subsample: float = 1.0,
+        subsample_block: int = 0,
+        colsample: float = 1.0,
+        sketch_dim: int = 4,
+        lags: Sequence[int] | None = None,
+        rolling_windows: Sequence[int] = (),
+        rolling_stats: Sequence[str] = ("mean", "std"),
+        seasonal_lags: Sequence[int] = (),
+        neighbors: int | tuple[int, int] = 0,
+        extrapolate: bool = False,
+        linear_leaves: bool = True,
+        monotone: Sequence[int] | Mapping[int, int] | None = None,
+        monotone_future: Sequence[int] | Mapping[int, int] | None = None,
+        baseline: str | tuple[str, int] = "none",
+        normalize: str = "none",
+        normalize_future: Mapping[int, int] | None = None,
+        target_features: Sequence[int] | None = None,
+        early_stopping_rounds: int = 0,
+        validation_fraction: float = 0.1,
+        seed: int = 0,
+    ) -> None:
+        values = locals()
+        for name in self._param_names():
+            setattr(self, name, values[name])
+
+    @classmethod
+    def _param_names(cls) -> list[str]:
+        return [p for p in inspect.signature(HorizonBoost.__init__).parameters if p != "self"]
+
+    def get_params(self, deep: bool = True) -> dict[str, Any]:
+        return {name: getattr(self, name) for name in self._param_names()}
+
+    def set_params(self, **params: Any) -> HorizonBoost:
+        unknown = params.keys() - set(self._param_names())
+        if unknown:
+            raise ValueError(f"unknown parameters: {', '.join(sorted(unknown))}")
+        for name, value in params.items():
+            setattr(self, name, value)
+        return self
+
+    def __repr__(self) -> str:
+        defaults = inspect.signature(HorizonBoost.__init__).parameters
+        changed = {k: v for k, v in self.get_params().items() if v != defaults[k].default}
+        return f"HorizonBoost({', '.join(f'{k}={v!r}' for k, v in changed.items())})"
+
+    def fit(
+        self,
+        X: np.ndarray,
+        y: np.ndarray,
+        *,
+        X_future: np.ndarray | None = None,
+        sample_weight: np.ndarray | None = None,
+        eval_set: tuple[np.ndarray, ...] | None = None,
+        verbose: int = 0,
+        callback: Callable[[int, float, float | None], Any] | None = None,
+    ) -> HorizonBoost:
+        """Train on windows in time order.
+
+        ``y`` is ``(N, T_out, K)``, or ``(N, T_out)`` for one target; NaN targets are ignored.
+        ``X_future`` is ``(N, T_out, F_future)``. ``eval_set`` is ``(X, y)``,
+        ``(X, y, X_future)`` or ``(X, y, X_future, sample_weight)``. ``verbose=n`` prints the loss
+        every ``n`` rounds, and ``callback(round, train_loss, eval_loss)`` may raise to abort.
+        """
+        X, y = _windows(X, "X"), np.asarray(y)
+        squeeze = y.ndim == 2
+        y = _targets(y)
+        X_future = None if X_future is None else _windows(X_future, "X_future")
+        weight = None if sample_weight is None else np.asarray(sample_weight)
+        _same_length(X=X, y=y, X_future=X_future, sample_weight=weight)
+        horizon, n_targets = y.shape[1:]
+        params = self._core_params(n_targets)
+        n_future = 0 if X_future is None else X_future.shape[2]
+        params["monotone"] = _directions(self.monotone, X.shape[2], "monotone")
+        params["monotone_future"] = _directions(self.monotone_future, n_future, "monotone_future")
+        self._check_scaling(params["monotone"])
+
+        train = slice(None)
+        held_out = None
+        if eval_set is not None:
+            ex, ey, *rest = eval_set
+            ex, ey = _windows(ex, "eval X"), _targets(np.asarray(ey))
+            ef = _windows(rest[0], "eval X_future") if rest and rest[0] is not None else None
+            ew = np.asarray(rest[1]) if len(rest) > 1 and rest[1] is not None else None
+            _same_length(X=ex, y=ey, X_future=ef, sample_weight=ew)
+            if ey.shape[1:] != y.shape[1:]:
+                raise ValueError(f"eval y has shape {ey.shape}, expected (N, {horizon}, {n_targets})")
+            held_out = (ex, ey, ef, ew)
+        elif self.early_stopping_rounds:
+            train, val = self._ordered_holdout(X, horizon)
+            held_out = tuple(None if a is None else a[val] for a in (X, y, X_future, weight))
+        fitted = tuple(None if a is None else a[train] for a in (X, y, X_future, weight))
+
+        scaler, units = None, [1.0, 1.0]
+        if self.normalize != "none":
+            targets = params["target_features"]
+            scaler = Scaler.fit(
+                self.normalize, fitted[0], n_future, targets, self.normalize_future, self.objective
+            )
+            fitted, units[0] = self._scaled(scaler, *fitted)
+            if held_out is not None:
+                held_out, units[1] = self._scaled(scaler, *held_out)
+            if params["monotone_future"]:
+                params["monotone_future"] += [0] * (2 * X.shape[2])
+
+        history: dict[str, list[float]] = {"train": []}
+        if held_out is not None:
+            history["eval"] = []
+
+        def on_round(round: int, train_loss: float, eval_loss: float | None) -> None:
+            train_loss *= units[0]
+            history["train"].append(train_loss)
+            if eval_loss is not None:
+                eval_loss *= units[1]
+                history["eval"].append(eval_loss)
+            if verbose and round % verbose == 0:
+                tail = "" if eval_loss is None else f"  eval {eval_loss:.6g}"
+                print(f"[{round}] train {train_loss:.6g}{tail}")
+            if callback is not None:
+                callback(round, train_loss, eval_loss)
+
+        self._model = _core.fit(
+            json.dumps(params),
+            _pack(*fitted),
+            None if held_out is None else _pack(*held_out),
+            horizon,
+            n_targets,
+            on_round,
+        )
+        self._scaler = scaler
+        self._squeeze = squeeze
+        self._shape = (horizon, n_targets)
+        self.evals_result_ = history
+        self.n_trees_ = self._model.n_trees
+        self.n_rounds_ = self._model.n_rounds
+        self.n_train_ = len(fitted[0])
+        self.n_validation_ = 0 if held_out is None else len(held_out[0])
+        return self
+
+    def predict(self, X: np.ndarray, *, X_future: np.ndarray | None = None) -> np.ndarray:
+        """Forecasts laid out like the training ``y``, plus a last axis for ``quantiles``."""
+        model = self._fitted()
+        X = _windows(X, "X")
+        X_future = None if X_future is None else _windows(X_future, "X_future")
+        _same_length(X=X, X_future=X_future)
+        scaler = getattr(self, "_scaler", None)
+        if scaler is not None:
+            levels = scaler.levels(X)
+            X, X_future = self._scaled_inputs(scaler, levels, X, X_future, self._shape[0])
+        flat = model.predict(compact(X), None if X_future is None else compact(X_future))
+        out = flat.reshape(
+            len(X), *self._shape, *([len(self.quantiles)] if self.objective == "quantile" else [])
+        )
+        if scaler is not None:
+            out = scaler.restore(out, levels)
+        return out[:, :, 0] if self._squeeze else out
+
+    def feature_importances(self) -> list[dict[str, Any]]:
+        """Total gain and number of splits per split feature, largest gain first."""
+        found = json.loads(self._fitted().importance_json())
+        scaler = getattr(self, "_scaler", None)
+        for i, item in enumerate(found if scaler is not None else []):
+            level = item["feature"] - scaler.n_future if item["kind"].startswith("future") else -1
+            if level >= 0:  # Added by ``normalize``.
+                stat, feature = divmod(level, len(scaler.spread))
+                own = dict(kind="level", feature=feature, stat=("center", "spread")[stat])
+                found[i] = own | {k: item[k] for k in ("gain", "splits")}
+        return found
+
+    def save(self, path: str | Path) -> None:
+        """Write the parameters and trees to a JSON file."""
+        self._fitted()
+        Path(path).write_text(json.dumps(self.__getstate__(), default=_plain))
+
+    @classmethod
+    def load(cls, path: str | Path) -> HorizonBoost:
+        return cls._from_state(json.loads(Path(path).read_text()))
+
+    @classmethod
+    def _from_state(cls, state: dict[str, Any]) -> HorizonBoost:
+        model = cls()
+        for name in cls._param_names():
+            value = state.get(name)  # Older files lack newer parameters.
+            if isinstance(value, list):  # JSON has no tuples,
+                state[name] = tuple(value)
+            elif isinstance(value, dict):  # nor integer keys.
+                state[name] = {int(k): v for k, v in value.items()}
+        model.__setstate__(state)
+        return model
+
+    def __getstate__(self) -> dict[str, Any]:
+        state = self.__dict__.copy()
+        if "_model" in state:
+            state["_model"] = state["_model"].to_json()
+        if state.get("_scaler") is not None:
+            state["_scaler"] = asdict(state["_scaler"])
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        state = dict(state)
+        if "_model" in state:
+            state["_model"] = _core.Model.from_json(state["_model"])
+        if state.get("_scaler") is not None:
+            state["_scaler"] = Scaler(**state["_scaler"])
+        self.__dict__.update(state)
+
+    def _check_scaling(self, monotone: list[int]) -> None:
+        if self.normalize not in KINDS:
+            raise ValueError(f"normalize must be one of {KINDS}, got {self.normalize!r}")
+        if self.normalize != "none" and any(monotone):
+            raise ValueError("normalize rules out monotone: each past value also moves its window's scale")
+        if self.normalize_future and self.normalize == "none":
+            raise ValueError("normalize_future needs normalize")
+
+    def _scaled_inputs(self, scaler, levels, X, X_future, horizon):
+        ahead = scaler.ahead(X_future, levels, horizon)
+        return scaler.past(X, levels), scaler.with_levels(ahead, levels, horizon, self.strategy == "step")
+
+    def _scaled(self, scaler, X, y, X_future, weight):
+        levels = scaler.levels(X)
+        weight, unit = scaler.weigh(weight, levels)
+        X, X_future = self._scaled_inputs(scaler, levels, X, X_future, y.shape[1])
+        return (X, scaler.shrink(y, levels), X_future, weight), unit
+
+    def _fitted(self) -> _core.Model:
+        if not hasattr(self, "_model"):
+            raise ValueError("this HorizonBoost is not fitted yet")
+        return self._model
+
+    def _ordered_holdout(self, X: np.ndarray, horizon: int) -> tuple[slice, slice]:
+        if not 0 < self.validation_fraction < 1:
+            raise ValueError("validation_fraction must be between 0 and 1")
+        n, stride = len(X), compact(X[:2])[4]
+        # Copied windows do not reveal their spacing, so assume the worst case of one step.
+        gap = purge_gap(horizon, stride if stride < X.shape[1] else 1)
+        start = n - max(1, round(n * self.validation_fraction))
+        if start - gap < 1:
+            raise ValueError(
+                f"{n} windows are too few to hold out {n - start} and drop {gap} overlapping ones; "
+                "pass eval_set instead"
+            )
+        return slice(0, start - gap), slice(start, n)
+
+    def _core_params(self, n_targets: int) -> dict[str, Any]:
+        if self.objective not in _OBJECTIVES:
+            raise ValueError(f"objective must be one of {_OBJECTIVES}, got {self.objective!r}")
+        objective: Any = self.objective
+        if objective == "quantile":
+            if self.quantiles is None or len(self.quantiles) == 0:
+                raise ValueError("objective 'quantile' needs quantiles, e.g. [0.1, 0.5, 0.9]")
+            objective = {"quantile": [float(q) for q in self.quantiles]}
+        elif objective == "huber":
+            objective = {"huber": float(self.huber_delta)}
+
+        baseline: Any = self.baseline
+        if isinstance(baseline, (tuple, list)) and len(baseline) == 2 and baseline[0] == "seasonal":
+            baseline = {"seasonal": int(baseline[1])}
+        elif baseline not in _BASELINES:
+            raise ValueError(f"baseline must be one of {_BASELINES} or ('seasonal', s), got {baseline!r}")
+        neighbors = (self.neighbors,) * 2 if np.ndim(self.neighbors) == 0 else tuple(self.neighbors)
+        if len(neighbors) != 2 or min(neighbors) < 0:
+            raise ValueError(f"neighbors must be n or (before, after), got {self.neighbors!r}")
+        targets = range(n_targets) if self.target_features is None else self.target_features
+
+        same = (
+            "strategy n_estimators learning_rate max_leaves max_depth min_samples_leaf lambda_l2 "
+            "min_split_gain max_bins subsample subsample_block colsample sketch_dim "
+            "early_stopping_rounds seed extrapolate linear_leaves"
+        ).split()
+        params = {name: _plain(getattr(self, name)) for name in same}
+        return params | {
+            "objective": objective,
+            "baseline": baseline,
+            "target_features": [int(f) for f in targets],
+            "lags": None if self.lags is None else sorted({int(v) for v in self.lags}),
+            "rolling_windows": [int(v) for v in self.rolling_windows],
+            "rolling_stats": list(self.rolling_stats),
+            "seasonal_lags": [int(v) for v in self.seasonal_lags],
+            "neighbors": [int(v) for v in neighbors],
+        }
+
+
+def _directions(given: Any, n_features: int, name: str) -> list[int]:
+    """One of -1, 0 and 1 per feature; empty without constraints."""
+    if given is None:
+        return []
+    if isinstance(given, Mapping):
+        if any(not 0 <= f < n_features for f in given):
+            raise ValueError(f"{name} names features {sorted(given)}, but there are {n_features}")
+        given = [given.get(f, 0) for f in range(n_features)]
+    given = [int(v) for v in given]
+    if len(given) != n_features or not set(given) <= {-1, 0, 1}:
+        raise ValueError(f"{name} needs -1, 0 or 1 for each of {n_features} features, got {given}")
+    return given
+
+
+def _plain(v: Any) -> Any:
+    """NumPy scalars and arrays as JSON-ready values."""
+    return v.tolist() if isinstance(v, (np.generic, np.ndarray)) else v
+
+
+def _windows(a: np.ndarray, name: str) -> np.ndarray:
+    a = np.asarray(a)
+    if a.ndim != 3 or 0 in a.shape:
+        raise ValueError(f"{name} must be a non-empty (samples, time, features) array, got {a.shape}")
+    return a
+
+
+def _targets(y: np.ndarray) -> np.ndarray:
+    if y.ndim == 2:
+        y = y[:, :, None]
+    if y.ndim != 3 or 0 in y.shape:
+        raise ValueError(f"y must have shape (samples, horizon[, targets]), got {y.shape}")
+    return y
+
+
+def _same_length(**arrays: np.ndarray | None) -> None:
+    sizes = {k: len(v) for k, v in arrays.items() if v is not None}
+    if len(set(sizes.values())) > 1:
+        raise ValueError(f"arrays differ in number of samples: {sizes}")
+
+
+def _pack(X, y, X_future, weight):
+    flat = lambda a: np.ascontiguousarray(a, dtype=np.float32).reshape(-1)  # noqa: E731
+    return (
+        compact(X),
+        None if X_future is None else compact(X_future),
+        flat(y),
+        None if weight is None else flat(weight),
+    )

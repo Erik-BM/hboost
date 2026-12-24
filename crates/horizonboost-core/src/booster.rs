@@ -1,0 +1,1163 @@
+use crate::binning::Binner;
+use crate::data::Windows;
+use crate::features::{Channel, Stat};
+use crate::grower::{
+    seasonal_lag, split_inputs, step_bins, Column, Grower, Layout, Line, Node, Reach, Table, Tree,
+};
+use crate::monotone::enforce;
+use crate::params::{Baseline, Params, Strategy};
+use crate::rng::Rng;
+use crate::{ensure, Error, Result};
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
+use std::collections::HashMap;
+
+pub struct FitData<'a> {
+    pub x: &'a Windows,
+    pub future: Option<&'a Windows>,
+    /// `(n_samples, horizon, n_targets)`, row-major; NaN entries are ignored.
+    pub y: &'a [f32],
+    pub weight: Option<&'a [f32]>,
+    pub horizon: usize,
+    pub n_targets: usize,
+}
+
+/// Loss after a boosting round.
+#[derive(Debug, Clone, Copy)]
+pub struct Progress {
+    pub round: usize,
+    pub train_loss: f64,
+    pub eval_loss: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Feature {
+    Past {
+        feature: usize,
+        stat: Stat,
+        window: usize,
+        lag: usize,
+    },
+    Seasonal {
+        feature: usize,
+        season: usize,
+    },
+    Step,
+    Future {
+        feature: usize,
+        step: usize,
+    },
+    FutureAligned {
+        feature: usize,
+    },
+    /// The forecast of the previous round, `offset` steps away.
+    Forecast {
+        output: usize,
+        offset: i32,
+    },
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Importance {
+    #[serde(flatten)]
+    pub feature: Feature,
+    pub gain: f64,
+    pub splits: usize,
+}
+
+/// The values of a leaf, those fitted without each fold (see `FOLDS`), and its line with slopes.
+type LeafFit = (Vec<f32>, Vec<f32>, Option<(Line, Vec<f32>)>);
+
+/// Blocks of consecutive training windows. The forecasts that `neighbors` read in training leave
+/// out the reader's own block: a forecast fitted to a window gives away part of what the window's
+/// other steps have in common, which it cannot do for new data.
+const FOLDS: usize = 5;
+
+/// Rows that a line needs.
+const MIN_LINE_ROWS: usize = 5;
+
+/// Values examined per set of bin edges.
+const BIN_SAMPLE: usize = 200_000;
+
+/// A channel with its bin edges, one set per phase of the training stride.
+///
+/// With stride `k`, a given lag only ever reads buffer rows of one phase modulo `k`. When a
+/// window is taken every 24 hours, each lag is tied to one hour of the day, and that hour
+/// deserves edges of its own. Columns that move with the forecast step cross phases and need
+/// edges that mean the same everywhere, i.e. a single set.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BinnedChannel {
+    channel: Channel,
+    binners: Vec<Binner>,
+}
+
+impl BinnedChannel {
+    fn fit(channel: Channel, x: &Windows, phases: usize, params: &Params) -> Self {
+        let values = channel.compute(x);
+        let fit_phase = |phase: usize| {
+            let offsets: Vec<usize> = (channel.window - 1..x.length)
+                .filter(|o| o % phases == phase)
+                .collect();
+            let total = x.n_samples * offsets.len();
+            // Sample (window, offset) pairs rather than buffer rows, so that every value counts
+            // as often as the trees will see it.
+            let pick = |j: usize| values[j / offsets.len() * x.stride + offsets[j % offsets.len()]];
+            let sample = if total <= BIN_SAMPLE {
+                (0..total).map(pick).collect()
+            } else {
+                let mut rng = Rng::new(params.seed);
+                (0..BIN_SAMPLE).map(|_| pick(rng.below(total))).collect()
+            };
+            Binner::fit(sample, params.max_bins)
+        };
+        Self {
+            channel,
+            binners: (0..phases).into_par_iter().map(fit_phase).collect(),
+        }
+    }
+
+    /// `x` must have a stride that keeps phases apart, see `aligned`.
+    fn apply(&self, x: &Windows) -> Vec<u8> {
+        let phase = |row: usize| row % x.stride % self.binners.len();
+        let values = self.channel.compute(x);
+        values
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| self.binners[phase(i)].bin(v))
+            .collect()
+    }
+
+    /// Bin count of the column that reads window offset `offset`.
+    fn n_bins(&self, offset: usize) -> usize {
+        self.binners[offset % self.binners.len()].n_bins()
+    }
+}
+
+/// Channels that some tree splits on.
+struct Used {
+    past: Vec<bool>,
+    future: Vec<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Model {
+    params: Params,
+    length: usize,
+    n_features: usize,
+    n_future: usize,
+    horizon: usize,
+    n_targets: usize,
+    /// Raw channels first, then rolling ones, then raw ones again with a single set of edges
+    /// for seasonal columns (from `seasonal_from` on; the first ones if they already qualify).
+    past: Vec<BinnedChannel>,
+    seasonal_from: usize,
+    future: Vec<BinnedChannel>,
+    /// Constant per output of a tree row, added to the baseline.
+    bias: Vec<f32>,
+    /// Round by round, `trees_per_round` each.
+    trees: Vec<Tree>,
+    /// With `neighbors`, the bins of each output's forecast before every round.
+    #[serde(default)]
+    forecast_bins: Vec<Vec<Binner>>,
+}
+
+/// Train a model. `on_round` runs after every round; returning `false` stops training.
+pub fn fit(
+    params: &Params,
+    train: &FitData,
+    eval: Option<&FitData>,
+    on_round: &mut dyn FnMut(Progress) -> bool,
+) -> Result<Model> {
+    params.validate(train)?;
+    let mut model = Model::prepare(params, train)?;
+    if let Some(e) = eval {
+        params.validate(e)?;
+        ensure!(
+            e.horizon == train.horizon && e.n_targets == train.n_targets,
+            "eval targets differ in shape from training"
+        );
+        model.check_inputs(e.x, e.future)?;
+    }
+    ensure!(
+        params.early_stopping_rounds == 0 || eval.is_some(),
+        "early stopping needs evaluation data"
+    );
+    match params
+        .sketch_dim
+        .min(model.leaf_outputs().next_power_of_two())
+    {
+        1 => model.boost::<1>(train, eval, on_round),
+        2 => model.boost::<2>(train, eval, on_round),
+        4 => model.boost::<4>(train, eval, on_round),
+        8 => model.boost::<8>(train, eval, on_round),
+        _ => model.boost::<16>(train, eval, on_round),
+    }
+    Ok(model)
+}
+
+impl Model {
+    /// Everything that precedes the first tree: bins and the constant forecast.
+    fn prepare(params: &Params, d: &FitData) -> Result<Self> {
+        if let Some(f) = d.future {
+            check_future(f, d.x, d.horizon)?;
+        }
+        let raw = |feature| Channel {
+            feature,
+            stat: Stat::Raw,
+            window: 1,
+        };
+        let mut channels: Vec<Channel> = (0..d.x.n_features).map(raw).collect();
+        for &window in &params.rolling_windows {
+            for &stat in &params.rolling_stats {
+                channels.extend((0..d.x.n_features).map(|feature| Channel {
+                    feature,
+                    stat,
+                    window,
+                }));
+            }
+        }
+        let mut past: Vec<BinnedChannel> = channels
+            .into_par_iter()
+            .map(|c| BinnedChannel::fit(c, d.x, d.x.stride, params))
+            .collect();
+        let mut seasonal_from = 0;
+        if !params.seasonal_lags.is_empty() && d.x.stride > 1 {
+            seasonal_from = past.len();
+            past.extend((0..d.x.n_features).map(|f| BinnedChannel::fit(raw(f), d.x, 1, params)));
+        }
+        let future = d.future.map_or(vec![], |f| {
+            let phases = if params.strategy == Strategy::Step {
+                1
+            } else {
+                f.stride
+            };
+            (0..f.n_features)
+                .map(|c| BinnedChannel::fit(raw(c), f, phases, params))
+                .collect()
+        });
+        let mut model = Self {
+            params: params.clone(),
+            length: d.x.length,
+            n_features: d.x.n_features,
+            n_future: future.len(),
+            horizon: d.horizon,
+            n_targets: d.n_targets,
+            past,
+            seasonal_from,
+            future,
+            bias: vec![],
+            trees: vec![],
+            forecast_bins: vec![],
+        };
+        model.bias = model.fit_bias(d)?;
+        Ok(model)
+    }
+
+    fn n_quantiles(&self) -> usize {
+        self.params.objective.n_quantiles()
+    }
+
+    /// Outputs per window.
+    fn outputs(&self) -> usize {
+        self.horizon * self.n_targets * self.n_quantiles()
+    }
+
+    /// Tree rows per window.
+    fn rows_per_window(&self) -> usize {
+        match self.params.strategy {
+            Strategy::Trajectory | Strategy::Causal => 1,
+            Strategy::Step => self.horizon,
+        }
+    }
+
+    /// Outputs per tree row.
+    fn row_outputs(&self) -> usize {
+        self.outputs() / self.rows_per_window()
+    }
+
+    /// Bin edges for the forecast `pred`, one set per output of a row.
+    fn bin_forecasts(&self, pred: &[f32]) -> Vec<Binner> {
+        let outputs = self.row_outputs();
+        let every = (pred.len() / outputs).div_ceil(BIN_SAMPLE);
+        (0..outputs)
+            .map(|o| {
+                let sample = pred.iter().skip(o).step_by(outputs * every).copied();
+                Binner::fit(sample.collect(), self.params.max_bins)
+            })
+            .collect()
+    }
+
+    fn trees_per_round(&self) -> usize {
+        match self.params.strategy {
+            Strategy::Causal => self.horizon,
+            _ => 1,
+        }
+    }
+
+    /// Outputs that one tree predicts per row, i.e. the size of a leaf.
+    fn leaf_outputs(&self) -> usize {
+        self.row_outputs() / self.trees_per_round()
+    }
+
+    /// Adds `trees`, all of them the `stage`-th tree of their round, to `pred`.
+    fn add_stage(&self, table: &Table, trees: &[&Tree], stage: usize, pred: &mut [f32]) {
+        let (dims, width) = (self.leaf_outputs(), self.row_outputs());
+        if dims == width {
+            return table.add_trees(trees, dims, pred);
+        }
+        let mut change = vec![0.0; pred.len() / width * dims];
+        table.add_trees(trees, dims, &mut change);
+        pred.par_chunks_mut(width)
+            .zip(change.par_chunks(dims))
+            .with_min_len(256)
+            .for_each(|(row, change)| {
+                // Later steps start from this one.
+                for step in row[stage * dims..].chunks_exact_mut(dims) {
+                    step.iter_mut().zip(change).for_each(|(p, c)| *p += c);
+                }
+            });
+    }
+
+    /// Best constant per tree-row output. Under `Strategy::Step` that is one value for all
+    /// steps: a mean per step would hide the daily shape that same-phase lags explain directly.
+    fn fit_bias(&self, d: &FitData) -> Result<Vec<f32>> {
+        let (nq, dims) = (self.n_quantiles(), self.row_outputs());
+        let (y_dims, steps) = (dims / nq, self.rows_per_window());
+        let base = self.baseline(d.x);
+        let fitted: Vec<(f64, f64)> = (0..dims)
+            .into_par_iter()
+            .map(|o| {
+                let mut res: Vec<(f32, f32)> = (0..d.x.n_samples * steps)
+                    .map(|r| (r, r * y_dims + o / nq))
+                    .filter(|&(_, at)| !d.y[at].is_nan())
+                    .map(|(r, at)| (d.y[at] - base[at], d.weight.map_or(1.0, |w| w[r / steps])))
+                    .collect();
+                self.params.objective.best_constant(o % nq, &mut res)
+            })
+            .collect();
+        ensure!(
+            fitted.iter().any(|b| b.1 > 0.0),
+            "every target is missing or has zero weight"
+        );
+        let mut bias: Vec<f32> = fitted.iter().map(|b| b.0 as f32).collect();
+        if self.params.strategy == Strategy::Causal {
+            // A step without targets has nothing to add to the step before.
+            let step = self.leaf_outputs();
+            for o in step..dims {
+                if fitted[o].1 <= 0.0 {
+                    bias[o] = bias[o - step];
+                }
+            }
+        }
+        Ok(bias)
+    }
+
+    /// Window-based forecast per (window, step, target); zeros without a baseline.
+    fn baseline(&self, x: &Windows) -> Vec<f32> {
+        let (h, k) = (self.horizon, self.n_targets);
+        let mut out = vec![0.0; x.n_samples * h * k];
+        if self.params.baseline == Baseline::None {
+            return out;
+        }
+        out.par_chunks_mut(h * k).enumerate().for_each(|(i, out)| {
+            for (t, &feature) in self.params.target_features.iter().enumerate() {
+                let end = x.end(i);
+                // Latest first.
+                let seen = || {
+                    (0..x.length)
+                        .map(|lag| x.at(end - lag, feature))
+                        .filter(|v| !v.is_nan())
+                };
+                let mean = || {
+                    let n = seen().count().max(1) as f64;
+                    (seen().map(|v| v as f64).sum::<f64>() / n) as f32
+                };
+                match self.params.baseline {
+                    Baseline::None => {}
+                    Baseline::Last => {
+                        let v = seen().next().unwrap_or(0.0);
+                        (0..h).for_each(|s| out[s * k + t] = v);
+                    }
+                    Baseline::Mean => {
+                        let v = mean();
+                        (0..h).for_each(|s| out[s * k + t] = v);
+                    }
+                    Baseline::Seasonal(season) => {
+                        for s in 0..h {
+                            out[s * k + t] = (seasonal_lag(s, season)..x.length)
+                                .step_by(season)
+                                .map(|lag| x.at(end - lag, feature))
+                                .find(|v| !v.is_nan())
+                                .unwrap_or_else(mean);
+                        }
+                    }
+                }
+            }
+        });
+        out
+    }
+
+    /// Forecast before any tree, one value per (window, step, target, quantile).
+    fn start(&self, x: &Windows) -> Vec<f32> {
+        let (base, nq, outputs) = (self.baseline(x), self.n_quantiles(), self.outputs());
+        (0..x.n_samples * outputs)
+            .into_par_iter()
+            .with_min_len(4096)
+            .map(|p| base[p / nq] + self.bias[p % self.bias.len()])
+            .collect()
+    }
+
+    /// Bin the inputs and lay out tree rows. Channels not in `only` are skipped.
+    fn table(&self, x: &Windows, future: Option<&Windows>, only: Option<&Used>) -> Table {
+        let x = &*aligned(x, &self.past);
+        let future = future.map(|f| aligned(f, &self.future));
+        let future = future.as_deref();
+        let apply = |channels: &[BinnedChannel], w: &Windows, used: Option<&[bool]>| {
+            channels
+                .par_iter()
+                .enumerate()
+                .map(|(c, b)| used.is_none_or(|u| u[c]).then(|| b.apply(w)))
+                .collect()
+        };
+        let layout = Layout {
+            x,
+            future,
+            horizon: self.horizon,
+            rows_per_window: self.rows_per_window(),
+            seasons: &self.params.seasonal_lags,
+            neighbors: self.params.neighbors,
+            outputs: self.row_outputs(),
+        };
+        let mut table = Table::new(
+            layout,
+            apply(&self.past, x, only.map(|o| &o.past[..])),
+            future.map_or(vec![], |f| {
+                apply(&self.future, f, only.map(|o| &o.future[..]))
+            }),
+        );
+        if self.params.extrapolate || self.params.linear_leaves {
+            let values = |channels: &[BinnedChannel], w: &Windows, used: Option<&[bool]>| {
+                let used = channels
+                    .iter()
+                    .enumerate()
+                    .filter(|(c, _)| used.is_none_or(|u| u[*c]));
+                used.flat_map(|(_, b)| b.channel.compute(w))
+                    .collect::<Vec<f32>>()
+            };
+            table.raw = values(&self.past, x, only.map(|o| &o.past[..]));
+            if let Some(f) = future {
+                table
+                    .raw
+                    .extend(values(&self.future, f, only.map(|o| &o.future[..])));
+            }
+        }
+        table
+    }
+
+    /// The line of a leaf in `input`, given the values of its rows, before a slope is fitted. In
+    /// an outermost bin it may leave the training range, by as much as that reaches into the bin.
+    /// With `edge` the line only covers the outermost bin on that side.
+    fn place_line(&self, input: Reach, edge: Option<bool>, values: &[f32]) -> Option<Line> {
+        let mut line = Line {
+            col: input.col,
+            from: f32::MIN,
+            above: true,
+            range: (f32::MIN, f32::MAX),
+            middle: 0.0,
+        };
+        if let Some(above) = edge {
+            line.above = above;
+            line.from = self.outermost(input.col, above)?;
+        }
+        let covered = || values.iter().copied().filter(|&v| line.applies(v));
+        if covered().count() < MIN_LINE_ROWS {
+            return None;
+        }
+        let low = covered().fold(f32::MAX, f32::min);
+        let high = covered().fold(f32::MIN, f32::max);
+        let beyond = |v: f32, above: bool, open: bool| {
+            let from = self.outermost(input.col, above);
+            let from = from.filter(|&e| self.params.extrapolate && open && (v > e) == above);
+            from.map_or(v, |e| v + (v - e))
+        };
+        line.range = (
+            beyond(low, false, input.open_below),
+            beyond(high, true, input.open_above),
+        );
+        Some(line)
+    }
+
+    /// Where the outermost bin of an input starts, seen from the inside.
+    fn outermost(&self, col: Column, above: bool) -> Option<f32> {
+        let edges = |b: &BinnedChannel, offset: usize| {
+            let edges = &b.binners[offset % b.binners.len()].edges;
+            if above { edges.last() } else { edges.first() }.copied()
+        };
+        match col {
+            Column::Past { channel, lag } => {
+                edges(&self.past[channel as usize], self.length - 1 - lag as usize)
+            }
+            Column::Seasonal { channel, .. } => edges(&self.past[channel as usize], 0),
+            Column::Future { feature, step } => {
+                edges(&self.future[feature as usize], step as usize)
+            }
+            Column::FutureAligned { feature } => edges(&self.future[feature as usize], 0),
+            Column::Step | Column::Forecast { .. } => None,
+        }
+    }
+
+    /// Direction in which `col` may move the forecast; 0 leaves it free.
+    fn sign(&self, col: Column) -> i8 {
+        let of = |signs: &[i8], feature: usize| signs.get(feature).copied().unwrap_or(0);
+        match col {
+            Column::Past { channel, .. } | Column::Seasonal { channel, .. } => {
+                let channel = &self.past[channel as usize].channel;
+                of(&self.params.monotone, channel.feature)
+            }
+            Column::Future { feature, .. } | Column::FutureAligned { feature } => {
+                of(&self.params.monotone_future, feature as usize)
+            }
+            // A neighbour's forecast obeys the constraints, so following it does too.
+            Column::Forecast { .. } => self.params.constrained().into(),
+            Column::Step => 0,
+        }
+    }
+
+    /// Every column a split may use, with its bin count.
+    fn columns(&self) -> Vec<(Column, usize)> {
+        let mut cols = vec![];
+        let regular = if self.seasonal_from == 0 {
+            self.past.len()
+        } else {
+            self.seasonal_from
+        };
+        for (c, b) in self.past[..regular].iter().enumerate() {
+            let window = b.channel.window;
+            let sign = self.params.monotone.get(b.channel.feature);
+            if matches!(b.channel.stat, Stat::Std | Stat::Diff) && sign.is_some_and(|&s| s != 0) {
+                continue; // These can fall when the values behind them rise.
+            }
+            let lags: Vec<usize> = match (&self.params.lags, b.channel.stat) {
+                (Some(lags), Stat::Raw) => lags.clone(),
+                (None, Stat::Raw) => (0..self.length).collect(),
+                // Consecutive, non-overlapping rolling windows.
+                _ => (0..=self.length - window).step_by(window).collect(),
+            };
+            cols.extend(lags.into_iter().map(|lag| {
+                let col = Column::Past {
+                    channel: c as u32,
+                    lag: lag as u32,
+                };
+                (col, b.n_bins(self.length - 1 - lag))
+            }));
+        }
+        if self.params.strategy != Strategy::Step {
+            for (f, b) in self.future.iter().enumerate() {
+                cols.extend((0..self.horizon).map(|step| {
+                    let col = Column::Future {
+                        feature: f as u32,
+                        step: step as u32,
+                    };
+                    (col, b.n_bins(step))
+                }));
+            }
+        } else {
+            for &season in &self.params.seasonal_lags {
+                for c in self.seasonal_from..self.seasonal_from + self.n_features {
+                    let col = Column::Seasonal {
+                        channel: c as u32,
+                        season: season as u32,
+                    };
+                    cols.push((col, self.past[c].n_bins(0)));
+                }
+            }
+            cols.extend(
+                self.future
+                    .iter()
+                    .enumerate()
+                    .map(|(f, b)| (Column::FutureAligned { feature: f as u32 }, b.n_bins(0))),
+            );
+            if self.horizon > 1 {
+                cols.push((Column::Step, step_bins(self.horizon)));
+            }
+            let (before, after) = self.params.neighbors;
+            for output in 0..self.row_outputs() as u32 {
+                cols.extend(
+                    (-(before as i32)..=after as i32)
+                        .filter(|&offset| offset != 0)
+                        // The bin count changes every round.
+                        .map(|offset| (Column::Forecast { output, offset }, 0)),
+                );
+            }
+        }
+        cols
+    }
+
+    fn boost<const W: usize>(
+        &mut self,
+        train: &FitData,
+        eval: Option<&FitData>,
+        on_round: &mut dyn FnMut(Progress) -> bool,
+    ) {
+        let params = self.params.clone();
+        let mut table = self.table(train.x, train.future, None);
+        let columns = self.columns();
+        let (nq, dims, steps) = (
+            self.n_quantiles(),
+            self.leaf_outputs(),
+            self.rows_per_window(),
+        );
+        let (y_dims, stages) = (dims / nq, self.trees_per_round());
+        // Tree `stage` of a round reads and corrects these entries of row `r`.
+        let pred_at = |r: usize, stage: usize| (r * stages + stage) * dims;
+        let y_at = |r: usize, stage: usize| (r * stages + stage) * y_dims;
+        let columns: Vec<Vec<(Column, usize)>> = (0..stages)
+            .map(|stage| {
+                let mut columns = columns.clone();
+                if params.strategy == Strategy::Causal {
+                    columns.retain(|(col, _)| match col {
+                        Column::Future { step, .. } => *step as usize <= stage,
+                        _ => true,
+                    });
+                }
+                columns
+            })
+            .collect();
+        let weight = |r: usize| train.weight.map_or(1.0, |w| w[r / steps]);
+        // Fraction of a row's outputs that are observed, times its weight.
+        let hess = |stage: usize| -> Vec<f32> {
+            (0..table.n_rows())
+                .into_par_iter()
+                .map(|r| {
+                    let seen = train.y[y_at(r, stage)..][..y_dims]
+                        .iter()
+                        .filter(|y| !y.is_nan())
+                        .count();
+                    weight(r) * seen as f32 / y_dims as f32
+                })
+                .collect()
+        };
+        let hess: Vec<Vec<f32>> = (0..stages).map(hess).collect();
+
+        let mut pred = self.start(train.x);
+        let mut held_out = eval.map(|e| (e, self.table(e.x, e.future, None), self.start(e.x)));
+        let mut best = (0, held_out.as_ref().map(|(e, _, p)| self.loss(e, p)));
+        // A stream per stage, so that no step depends on how many follow it.
+        let mut rngs: Vec<Rng> = (0..stages as u64)
+            .map(|s| {
+                Rng::new(
+                    params
+                        .seed
+                        .wrapping_add(s.wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+                )
+            })
+            .collect();
+        let exact = dims <= W && params.subsample == 1.0 && params.colsample == 1.0;
+
+        let folds = if params.neighbors == (0, 0) { 0 } else { FOLDS };
+        let fold = |r: usize| r / steps * FOLDS / train.x.n_samples;
+        // Forecasts for all rows by a model of the same trees that never saw one fold's targets.
+        let mut without = vec![pred.clone(); folds];
+        let honest = |without: &[Vec<f32>]| -> Vec<f32> {
+            (0..without[0].len())
+                .map(|p| without[fold(p / (dims * stages))][p])
+                .collect()
+        };
+        let mut pool = vec![];
+        for round in 1..=params.n_estimators {
+            let mut binners = vec![];
+            if folds > 0 {
+                let honest = honest(&without);
+                binners = self.bin_forecasts(&honest);
+                table.set_forecasts(&honest, &binners);
+            }
+            if let Some((_, table, p)) = &mut held_out {
+                table.set_forecasts(p, &binners);
+            }
+            let mut grew = false;
+            for stage in 0..stages {
+                let (rng, columns, hess) = (&mut rngs[stage], &columns[stage], &hess[stage]);
+                let mut projection = projection::<W>(dims, rng);
+                let mut average = [1.0; W];
+                if params.constrained() && dims > W {
+                    // The first axis of the sketch follows the average output.
+                    projection.iter_mut().for_each(|p| p[0] = p[0].abs());
+                    average = std::array::from_fn(|k| f64::from(k == 0));
+                }
+                let grad: Vec<[f32; W]> = (0..table.n_rows())
+                    .into_par_iter()
+                    .with_min_len(256)
+                    .map(|r| {
+                        let (w, mut out) = (weight(r), [0.0; W]);
+                        let (p, y) = (
+                            &pred[pred_at(r, stage)..][..dims],
+                            &train.y[y_at(r, stage)..][..y_dims],
+                        );
+                        for (d, (p, axis)) in p.iter().zip(&projection).enumerate() {
+                            if !y[d / nq].is_nan() {
+                                let g = w * params.objective.gradient(*p, y[d / nq], d);
+                                (0..W).for_each(|k| out[k] += g * axis[k]);
+                            }
+                        }
+                        out
+                    })
+                    .collect();
+
+                let rows = sample_rows(&params, train.x, self.horizon, steps, hess, rng);
+                let k = ((params.colsample * columns.len() as f64).ceil() as usize).max(1);
+                let (cols, n_bins): (Vec<Column>, Vec<usize>) = rng
+                    .choose(columns.len(), k)
+                    .into_iter()
+                    .map(|c| match columns[c].0 {
+                        col @ Column::Forecast { output, .. } => {
+                            (col, binners[output as usize].n_bins())
+                        }
+                        _ => columns[c],
+                    })
+                    .unzip();
+                let signs: Vec<i8> = cols.iter().map(|&c| self.sign(c)).collect();
+                let grower = Grower {
+                    signs: &signs,
+                    average,
+                    table: &table,
+                    cols: &cols,
+                    n_bins: &n_bins,
+                    grad: &grad,
+                    hess,
+                    params: &params,
+                };
+                // Growing makes many short parallel calls. Entering the pool once spares each of them
+                // a hand-over to a sleeping worker thread.
+                let grown = rayon::scope(|_| grower.grow(rows, &mut pool));
+                grew |= !grown.nodes.is_empty();
+
+                let residual = |pred: &[f32], r: usize, d: usize| {
+                    train.y[y_at(r, stage) + d / nq] - pred[pred_at(r, stage) + d]
+                };
+                let shrink = |h: f64| {
+                    if h > 0.0 {
+                        h / (h + params.lambda_l2)
+                    } else {
+                        0.0
+                    }
+                };
+                let lines = params.extrapolate || params.linear_leaves;
+                let inputs = match lines {
+                    true => split_inputs(&grown.nodes),
+                    false => vec![vec![]; grown.leaves.len()],
+                };
+                let leaves: Vec<LeafFit> = grown
+                    .leaves
+                    .par_iter()
+                    .zip(inputs)
+                    .map(|(rows, inputs)| {
+                        let constant = |d: usize, left_out: Option<usize>| {
+                            let pred = left_out.map_or(&pred, |k| &without[k]);
+                            let mut res: Vec<(f32, f32)> = rows
+                                .iter()
+                                .map(|&r| r as usize)
+                                .filter(|&r| left_out.is_none_or(|k| fold(r) != k))
+                                .map(|r| (residual(pred, r, d), weight(r)))
+                                .filter(|(v, _)| !v.is_nan())
+                                .collect();
+                            let (v, h) = params.objective.best_constant(d, &mut res);
+                            (v * shrink(h)) as f32
+                        };
+                        let mut values: Vec<f32> = (0..dims).map(|d| constant(d, None)).collect();
+                        let of_folds: Vec<f32> = (0..folds * dims)
+                            .map(|i| constant(i % dims, Some(i / dims)))
+                            .collect();
+                        let slope = |z: &[(u32, f32)], d: usize| {
+                            let points: Vec<(f32, f32, f32)> = z
+                                .iter()
+                                .map(|&(r, z)| {
+                                    (
+                                        residual(&pred, r as usize, d) - values[d],
+                                        z,
+                                        weight(r as usize),
+                                    )
+                                })
+                                .filter(|p| !p.0.is_nan())
+                                .collect();
+                            let (b, gain, h) = params.objective.slope(d, &points);
+                            (b * shrink(h), gain)
+                        };
+                        // Every input once, or each of its open ends.
+                        let ends = |i: Reach| match params.linear_leaves {
+                            true => vec![(i, None)],
+                            false => [(false, i.open_below), (true, i.open_above)]
+                                .into_iter()
+                                .filter(|end| end.1)
+                                .map(|end| (i, Some(end.0)))
+                                .collect(),
+                        };
+                        let line = inputs
+                            .into_iter()
+                            .filter(|i| !matches!(i.col, Column::Step | Column::Forecast { .. }))
+                            .flat_map(ends)
+                            .filter_map(|(input, edge)| {
+                                let values = table.values(input.col, rows);
+                                let mut line = self.place_line(input, edge, &values)?;
+                                let z: Vec<(u32, f32)> = rows
+                                    .iter()
+                                    .copied()
+                                    .zip(values)
+                                    .filter(|&(_, v)| line.applies(v))
+                                    .collect();
+                                let (mut sum, mut total) = (0.0, 0.0);
+                                for &(r, v) in &z {
+                                    let w = weight(r as usize) as f64;
+                                    sum += w * v as f64;
+                                    total += w;
+                                }
+                                line.middle = (sum / total) as f32;
+                                let sign = self.sign(input.col) as f64;
+                                // The rest of the leaf stays constant, so a line that starts at
+                                // the bin's edge must not step back there.
+                                match edge {
+                                    Some(true) if sign != 0.0 => line.range.0 = line.middle,
+                                    Some(false) if sign != 0.0 => line.range.1 = line.middle,
+                                    _ => {}
+                                }
+                                let allowed = |(b, gain)| match sign * b < 0.0 {
+                                    true => (0.0, 0.0),
+                                    false => (b, gain),
+                                };
+                                let fitted: Vec<(f64, f64)> =
+                                    (0..dims).map(|d| allowed(slope(&z, d))).collect();
+                                let gain: f64 = fitted.iter().map(|f| f.1).sum();
+                                let slopes: Vec<f32> = fitted.iter().map(|f| f.0 as f32).collect();
+                                (gain > 0.0).then_some((gain, line, slopes))
+                            })
+                            .reduce(|a, b| if b.0 > a.0 { b } else { a });
+                        // A median or quantile moves once the leaf is tilted.
+                        if let (true, Some((_, line, slopes))) = (params.linear_leaves, &line) {
+                            let along = table.values(line.col, rows);
+                            for (d, value) in values.iter_mut().enumerate() {
+                                let mut res: Vec<(f32, f32)> = rows
+                                    .iter()
+                                    .zip(&along)
+                                    .map(|(&r, &v)| {
+                                        let tilt = slopes[d] * line.along(v).unwrap_or(0.0);
+                                        (residual(&pred, r as usize, d) - tilt, weight(r as usize))
+                                    })
+                                    .filter(|(v, _)| !v.is_nan())
+                                    .collect();
+                                let (v, h) = params.objective.best_constant(d, &mut res);
+                                *value = (v * shrink(h)) as f32;
+                            }
+                        }
+                        (
+                            values,
+                            of_folds,
+                            line.map(|(_, line, slopes)| (line, slopes)),
+                        )
+                    })
+                    .collect();
+                let mut tree = Tree {
+                    nodes: grown.nodes,
+                    values: vec![],
+                    lines: vec![],
+                    slopes: vec![],
+                };
+                let lines = leaves.iter().any(|l| l.2.is_some());
+                let mut fold_values = vec![vec![]; folds];
+                for (values, of_folds, line) in leaves {
+                    let shrunk = |v: Vec<f32>| v.into_iter().map(|v| v * params.learning_rate);
+                    tree.values.extend(shrunk(values));
+                    for (all, own) in fold_values.iter_mut().zip(of_folds.chunks(dims)) {
+                        all.extend(shrunk(own.to_vec()));
+                    }
+                    if lines {
+                        let (line, slopes) =
+                            line.map_or((None, vec![0.0; dims]), |(e, s)| (Some(e), s));
+                        tree.lines.push(line);
+                        tree.slopes.extend(shrunk(slopes));
+                    }
+                }
+                if params.constrained() {
+                    let weight =
+                        |rows: &Vec<u32>| rows.iter().map(|&r| hess[r as usize] as f64).sum();
+                    let weights: Vec<f64> = grown.leaves.iter().map(weight).collect();
+                    enforce(&mut tree, dims, &weights, &|col| self.sign(col));
+                }
+                self.trees.push(tree);
+
+                let tree = [self.trees.last().unwrap()];
+                self.add_stage(&table, &tree, stage, &mut pred);
+                for (values, pred) in fold_values.into_iter().zip(&mut without) {
+                    let tree = Tree {
+                        values,
+                        ..tree[0].clone()
+                    };
+                    self.add_stage(&table, &[&tree], stage, pred);
+                }
+                if let Some((_, table, p)) = &mut held_out {
+                    self.add_stage(table, &tree, stage, p);
+                }
+            }
+            if !grew && exact {
+                self.trees.truncate((round - 1) * stages);
+                break; // Every later round would repeat this one.
+            }
+            if params.neighbors != (0, 0) {
+                self.forecast_bins.push(binners);
+            }
+            let eval_loss = held_out.as_ref().map(|(e, _, p)| self.loss(e, p));
+            if eval_loss < best.1 {
+                best = (round, eval_loss);
+            }
+            let go = on_round(Progress {
+                round,
+                train_loss: self.loss(train, &pred),
+                eval_loss,
+            });
+            let patience = params.early_stopping_rounds;
+            if !go || (patience > 0 && round - best.0 >= patience) {
+                break;
+            }
+        }
+        if params.early_stopping_rounds > 0 {
+            self.trees.truncate(best.0 * stages);
+            self.forecast_bins.truncate(best.0);
+        }
+    }
+
+    /// Weighted mean loss over observed targets.
+    fn loss(&self, d: &FitData, pred: &[f32]) -> f64 {
+        let (nq, outputs) = (self.n_quantiles(), self.outputs());
+        let y_dims = outputs / nq;
+        // Collected before summing so that the result does not depend on thread scheduling.
+        let parts: Vec<(f64, f64)> = pred
+            .par_chunks(outputs)
+            .enumerate()
+            .with_min_len(64)
+            .map(|(i, p)| {
+                let y = &d.y[i * y_dims..][..y_dims];
+                let w = d.weight.map_or(1.0, |w| w[i]) as f64;
+                let seen = p.iter().enumerate().filter(|(o, _)| !y[o / nq].is_nan());
+                seen.fold((0.0, 0.0), |(sum, n), (o, p)| {
+                    (
+                        sum + w * self.params.objective.loss(*p, y[o / nq], o),
+                        n + w,
+                    )
+                })
+            })
+            .collect();
+        let (sum, n) = parts
+            .into_iter()
+            .fold((0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1));
+        sum / n
+    }
+
+    pub fn n_trees(&self) -> usize {
+        self.trees.len()
+    }
+
+    /// Boosting rounds kept; `Strategy::Causal` grows one tree per step in each.
+    pub fn n_rounds(&self) -> usize {
+        self.trees.len() / self.trees_per_round()
+    }
+
+    /// `(horizon, n_targets, n_quantiles)` of a forecast.
+    pub fn output_shape(&self) -> (usize, usize, usize) {
+        (self.horizon, self.n_targets, self.n_quantiles())
+    }
+
+    fn check_inputs(&self, x: &Windows, future: Option<&Windows>) -> Result<()> {
+        ensure!(
+            (x.length, x.n_features) == (self.length, self.n_features),
+            "expected windows of {} steps x {} features, got {} x {}",
+            self.length,
+            self.n_features,
+            x.length,
+            x.n_features
+        );
+        let n_future = future.map_or(0, |f| f.n_features);
+        ensure!(
+            n_future == self.n_future,
+            "expected {} future features, got {n_future}",
+            self.n_future
+        );
+        future.map_or(Ok(()), |f| check_future(f, x, self.horizon))
+    }
+
+    /// `(n_samples, horizon, n_targets, n_quantiles)`, row-major.
+    pub fn predict(&self, x: &Windows, future: Option<&Windows>) -> Result<Vec<f32>> {
+        self.check_inputs(x, future)?;
+        let mut used = Used {
+            past: vec![false; self.past.len()],
+            future: vec![false; self.future.len()],
+        };
+        for node in self.trees.iter().flat_map(|t| &t.nodes) {
+            match node.col {
+                Column::Past { channel, .. } | Column::Seasonal { channel, .. } => {
+                    used.past[channel as usize] = true
+                }
+                Column::Future { feature, .. } | Column::FutureAligned { feature } => {
+                    used.future[feature as usize] = true
+                }
+                Column::Step | Column::Forecast { .. } => {}
+            }
+        }
+        let mut table = self.table(x, future, Some(&used));
+        let mut pred = self.start(x);
+        let stages = self.trees_per_round();
+        for stage in 0..stages {
+            let trees: Vec<&Tree> = self.trees.iter().skip(stage).step_by(stages).collect();
+            let mut done = 0;
+            for round in 0..self.forecast_bins.len() {
+                // Trees that read neighbours need the forecast as it was before their round.
+                let reads = |n: &Node| matches!(n.col, Column::Forecast { .. });
+                if trees[round].nodes.iter().any(reads) {
+                    self.add_stage(&table, &trees[done..round], stage, &mut pred);
+                    table.set_forecasts(&pred, &self.forecast_bins[round]);
+                    done = round;
+                }
+            }
+            self.add_stage(&table, &trees[done..], stage, &mut pred);
+        }
+        if self.n_quantiles() > 1 {
+            // Quantiles are fitted independently; sorting removes crossings.
+            pred.par_chunks_mut(self.n_quantiles())
+                .with_min_len(1024)
+                .for_each(|q| q.sort_unstable_by(f32::total_cmp));
+        }
+        Ok(pred)
+    }
+
+    /// Total gain and split count per split feature, largest gain first.
+    pub fn importance(&self) -> Vec<Importance> {
+        let mut total: HashMap<Column, (f64, usize)> = HashMap::new();
+        for node in self.trees.iter().flat_map(|t| &t.nodes) {
+            let entry = total.entry(node.col).or_default();
+            *entry = (entry.0 + node.gain, entry.1 + 1);
+        }
+        let mut out: Vec<Importance> = total
+            .into_iter()
+            .map(|(col, (gain, splits))| Importance {
+                feature: self.describe(col),
+                gain,
+                splits,
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            b.gain
+                .total_cmp(&a.gain)
+                .then_with(|| format!("{:?}", a.feature).cmp(&format!("{:?}", b.feature)))
+        });
+        out
+    }
+
+    fn describe(&self, col: Column) -> Feature {
+        match col {
+            Column::Past { channel, lag } => {
+                let Channel {
+                    feature,
+                    stat,
+                    window,
+                } = self.past[channel as usize].channel;
+                Feature::Past {
+                    feature,
+                    stat,
+                    window,
+                    lag: lag as usize,
+                }
+            }
+            Column::Seasonal { channel, season } => Feature::Seasonal {
+                feature: self.past[channel as usize].channel.feature,
+                season: season as usize,
+            },
+            Column::Step => Feature::Step,
+            Column::Future { feature, step } => Feature::Future {
+                feature: feature as usize,
+                step: step as usize,
+            },
+            Column::FutureAligned { feature } => Feature::FutureAligned {
+                feature: feature as usize,
+            },
+            Column::Forecast { output, offset } => Feature::Forecast {
+                output: output as usize,
+                offset,
+            },
+        }
+    }
+
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self).expect("a model always serialises")
+    }
+
+    pub fn from_json(s: &str) -> Result<Self> {
+        serde_json::from_str(s).map_err(|e| Error(format!("not a HorizonBoost model: {e}")))
+    }
+}
+
+/// `x` itself if every buffer row has one phase of the channels' edges, else an unshared copy.
+fn aligned<'a>(x: &'a Windows, channels: &[BinnedChannel]) -> Cow<'a, Windows> {
+    let phases = channels.iter().map(|c| c.binners.len()).max().unwrap_or(1);
+    if x.stride.is_multiple_of(phases) || x.stride == x.length {
+        Cow::Borrowed(x)
+    } else {
+        Cow::Owned(x.unshared())
+    }
+}
+
+fn check_future(future: &Windows, x: &Windows, horizon: usize) -> Result<()> {
+    ensure!(
+        (future.n_samples, future.length) == (x.n_samples, horizon),
+        "future inputs must have shape ({}, {horizon}, features), got ({}, {}, features)",
+        x.n_samples,
+        future.n_samples,
+        future.length
+    );
+    Ok(())
+}
+
+/// Maps `dims` gradient outputs onto `W` axes: the identity when they fit, random signs otherwise.
+fn projection<const W: usize>(dims: usize, rng: &mut Rng) -> Vec<[f32; W]> {
+    let scale = 1.0 / (W as f32).sqrt();
+    (0..dims)
+        .map(|d| {
+            let bits = rng.next();
+            std::array::from_fn(|k| match dims <= W {
+                true => f32::from(d == k),
+                false if bits >> k & 1 == 1 => scale,
+                false => -scale,
+            })
+        })
+        .collect()
+}
+
+/// Tree rows used for one tree: consecutive windows are drawn together, because overlapping
+/// windows are near-duplicates and sampling them one by one would hardly decorrelate trees.
+fn sample_rows(
+    p: &Params,
+    x: &Windows,
+    horizon: usize,
+    steps: usize,
+    hess: &[f32],
+    rng: &mut Rng,
+) -> Vec<u32> {
+    let n = x.n_samples;
+    let mut keep = vec![p.subsample == 1.0; n];
+    if p.subsample < 1.0 {
+        let block = match p.subsample_block {
+            0 => horizon.div_ceil(x.stride),
+            b => b,
+        }
+        .min(n);
+        let shift = rng.below(block);
+        let blocks = (n + shift).div_ceil(block);
+        let k = ((p.subsample * blocks as f64).round() as usize).max(1);
+        for b in rng.choose(blocks, k) {
+            let range = (b * block).saturating_sub(shift)..((b + 1) * block - shift).min(n);
+            keep[range].fill(true);
+        }
+    }
+    (0..n * steps)
+        .filter(|&r| keep[r / steps] && hess[r] > 0.0)
+        .map(|r| r as u32)
+        .collect()
+}

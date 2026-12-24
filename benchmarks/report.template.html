@@ -1,0 +1,197 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>HorizonBoost price benchmark</title>
+<meta name="claude:search" content="Benchmark report comparing HorizonBoost with CatBoost, XGBoost and LightGBM on day-ahead electricity prices in five markets. Bar charts show forecast error against a naive forecast, performance on price spikes and lows, training time and prediction time, compare HorizonBoost setups (linear leaves, Thief hierarchy, normalising by mean or median, Fourier weights) with CatBoost and show the effect of residual load in Germany, and line charts show hourly forecasts against actual prices for any week, with switches for loss, error measure, table layout and thread count. White newspaper-style page with red bars for HorizonBoost.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Source+Serif+4:opsz,wght@8..60,600&display=swap">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#10191e);--panel:light-dark(#e3ecf0,#1a272e);--ink:light-dark(#121212,#eef3f5);--soft:light-dark(#4d5b62,#a9b8bf);--rule:light-dark(#c9d5da,#34454e);--us:light-dark(#e3120b,#ff5b50);--them:light-dark(#73909c,#76919d)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Inter,system-ui,sans-serif;overflow-x:clip}
+.band{padding:clamp(28px,4vw,56px) max(5vw,16px)}.band>*{max-width:1240px;margin-inline:auto}
+header.band{padding-top:0;padding-bottom:20px}
+header::before{content:"";display:block;width:56px;height:22px;background:var(--us);max-width:none;margin:0 0 26px max(0px,calc((100% - 1240px)/2))}
+h1,h2,h3{font-family:"Source Serif 4",Georgia,serif;font-weight:600;line-height:1.08;margin:0;text-wrap:balance}
+h1{font-size:clamp(32px,5vw,52px)}h2{font-size:clamp(25px,3vw,34px)}h3{font-size:19px;margin-bottom:10px}
+p{max-width:68ch;margin:12px 0 0}header p{font-size:17px}.soft{color:var(--soft);font-size:14px}
+.set{display:flex;flex-wrap:wrap;gap:12px 24px}
+fieldset{border:0;padding:0;margin:0}legend{font-size:13px;color:var(--soft);padding:0 0 4px}
+.seg{display:flex;border:1px solid var(--rule);border-radius:6px;overflow:hidden}
+.seg label{position:relative;display:grid;place-items:center;min-height:44px;padding:0 14px;font-size:14px;font-weight:500;cursor:pointer}
+.seg label+label{border-left:1px solid var(--rule)}
+.seg input{position:absolute;inset:0;opacity:0;margin:0;cursor:pointer}
+.seg label:has(:checked){background:var(--ink);color:var(--bg)}.seg label:has(:focus-visible){outline:3px solid var(--us);outline-offset:-3px}
+.panel{background:var(--panel)}
+.big{margin-top:22px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:30px 44px;margin-top:34px;border-top:1px solid var(--rule);padding-top:26px}
+.two{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr));gap:34px 56px;margin-top:24px}
+.row{display:grid;grid-template-columns:142px minmax(0,1fr) 66px;gap:10px;align-items:center;padding:4px 0;font-size:14px;border-radius:4px}
+.big .row{font-size:16px;padding:6px 0;grid-template-columns:172px minmax(0,1fr) 62px}
+.row:hover,.row:focus-visible{background:color-mix(in srgb,var(--them) 16%,transparent);outline:0}
+.big.wide .row,.big.wide .ref{grid-template-columns:350px minmax(0,1fr) 62px}#smarkets .row,#smarkets .ref{grid-template-columns:158px minmax(0,1fr) 44px;font-size:13px}
+.bar{position:relative;height:16px}.big .bar{height:24px}
+.bar i{display:block;height:100%;background:var(--them);border-radius:0 4px 4px 0}
+.us .bar i{background:var(--us)}.us{font-weight:600}
+.bar u{position:absolute;top:-6px;bottom:-6px;border-left:1.5px dashed var(--soft)}
+.row b{white-space:nowrap;font-weight:inherit;font-variant-numeric:tabular-nums;text-align:right}.none{color:var(--soft);font-size:13px}
+.ref{margin-top:14px;display:grid;grid-template-columns:142px minmax(0,1fr) 66px;gap:10px;font-size:13px;color:var(--soft);height:20px}.big .ref{grid-template-columns:172px minmax(0,1fr) 62px}
+.ref div{position:relative}.ref div span{position:absolute;transform:translateX(-50%);white-space:nowrap}
+.btns{display:flex;flex-wrap:wrap;gap:8px;align-items:end}.btns button{min-height:46px;padding:0 14px;font:500 14px Inter,system-ui,sans-serif;color:var(--ink);background:transparent;border:1px solid var(--rule);border-radius:6px;cursor:pointer}
+.btns button:hover{border-color:var(--ink)}.btns button:focus-visible,.year:focus-visible,#plots:focus-visible{outline:3px solid var(--us);outline-offset:2px}.btns button:disabled{opacity:.4;cursor:default}
+.year{margin-top:18px;cursor:pointer;touch-action:pan-y;border-radius:4px}.year svg,.plot svg{display:block;width:100%;overflow:visible}
+#plots{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,420px),1fr));gap:26px 44px;margin-top:20px;border-radius:4px}
+.plot h3{display:flex;justify-content:space-between;align-items:baseline;gap:12px;margin-bottom:6px}.plot h3 span{font:400 13px Inter,system-ui,sans-serif;color:var(--soft);font-variant-numeric:tabular-nums}
+svg text{font:12px Inter,system-ui,sans-serif;fill:var(--soft);font-variant-numeric:tabular-nums}
+.grd{stroke:var(--rule);stroke-width:1}.act{fill:none;stroke:var(--ink);stroke-width:1.5}.fct{fill:none;stroke:var(--them);stroke-width:2.25}.ours .fct{stroke:var(--us)}.hair{stroke:var(--ink);stroke-width:1;opacity:0}
+.key{display:flex;flex-wrap:wrap;gap:6px 20px;font-size:13px;color:var(--soft);margin-top:18px}.key span{display:flex;align-items:center;gap:7px}.key i{width:20px;border-top:2.25px solid var(--them)}
+#tip table{width:auto;margin:4px 0 0;font-size:13px}#tip td{border:0;padding:1px 0 1px 14px}#tip td:first-child{padding:1px 0}
+#tip{position:fixed;z-index:9;pointer-events:none;background:var(--ink);color:var(--bg);font-size:13px;line-height:1.45;padding:8px 11px;border-radius:5px;max-width:250px;opacity:0}
+.notes{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:26px 48px}.notes p{font-size:15px;margin-top:6px}
+.scroll{overflow-x:auto}table{border-collapse:collapse;font-size:14px;width:100%;margin-top:10px;font-variant-numeric:tabular-nums}
+th,td{padding:7px 10px;text-align:right;border-bottom:1px solid var(--rule);white-space:nowrap}th:first-child,td:first-child{text-align:left;padding-left:0}
+summary{min-height:44px;display:flex;align-items:center;cursor:pointer;font-weight:600;gap:8px}summary::before{content:"+"}[open]>summary::before{content:"\2013"}summary:focus-visible{outline:3px solid var(--us)}
+a{color:inherit}
+@media(max-width:600px){:is(.big,.big.wide) .row{grid-template-columns:minmax(0,1fr) 56px;gap:2px 10px;font-size:15px}:is(.big,.big.wide) .row>span:first-child{grid-column:1/-1}:is(.big,.big.wide) .bar u{top:-2px}:is(.big,.big.wide) .ref{grid-template-columns:minmax(0,1fr) 56px}:is(.big,.big.wide) .ref>span:first-child{display:none}}
+@media(max-width:480px){#market label{padding:0 6px;font-size:13px;white-space:nowrap}#market .seg{justify-content:space-between}#market .seg label{flex:auto}}
+</style></head><body>
+<header class="band"><h1>__TITLE__</h1><p>__LEAD__</p></header>
+<section class="band" style="padding-top:8px" aria-labelledby="acc">
+<div class="set" id="controls"></div>
+<div class="big"><h2 id="acc">Forecast error, average of five markets</h2>
+<p class="soft" id="how"></p><div id="avg"></div></div>
+<div class="grid" id="markets"></div></section>
+<section class="band" aria-labelledby="stp" style="border-top:1px solid var(--rule)"><h2 id="stp">__SETUP_TITLE__</h2>
+<p>__SETUP_TEXT__</p>
+<p class="soft">Error relative to the naive forecast, average of five markets and then each market, one row per hour. Shorter is better. Trials are test scripts, not settings of HorizonBoost.</p>
+<div class="set" id="sset" style="margin-top:14px"></div><div class="big wide" id="setups"></div>
+<div class="grid" id="smarkets"></div>
+<div class="notes" style="margin-top:34px;grid-template-columns:repeat(auto-fit,minmax(min(100%,230px),1fr))">
+<div><h3>Linear leaves</h3><p>Each leaf of a tree holds a line in one input, not a constant. This is now the default.</p></div>
+<div><h3>Thief</h3><p>Forecasts the day’s mean, then how peak and off-peak differ from it, then how each hour differs from its block. The result is averaged with a direct hourly model.</p></div>
+<div><h3>Normalised</h3><p>A setting, off by default. Every series has the center of its past week subtracted and is divided by its spread: mean and standard deviation, or median and interquartile range. The forecast is turned back into prices afterwards.</p></div>
+<div><h3>Fourier weights</h3><p>After normalising by the mean, 24 models each predict one Fourier weight of the day’s price curve, and the inverse transform gives the hours.</p></div>
+</div></section>
+<section class="band" aria-labelledby="rsd" style="border-top:1px solid var(--rule)"><h2 id="rsd">__RESIDUAL_TITLE__</h2>
+<p>__RESIDUAL_TEXT__</p>
+<p class="soft">Germany, one row per hour, error in euros per MWh. Shorter is better.</p>
+<div class="set" id="rset" style="margin-top:14px"></div><div class="grid" id="residual" style="margin-top:24px"></div>
+</section>
+<section class="band" aria-labelledby="ext" style="border-top:1px solid var(--rule)"><h2 id="ext">Normalising with Thief handles spikes and lows best</h2>
+<p>With either loss, HorizonBoost best has the smallest error in spikes and in lows, and it catches the most of both, although its lead in hours caught is small. Normalising helps CatBoost with spikes as well. Among the models without normalising, squared error does better on spikes: averaged over the libraries, the error in those hours is 14% below the naive forecast, against 5% with absolute error. Every model still forecasts spikes too low and lows too high.</p>
+<p class="soft">Average of five markets, one row per hour. A spike is one of the 5% of hours furthest above the previous week’s median price, a low one of the 5% furthest below. An hour counts as caught when it is also among the model’s own 5% most extreme forecasts. Picking hours by their actual price makes any forecast look too tame, so compare the libraries with each other here.</p>
+<div class="set" id="floss" style="margin-top:14px"></div><div class="two" id="extremes"></div>
+<h2 id="fc" style="margin-top:52px">Forecast against actual price</h2><p class="soft" id="fchow"></p>
+<div class="set" style="margin-top:14px"><div id="market"></div><div class="btns"><button id="b-spike">Biggest spike</button><button id="b-low">Deepest low</button><button id="b-prev">Previous week</button><button id="b-next">Next week</button></div></div>
+<div class="year" id="year" role="slider" tabindex="0" aria-label="First day of the week shown" aria-valuemin="0" aria-valuemax="357"></div>
+<div class="key"><span><i style="border-color:var(--ink);border-top-width:1.5px"></i>Actual price</span><span><i style="border-color:var(--us)"></i>HorizonBoost forecast</span><span><i></i>Other forecasts</span></div>
+<div id="plots" tabindex="0" role="group" aria-label="Seven days of hourly prices and forecasts. Arrow keys move through the hours."></div></section>
+<section class="band" aria-labelledby="jnt" style="border-top:1px solid var(--rule)"><h2 id="jnt">__JOINT_TITLE__</h2>
+<p>__JOINT_TEXT__</p>
+<p class="soft">German day-ahead prices, one row per hour, error relative to the naive forecast. The five datasets share only 2013 to 2016, so the test year here is 2016 and the errors are not comparable with the German results above. “Yesterday” adds the previous day’s prices of Belgium, France, Nord Pool and PJM, “Past week” all seven days, and “Everything” also their load, generation and wind series with day-ahead forecasts, except PJM’s forecasts, which likely appear after the German auction closes.</p>
+<div class="set" id="jset" style="margin-top:14px"></div><div class="two" id="joint"></div></section>
+<section class="band panel" aria-labelledby="spd"><h2 id="spd">Time to train and predict</h2>
+<p class="soft" id="spdhow"></p><div class="set" id="threads" style="margin-top:14px"></div>
+<div class="two" id="speed"></div></section>
+<section class="band"><div class="notes">
+<div><h3>The task</h3><p>Predict all 24 hourly prices for the next day from the past 168 hours of price and two market series, day-ahead forecasts of those two series, and the weekday. Data: <a href="https://zenodo.org/records/4624805">open-access EPF benchmark</a>.</p></div>
+<div><h3>The protocol</h3><p>The last 364 days are the test set. The 364 days before them choose tree size, column sampling and number of rounds. Each model is then refitted once. All models share the learning rate, bin count and leaf limits.</p></div>
+<div><h3>Read with care</h3><p>A few price spikes dominate the squared-error results, so gaps of a few percent are not reliable. The setups were compared on the test year too, so the best one may look a little better than it is. Early test results prompted two fixes in HorizonBoost, which were diagnosed on earlier years only. Each time is the better of two runs, taken in turn on the same machine.</p></div>
+</div>
+<details style="margin-top:24px"><summary>All numbers as tables</summary><h3 id="tt"></h3><div class="scroll"><table id="t1"></table></div><h3 style="margin-top:26px">HorizonBoost setups and CatBoost</h3><div class="scroll"><table id="t5"></table></div><h3 style="margin-top:26px">Germany with residual load, euros per MWh</h3><div class="scroll"><table id="t6"></table></div><h3 style="margin-top:26px">Spikes and lows</h3><div class="scroll"><table id="t3"></table></div><h3 style="margin-top:26px">Germany with other markets’ data, euros per MWh</h3><div class="scroll"><table id="t4"></table></div><h3 style="margin-top:26px">Speed</h3><div class="scroll"><table id="t2"></table></div></details></section>
+<div id="tip" role="status"></div>
+<script>
+{
+const D=__DATA__;
+const M=['HorizonBoost','HorizonBoost best','CatBoost','CatBoost normalised','XGBoost','LightGBM'],B=M.filter(m=>!/ best| normalised/.test(m)),id=m=>m.toLowerCase(),red=m=>m.startsWith('HorizonBoost');
+const K=[['DE','Germany'],['BE','Belgium'],['FR','France'],['NP','Nord Pool'],['PJM','PJM (US)']];
+const S={loss:'l1',metric:'mae',layout:'long',threads:'4',floss:'l1',market:'DE',jloss:'l1',jmetric:'mae',sloss:'l1',smetric:'mae',rloss:'l1',rmetric:'mae'};
+const $=i=>document.getElementById(i);
+const C={loss:['Training loss',[['l2','Squared error'],['l1','Absolute error']]],metric:['Error measure',[['mae','Mean absolute'],['rmse','Root mean square']]],layout:['Table layout',[['long','Row per hour'],['wide','Row per day']]],threads:['Threads',[['1','1'],['4','4']]],floss:['Training loss',[['l2','Squared error'],['l1','Absolute error']]],market:['Market',K]};C.jloss=C.sloss=C.rloss=C.floss;C.jmetric=C.smetric=C.rmetric=C.metric;
+const seg=k=>`<fieldset><legend>${C[k][0]}</legend><div class="seg">${C[k][1].map(([v,t])=>`<label><input type="radio" id="${k}-${v}" name="${k}" value="${v}" ${S[k]===v?'checked':''}>${t}</label>`).join('')}</div></fieldset>`;
+$('controls').innerHTML=['layout','loss','metric'].map(seg).join('');$('threads').innerHTML=seg('threads');$('floss').innerHTML=seg('floss');$('market').innerHTML=seg('market');$('jset').innerHTML=seg('jloss')+seg('jmetric');$('sset').innerHTML=seg('sloss')+seg('smetric');$('rset').innerHTML=seg('rloss')+seg('rmetric');
+const acc=(m,k,l=S.loss,y=S.layout,e=S.metric)=>D.acc.find(r=>r.model===id(m)&&r.market===k&&r.objective===l&&r.layout===y)?.[e];
+const rel=(m,k,...a)=>{const v=acc(m,k,...a);return v==null?null:v/D.naive[k][a[2]??S.metric]};
+const mean=(m,...a)=>{const v=K.map(([k])=>rel(m,k,...a));return v.includes(null)?null:v.reduce((a,b)=>a+b)/5};
+const spd=(m,t,y)=>D.speed.find(r=>r.model===id(m)&&r.threads===+t&&r.layout===y);
+const row=(m,v,max,txt,tip,ref,us=red(m))=>`<div class="row${us?' us':''}" tabindex="0" data-tip="${tip}"><span>${m}</span>${v==null?'<span class="none">not available</span><b></b>':`<div class="bar"><i style="width:${100*v/max}%"></i>${ref?`<u style="left:${100*ref/max}%"></u>`:''}</div><b>${txt}</b>`}</div>`;
+const refl=(max,at=1,t='naive 1.00')=>`<div class="ref"><span></span><div><span style="left:${100*at/max}%">${t}</span></div><span></span></div>`;
+const draw=()=>{
+ const A=S.layout==='long'?M:B,max=Math.max(1.12,...K.flatMap(([k])=>A.map(m=>rel(m,k)||0)))*1.01,unit=S.metric==='mae'?'mean absolute error':'root mean square error';
+ $('how').textContent=`${S.metric==='mae'?'Mean absolute':'Root mean square'} error relative to a naive forecast (yesterday’s or last week’s price). Shorter is better. ${S.layout==='long'?'HorizonBoost is the default setup, with linear leaves. HorizonBoost best is the setup with the lowest error in the tuning year: Thief with normalising, by the median for absolute-error loss and by the mean for squared error. CatBoost normalised gets inputs scaled by the mean.':'HorizonBoost has linear leaves, the default.'}`;
+ $('avg').innerHTML=refl(max)+A.map(m=>{const v=mean(m);return row(m,v,max,v?.toFixed(3),v==null?m+' has no multi-output absolute-error loss':`${m}: ${(100-100*v).toFixed(1)}% below the naive forecast on average`,1)}).join('');
+ $('markets').innerHTML=K.map(([k,n])=>`<div><h3>${n}</h3>${A.map(m=>{const v=rel(m,k);return row(m,v,max,v?.toFixed(2),v==null?m+' has no multi-output absolute-error loss':`${m}, ${n}: ${unit} ${acc(m,k).toFixed(2)} per MWh, naive ${D.naive[k][S.metric].toFixed(2)}`,1)}).join('')}</div>`).join('');
+ const P=A.filter(m=>m!=='CatBoost normalised'),rs=P.map(m=>spd(m,S.threads,S.layout)),R=rs[0].rounds;
+ $('spdhow').textContent=`German market, 1,456 training days, ${R} boosting rounds of up to 32 leaves, squared-error loss, ${S.layout==='long'?'one row per hour':'one row per day'}. ${S.layout==='long'?'HorizonBoost best is Thief with normalising, which trains four models, and all others train one. ':''}${S.layout==='long'?'':'LightGBM needs 24 models here, one per hour. '}Shorter is better.`;
+ const part=(t,f,u,d)=>{const mx=Math.max(...rs.map(r=>r[f]))*1.02;return `<div><h3>${t}</h3>${P.map((m,i)=>row(m,rs[i][f],mx,rs[i][f].toFixed(d)+u,`${m}: ${rs[i][f].toFixed(d+1)}${u}, ${(rs[i][f]/rs[0][f]).toFixed(1)}× HorizonBoost`)).join('')}</div>`};
+ $('speed').innerHTML=part('Training, seconds','fit',' s',1)+part('Predicting 364 days, milliseconds','pred',' ms',1);
+ $('tt').textContent=(S.metric==='mae'?'Mean absolute':'Root mean square')+' error, euros per MWh (US dollars for PJM)';
+ const f=v=>v==null?'–':v.toFixed(2);
+ $('t1').innerHTML=`<thead><tr><th>Model</th><th>Layout</th><th>Loss</th>${K.map(k=>`<th>${k[1]}</th>`).join('')}<th>vs naive</th></tr></thead><tbody>${['long','wide'].flatMap(y=>['l2','l1'].flatMap(l=>M.map(m=>mean(m,l,y,S.metric)==null?'':`<tr><td>${m}</td><td>${y==='long'?'hour':'day'}</td><td>${l==='l2'?'squared':'absolute'}</td>${K.map(([k])=>`<td>${f(acc(m,k,l,y))}</td>`).join('')}<td>${mean(m,l,y,S.metric).toFixed(3)}</td></tr>`))).join('')}<tr><td>Naive</td><td>–</td><td>–</td>${K.map(([k])=>`<td>${f(D.naive[k][S.metric])}</td>`).join('')}<td>1.000</td></tr></tbody>`;
+};
+$('t2').innerHTML=`<thead><tr><th>Model</th><th>Layout</th><th>Threads</th><th>Rounds</th><th>Train, s</th><th>Train CPU, s</th><th>Predict, ms</th></tr></thead><tbody>${D.speed.map(r=>`<tr><td>${M.find(m=>id(m)===r.model)}</td><td>${r.layout==='long'?'hour':'day'}</td><td>${r.threads}</td><td>${r.rounds}</td><td>${r.fit.toFixed(1)}</td><td>${r.cpu.toFixed(1)}</td><td>${r.pred.toFixed(1)}</td></tr>`).join('')}</tbody>`;
+document.addEventListener('change',e=>{const k=e.target.name;if(k in S){S[k]=e.target.value;if(k==='market')jump('spike');else if(k==='floss')extremes(),week();else if(k[0]==='j')joint();else if(k[0]==='s')setups();else if(k[0]==='r')residual();else draw()}});
+// Spikes and lows
+const ext=(m,kind,f,l=S.floss)=>{const v=D.ext.filter(r=>r.model===id(m)&&r.kind===kind&&(m==='Naive'||r.objective===l)).map(r=>r[f]);return v.reduce((a,b)=>a+b)/v.length};
+const extremes=()=>{$('extremes').innerHTML=[['spike','Spikes'],['low','Lows']].flatMap(([k,t])=>{
+ const n=ext('Naive',k,'caught'),mx=Math.max(1.15,...M.map(m=>ext(m,k,'relative')))*1.02,cx=.8;
+ return [`<div><h3>${t} caught</h3>${refl(cx,n,`naive ${(100*n).toFixed(0)}%`)}${M.map(m=>{const v=ext(m,k,'caught');return row(m,v,cx,(100*v).toFixed(0)+'%',`${m} catches ${(100*v).toFixed(1)}% of ${t.toLowerCase()}`,n)}).join('')}</div>`,
+ `<div><h3>Error during ${t.toLowerCase()}, relative to naive</h3>${refl(mx)}${M.map(m=>{const v=ext(m,k,'relative'),b=ext(m,k,'bias');return row(m,v,mx,v.toFixed(2),`${m}: forecasts are ${Math.abs(b).toFixed(1)} per MWh too ${b<0?'low':'high'} on average in these hours`,1)}).join('')}</div>`]}).join('')};
+$('t3').innerHTML=`<thead><tr><th>Model</th><th>Loss</th><th>Hours</th><th>Measure</th>${K.map(k=>`<th>${k[1]}</th>`).join('')}</tr></thead><tbody>${['spike','low'].flatMap(k=>['caught','mae','bias'].flatMap(f=>['l1','l2','-'].flatMap(l=>(l==='-'?['Naive']:M).map(m=>`<tr><td>${m}</td><td>${{l1:'absolute',l2:'squared','-':'–'}[l]}</td><td>${k==='spike'?'spikes':'lows'}</td><td>${{caught:'caught',mae:'mean absolute error',bias:'mean error'}[f]}</td>${K.map(([c])=>{const v=D.ext.find(r=>r.market===c&&r.kind===k&&r.model===id(m)&&r.objective===l)[f];return `<td>${f==='caught'?(100*v).toFixed(0)+'%':v.toFixed(1)}</td>`}).join('')}</tr>`)))).join('')}</tbody>`;
+// HorizonBoost setups
+const Q=[...new Set(D.setups.map(r=>r.setup))],ours=q=>!q.startsWith('CatBoost'),short=q=>q.replace('HorizonBoost, ','').replace('CatBoost, normalised by mean (trial)','CatBoost, normalised').replace('Thief, normalised by','Thief,').replace('normalised by','normalised,').replace(/^./,c=>c.toUpperCase());
+const sv=(q,k,l,f)=>D.setups.find(r=>r.setup===q&&r.market===k&&r.objective===l)[f],sr=(q,k,l,f)=>sv(q,k,l,f)/D.naive[k][f],sm=(q,l,f)=>K.reduce((a,[k])=>a+sr(q,k,l,f),0)/5;
+const setups=()=>{const l=S.sloss,f=S.smetric,mx=Math.max(1.12,...Q.flatMap(q=>K.map(([k])=>sr(q,k,l,f))))*1.01;
+ $('setups').innerHTML=refl(mx)+Q.map(q=>{const v=sm(q,l,f);return row(q,v,mx,v.toFixed(3),`${q}: ${(100-100*v).toFixed(1)}% below the naive forecast on average`,1,ours(q))}).join('');
+ $('smarkets').innerHTML=K.map(([k,n])=>`<div><h3>${n}</h3>${Q.map(q=>{const v=sr(q,k,l,f);return row(short(q),v,mx,v.toFixed(2),`${q}, ${n}: ${sv(q,k,l,f).toFixed(2)} per MWh, naive ${D.naive[k][f].toFixed(2)}`,1,ours(q))}).join('')}</div>`).join('')};
+$('t5').innerHTML=`<thead><tr><th>Setup</th><th>Loss</th><th>Error</th>${K.map(k=>`<th>${k[1]}</th>`).join('')}<th>vs naive</th></tr></thead><tbody>${['l1','l2'].flatMap(l=>['mae','rmse'].flatMap(f=>Q.map(q=>`<tr><td>${q}</td><td>${l==='l1'?'absolute':'squared'}</td><td>${f==='mae'?'mean absolute':'root mean square'}</td>${K.map(([k])=>`<td>${sv(q,k,l,f).toFixed(2)}</td>`).join('')}<td>${sm(q,l,f).toFixed(3)}</td></tr>`))).join('')}</tbody>`;
+// Germany with residual load
+const R=[...new Set(D.residual.map(r=>r.setup))],rv=(q,l,f)=>D.residual.find(r=>r.setup===q&&r.objective===l)[f];
+const residual=()=>{const l=S.rloss,f=S.rmetric,mx=Math.max(...R.flatMap(q=>[rv(q,l,f),sv(q,'DE',l,f)]))*1.02;
+ $('residual').innerHTML=R.map(q=>{const a=sv(q,'DE',l,f),b=rv(q,l,f),d=100*(b/a-1);return `<div><h3>${q.replace('HorizonBoost, ','').replace(/^./,c=>c.toUpperCase())}</h3>${row('Without',a,mx,a.toFixed(2),`${q}: ${a.toFixed(2)} euros per MWh`,0,ours(q))}${row('With',b,mx,b.toFixed(2),`${q}, with residual load: ${b.toFixed(2)} euros per MWh, ${Math.abs(d).toFixed(1)}% ${d>0?'worse':'better'}`,0,ours(q))}</div>`}).join('')};
+$('t6').innerHTML=`<thead><tr><th>Setup</th><th>Loss</th><th>Mean absolute, without</th><th>with</th><th>Root mean square, without</th><th>with</th></tr></thead><tbody>${['l1','l2'].flatMap(l=>R.map(q=>`<tr><td>${q}</td><td>${l==='l1'?'absolute':'squared'}</td>${['mae','rmse'].map(f=>`<td>${sv(q,'DE',l,f).toFixed(2)}</td><td>${rv(q,l,f).toFixed(2)}</td>`).join('')}</tr>`)).join('')}</tbody>`;
+// Germany from all markets
+const J=[['own','Germany only'],['recent','Yesterday'],['prices','Past week'],['all','Everything']];
+const jrow=(m,i,l)=>D.joint.find(r=>r.model===id(m)&&r.inputs===i&&r.objective===l),jn=D.joint.find(r=>r.model==='naive');
+const joint=()=>{const f=S.jmetric,n=jn[f],v=(m,i)=>jrow(m,i,S.jloss)[f],mx=Math.max(1.12,...B.flatMap(m=>J.map(([i])=>v(m,i)/n)))*1.01;
+ $('joint').innerHTML=B.map((m,q)=>`<div><h3>${m}</h3>${refl(mx)}${J.map(([i,t])=>{const x=v(m,i),d=100*(x/v(m,'own')-1);return row(t,x/n,mx,(x/n).toFixed(3),`${m}, ${t.toLowerCase()}: ${x.toFixed(2)} euros per MWh${i==='own'?'':`, ${Math.abs(d).toFixed(1)}% ${d>0?'worse':'better'} than Germany only`}`,1,q===0)}).join('')}</div>`).join('')};
+$('t4').innerHTML=`<thead><tr><th>Model</th><th>Loss</th><th>Inputs</th><th>Mean absolute, 2016</th><th>Root mean square, 2016</th><th>Tuning year 2015</th></tr></thead><tbody>${['l1','l2'].flatMap(l=>B.flatMap(m=>J.map(([i,t])=>{const o=jrow(m,i,l);return `<tr><td>${m}</td><td>${l==='l1'?'absolute':'squared'}</td><td>${t}</td><td>${o.mae.toFixed(2)}</td><td>${o.rmse.toFixed(2)}</td><td>${o.tuning_error.toFixed(2)}</td></tr>`}))).join('')}<tr><td>Naive</td><td>–</td><td>–</td><td>${jn.mae.toFixed(2)}</td><td>${jn.rmse.toFixed(2)}</td><td>–</td></tr></tbody>`;
+// Week by week
+const F=Object.fromEntries(Object.entries(D.fc).map(([k,o])=>[k,{start:Date.parse(o.start+'Z'),s:Object.fromEntries(Object.entries(o.series).map(([n,b])=>{const v=new DataView(Uint8Array.from(atob(b),c=>c.charCodeAt(0)).buffer);return [n,Float64Array.from({length:v.byteLength/2},(_,i)=>v.getInt16(2*i,true)/10)]}))}]));
+const cur=()=>F[S.market],fcs=m=>cur().s[`${id(m)}-${S.floss}`],N=8736,W=168;
+let day=0,hour=null;
+const when=(i,o)=>new Date(cur().start+i*36e5).toLocaleString('en-GB',{timeZone:'UTC',...o});
+const jump=k=>{const i=D.peaks[S.market][k];day=Math.max(0,Math.min(357,Math.floor(i/24)-3));year();week()};
+const line=(v,a,b,x,y)=>{let d='';for(let i=a;i<b;i++)d+=(i>a?'L':'M')+x(i).toFixed(1)+' '+y(v[i]).toFixed(1);return d};
+const year=()=>{const w=$('year').clientWidth,h=64,v=cur().s.actual,lo=Math.min(...v),hi=Math.max(...v),x=i=>i/N*w,y=p=>h-4-(p-lo)/(hi-lo)*(h-8);
+ let m='',last=-60;for(let i=0;i<N;i+=24){if(when(i,{day:'numeric'})==='1'&&x(i)-last>44&&x(i)<w-26){last=x(i);m+=`<text x="${last}" y="${h+16}">${when(i,{month:'short'})}</text>`}}
+ $('year').innerHTML=`<svg height="${h+20}" viewBox="0 0 ${w} ${h+20}"><rect id="win" y="0" height="${h}" width="${Math.max(6,x(W))}" rx="3" style="fill:var(--us);opacity:.28"/><path d="${line(v,0,N,x,y)}" style="fill:none;stroke:var(--soft);stroke-width:1"/>${m}</svg>`};
+const PL=38,PH=190;let px=null;
+const week=()=>{hour=null;hide();const a=day*24,b=a+W,act=cur().s.actual,all=[act,...M.map(fcs)];let lo=1e9,hi=-1e9;for(const v of all)for(let i=a;i<b;i++){lo=Math.min(lo,v[i]);hi=Math.max(hi,v[i])}
+ const raw=(hi-lo)/4,p=10**Math.floor(Math.log10(raw)),st=[1,2,5,10].map(k=>k*p).find(k=>k>=raw);lo=Math.floor(lo/st)*st;hi=Math.ceil(hi/st)*st;
+ $('win').setAttribute('x',a/N*$('year').clientWidth);const yr=$('year');yr.setAttribute('aria-valuenow',day);yr.setAttribute('aria-valuetext',when(a,{day:'numeric',month:'long',year:'numeric'}));
+ $('b-prev').disabled=day===0;$('b-next').disabled=day===357;
+ $('fchow').textContent=`${K.find(k=>k[0]===S.market)[1]}, ${when(a,{day:'numeric',month:'short'})} to ${when(b-1,{day:'numeric',month:'short',year:'numeric'})}, in ${S.market==='PJM'?'US dollars':'euros'} per MWh. Each day was forecast the day before, by models trained on ${S.floss==='l1'?'absolute':'squared'} error. Select any week in the year strip.`;
+ if(!$('plots').children.length)$('plots').innerHTML=M.map((m,i)=>`<div class="plot${red(m)?' ours':''}"><h3>${m}<span></span></h3><div></div></div>`).join('');
+ const w=$('plots').querySelector('.plot>div').clientWidth,x=i=>PL+(i-a)/(W-1)*(w-PL),y=v=>8+(hi-v)/(hi-lo)*(PH-16);px={a,w};
+ let g='';for(let t=lo;t<=hi+st/2;t+=st)g+=`<line class="grd" x1="${PL}" x2="${w}" y1="${y(t)}" y2="${y(t)}"/><text x="${PL-6}" y="${y(t)+4}" text-anchor="end">${+t.toFixed(1)}</text>`;
+ for(let d=0;d<7;d++)g+=`<text x="${x(a+24*d+12)}" y="${PH+14}" text-anchor="middle">${when(a+24*d,{weekday:'short',...(w>430?{day:'numeric'}:{})})}</text>`;
+ [...$('plots').children].forEach((el,j)=>{const v=fcs(M[j]);let e=0;for(let i=a;i<b;i++)e+=Math.abs(v[i]-act[i])/W;el.querySelector('span').textContent=`mean error this week ${e.toFixed(1)}`;
+ el.lastChild.innerHTML=`<svg height="${PH+20}" viewBox="0 0 ${w} ${PH+20}">${g}<path class="act" d="${line(act,a,b,x,y)}"/><path class="fct" d="${line(v,a,b,x,y)}"/><line class="hair" y1="8" y2="${PH-8}"/></svg>`})};
+const read=(i,cx,cy)=>{hour=Math.max(0,Math.min(W-1,i));const k=px.a+hour,X=PL+hour/(W-1)*(px.w-PL);document.querySelectorAll('.hair').forEach(l=>{l.setAttribute('x1',X);l.setAttribute('x2',X);l.style.opacity=.6});
+ place(`${when(k,{weekday:'short',day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'})}<table><tr><td><b>Actual</b></td><td><b>${cur().s.actual[k].toFixed(1)}</b></td></tr>${M.map(m=>`<tr><td>${m}</td><td>${fcs(m)[k].toFixed(1)}</td></tr>`).join('')}</table>`,cx,cy)};
+const nohair=()=>document.querySelectorAll('.hair').forEach(l=>l.style.opacity=0);
+$('b-spike').onclick=()=>jump('spike');$('b-low').onclick=()=>jump('low');
+const go=d=>{day=Math.max(0,Math.min(357,d));week()};$('b-prev').onclick=()=>go(day-7);$('b-next').onclick=()=>go(day+7);
+const pick=e=>{const b=$('year').getBoundingClientRect();go(Math.round((e.clientX-b.left)/b.width*364-3.5))};
+$('year').addEventListener('pointerdown',e=>{$('year').setPointerCapture(e.pointerId);pick(e)});$('year').addEventListener('pointermove',e=>{if(e.buttons)pick(e)});
+$('year').addEventListener('keydown',e=>{const d={ArrowLeft:-1,ArrowRight:1,ArrowDown:-1,ArrowUp:1,PageDown:-7,PageUp:7,Home:-999,End:999}[e.key];if(d){e.preventDefault();go(day+d)}});
+$('plots').addEventListener('keydown',e=>{const d={ArrowLeft:-1,ArrowRight:1}[e.key];if(d){e.preventDefault();const b=$('plots').getBoundingClientRect(),h=hour==null?84:hour+d;read(h,b.left+PL+h/(W-1)*(px.w-PL),Math.max(b.top,60)+40)}});
+$('plots').addEventListener('blur',()=>{nohair();hide()});
+let wide=innerWidth;addEventListener('resize',()=>{if(innerWidth!==wide){wide=innerWidth;year();week()}});
+const tip=$('tip'),hide=()=>tip.style.opacity=0,show=(el,x,y)=>place(el.dataset.tip,x,y),place=(t,x,y)=>{tip.innerHTML=t;const b=tip.getBoundingClientRect();tip.style.left=Math.max(8,Math.min(x+14,innerWidth-b.width-8))+'px';tip.style.top=(y+18+b.height>innerHeight?y-b.height-10:y+18)+'px';tip.style.opacity=1};
+document.addEventListener('pointermove',e=>{const s=e.target.closest?.('.plot>div');if(s){read(Math.round((e.clientX-s.getBoundingClientRect().left-PL)/(px.w-PL)*(W-1)),e.clientX,e.clientY);return}nohair();const r=e.target.closest?.('.row');r?show(r,e.clientX,e.clientY):hide()});
+document.addEventListener('focusin',e=>{if(e.target.matches('.row')){const b=e.target.getBoundingClientRect();show(e.target,b.left+110,b.bottom-14)}else hide()});
+addEventListener('scroll',hide,{passive:true});
+draw();setups();residual();extremes();joint();jump('spike');
+}
+</script></body></html>
