@@ -20,6 +20,9 @@ pub struct FitData<'a> {
     /// `(n_samples, horizon, n_targets)`, row-major; NaN entries are ignored.
     pub y: &'a [f32],
     pub weight: Option<&'a [f32]>,
+    /// Where the forecast of every output starts, instead of a constant: one value per window,
+    /// step, target and quantile or class, on the scale of the scores for classes.
+    pub init: Option<&'a [f32]>,
     pub horizon: usize,
     pub n_targets: usize,
 }
@@ -162,6 +165,9 @@ pub struct Model {
     /// With `neighbors`, the bins of each output's forecast before every round.
     #[serde(default)]
     forecast_bins: Vec<Vec<Binner>>,
+    /// Whether every forecast needs starting values.
+    #[serde(default)]
+    needs_init: bool,
 }
 
 /// Train a model. `on_round` runs after every round; returning `false` stops training.
@@ -180,6 +186,10 @@ pub fn fit(
             "eval targets differ in shape from training"
         );
         model.check_inputs(e.x, e.future)?;
+        ensure!(
+            e.init.is_some() == train.init.is_some(),
+            "starting values are needed for both training and evaluation data, or for neither"
+        );
     }
     ensure!(
         params.early_stopping_rounds == 0 || eval.is_some(),
@@ -251,6 +261,7 @@ impl Model {
             bias: vec![],
             trees: vec![],
             forecast_bins: vec![],
+            needs_init: d.init.is_some(),
         };
         model.bias = model.fit_bias(d)?;
         Ok(model)
@@ -355,7 +366,13 @@ impl Model {
                 let mut res: Vec<(f32, f32)> = (0..d.x.n_samples * steps)
                     .map(|r| (r, r * y_dims + o / nq))
                     .filter(|&(_, at)| !d.y[at].is_nan())
-                    .map(|(r, at)| (d.y[at] - base[at], d.weight.map_or(1.0, |w| w[r / steps])))
+                    .map(|(r, at)| {
+                        let w = d.weight.map_or(1.0, |w| w[r / steps]);
+                        (
+                            d.y[at] - base[at],
+                            w * self.params.objective.importance(d.y[at]),
+                        )
+                    })
                     .collect();
                 self.params.objective.best_constant(o % nq, &mut res)
             })
@@ -364,6 +381,9 @@ impl Model {
             fitted.iter().any(|b| b.1 > 0.0),
             "every target is missing or has zero weight"
         );
+        if d.init.is_some() {
+            return Ok(vec![0.0; dims]);
+        }
         let mut bias: Vec<f32> = fitted.iter().map(|b| b.0 as f32).collect();
         if self.params.strategy == Strategy::Causal {
             // A step without targets has nothing to add to the step before.
@@ -423,7 +443,10 @@ impl Model {
     }
 
     /// Forecast before any tree, one value per (window, step, target, quantile).
-    fn start(&self, x: &Windows) -> Vec<f32> {
+    fn start(&self, x: &Windows, init: Option<&[f32]>) -> Vec<f32> {
+        if let Some(init) = init {
+            return init.to_vec();
+        }
         let (base, nq, outputs) = (self.baseline(x), self.n_quantiles(), self.outputs());
         (0..x.n_samples * outputs)
             .into_par_iter()
@@ -654,19 +677,21 @@ impl Model {
             (0..table.n_rows())
                 .into_par_iter()
                 .map(|r| {
-                    let seen = train.y[y_at(r, stage)..][..y_dims]
+                    let seen: f32 = train.y[y_at(r, stage)..][..y_dims]
                         .iter()
                         .filter(|y| !y.is_nan())
-                        .count();
-                    weight(r) * seen as f32 / y_dims as f32
+                        .map(|y| params.objective.importance(*y))
+                        .sum();
+                    weight(r) * seen / y_dims as f32
                 })
                 .collect()
         };
         let hess: Vec<Vec<f32>> = (0..stages).map(hess).collect();
 
         let classes = params.objective.is_classes();
-        let mut pred = self.start(train.x);
-        let mut held_out = eval.map(|e| (e, self.table(e.x, e.future, None), self.start(e.x)));
+        let mut pred = self.start(train.x, train.init);
+        let mut held_out =
+            eval.map(|e| (e, self.table(e.x, e.future, None), self.start(e.x, e.init)));
         let mut best = (0, held_out.as_ref().map(|(e, _, p)| self.loss(e, p)));
         // A stream per stage, so that no step depends on how many follow it.
         let mut rngs: Vec<Rng> = (0..stages as u64)
@@ -678,7 +703,13 @@ impl Model {
                 )
             })
             .collect();
-        let exact = dims <= W && params.subsample == 1.0 && params.colsample == 1.0;
+        let exact = dims <= W
+            && params.subsample == 1.0
+            && params.bagging_temperature == 0.0
+            && params.colsample * params.colsample_split == 1.0;
+        // The scores of a sketch add up the gradients of many outputs, with random signs.
+        let sketched = (dims as f64 / W as f64).max(1.0).sqrt();
+        let l1 = params.objective.l1_penalty(params.lambda_l1);
 
         let folds = if params.neighbors == (0, 0) { 0 } else { FOLDS };
         let fold = |r: usize| r / steps * FOLDS / train.x.n_samples;
@@ -712,6 +743,24 @@ impl Model {
                     average = std::array::from_fn(|k| f64::from(k == 0));
                 }
                 let rows = sample_rows(&params, train.x, self.horizon, steps, hess, rng);
+                let bag = bag_weights(&params, train.x, self.horizon, rng);
+                let weight = |r: usize| match bag.is_empty() {
+                    true => weight(r),
+                    false => weight(r) * bag[r / steps],
+                };
+                let hess: Cow<[f32]> = match bag.is_empty() {
+                    true => Cow::Borrowed(hess),
+                    false => (0..hess.len()).map(|r| hess[r] * bag[r / steps]).collect(),
+                };
+                let hess = &hess[..];
+                // The noise fades once the model has learnt what the rows can tell.
+                let left = train.x.n_samples as f64
+                    * (-((round - 1) as f64) * params.learning_rate as f64).exp();
+                let noise = params.random_strength * left / (1.0 + left);
+                let seed = match noise > 0.0 || params.colsample_split < 1.0 {
+                    true => rng.next(),
+                    false => 0,
+                };
                 let k = ((params.colsample * columns.len() as f64).ceil() as usize).max(1);
                 let (cols, n_bins): (Vec<Column>, Vec<usize>) = rng
                     .choose(columns.len(), k)
@@ -748,7 +797,9 @@ impl Model {
                             }
                             for (d, (p, axis)) in p.iter().zip(&projection).enumerate() {
                                 if !y[d / nq].is_nan() {
-                                    let g = w * params.objective.gradient(*p, y[d / nq], d);
+                                    let y = y[d / nq];
+                                    let w = w * params.objective.importance(y);
+                                    let g = w * params.objective.gradient(*p, y, d);
                                     (0..W).for_each(|k| out[k] += g * axis[k]);
                                 }
                             }
@@ -765,6 +816,9 @@ impl Model {
                         grad: &grad,
                         hess,
                         params: &params,
+                        l1: l1 * sketched,
+                        noise,
+                        seed,
                     };
                     // Growing makes many short parallel calls. Entering the pool once spares each of them
                     // a hand-over to a sleeping worker thread.
@@ -798,7 +852,8 @@ impl Model {
                             return steps_left[r * dims + d];
                         }
                         let y = train.y[y_at(r, stage) + d / nq];
-                        (y - pred[pred_at(r, stage) + d], weight(r))
+                        let w = weight(r) * params.objective.importance(y);
+                        (y - pred[pred_at(r, stage) + d], w)
                     };
                     let shrink = |h: f64| {
                         if h > 0.0 {
@@ -823,7 +878,7 @@ impl Model {
                                     .map(|&r| point(r as usize, d))
                                     .filter(|(v, _)| !v.is_nan())
                                     .collect();
-                                let (v, h) = params.objective.best_constant(d, &mut res);
+                                let (v, h) = params.objective.leaf_value(d, &mut res, l1);
                                 (v * shrink(h)) as f32
                             };
                             let mut values: Vec<f32> = (0..dims).map(constant).collect();
@@ -904,7 +959,7 @@ impl Model {
                                         })
                                         .filter(|(v, _)| !v.is_nan())
                                         .collect();
-                                    let (v, h) = params.objective.best_constant(d, &mut res);
+                                    let (v, h) = params.objective.leaf_value(d, &mut res, l1);
                                     *value = (v * shrink(h)) as f32;
                                 }
                             }
@@ -1045,7 +1100,37 @@ impl Model {
 
     /// `(n_samples, horizon, n_targets, n_quantiles)`, row-major.
     pub fn predict(&self, x: &Windows, future: Option<&Windows>) -> Result<Vec<f32>> {
+        self.predict_from(x, future, None)
+    }
+
+    /// Like `predict`, with the starting values that a model trained with `init` needs.
+    pub fn predict_from(
+        &self,
+        x: &Windows,
+        future: Option<&Windows>,
+        init: Option<&[f32]>,
+    ) -> Result<Vec<f32>> {
         self.check_inputs(x, future)?;
+        ensure!(
+            init.is_some() || !self.needs_init,
+            "this model was trained from starting values and needs them for its forecasts too"
+        );
+        if let Some(init) = init {
+            ensure!(
+                self.needs_init,
+                "this model was trained without starting values"
+            );
+            let n = x.n_samples * self.outputs();
+            ensure!(
+                init.len() == n,
+                "expected {n} starting values, got {}",
+                init.len()
+            );
+            ensure!(
+                init.iter().all(|v| v.is_finite()),
+                "starting values must be finite"
+            );
+        }
         let mut used = Used {
             past: vec![false; self.past.len()],
             future: vec![false; self.future.len()],
@@ -1062,7 +1147,7 @@ impl Model {
             }
         }
         let mut table = self.table(x, future, Some(&used));
-        let mut pred = self.start(x);
+        let mut pred = self.start(x, init);
         let stages = self.trees_per_round();
         for stage in 0..stages {
             let trees: Vec<&Tree> = self.trees.iter().skip(stage).step_by(stages).collect();
@@ -1193,6 +1278,30 @@ fn projection<const W: usize>(dims: usize, rng: &mut Rng) -> Vec<[f32; W]> {
         .collect()
 }
 
+/// Consecutive windows that are drawn together.
+fn block(p: &Params, x: &Windows, horizon: usize) -> usize {
+    match p.subsample_block {
+        0 => horizon.div_ceil(x.stride),
+        b => b,
+    }
+    .min(x.n_samples)
+}
+
+/// Random weights of the windows for one tree; empty if all are equal.
+fn bag_weights(p: &Params, x: &Windows, horizon: usize, rng: &mut Rng) -> Vec<f32> {
+    if p.bagging_temperature == 0.0 {
+        return vec![];
+    }
+    let block = block(p, x, horizon);
+    let shift = rng.below(block);
+    let weights: Vec<f32> = (0..(x.n_samples + shift).div_ceil(block))
+        .map(|_| (-rng.unit().ln()).powf(p.bagging_temperature) as f32)
+        .collect();
+    (0..x.n_samples)
+        .map(|i| weights[(i + shift) / block])
+        .collect()
+}
+
 /// Tree rows used for one tree: consecutive windows are drawn together, because overlapping
 /// windows are near-duplicates and sampling them one by one would hardly decorrelate trees.
 fn sample_rows(
@@ -1206,11 +1315,7 @@ fn sample_rows(
     let n = x.n_samples;
     let mut keep = vec![p.subsample == 1.0; n];
     if p.subsample < 1.0 {
-        let block = match p.subsample_block {
-            0 => horizon.div_ceil(x.stride),
-            b => b,
-        }
-        .min(n);
+        let block = block(p, x, horizon);
         let shift = rng.below(block);
         let blocks = (n + shift).div_ceil(block);
         let k = ((p.subsample * blocks as f64).round() as usize).max(1);

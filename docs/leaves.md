@@ -11,3 +11,7 @@
 ## Monotonic constraints
 
 --8<-- "README.md:monotone"
+
+## Shape and randomness of trees
+
+--8<-- "README.md:trees"

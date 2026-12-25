@@ -82,8 +82,24 @@ impl Objective {
     pub(crate) fn quantile(&self, d: usize) -> Option<f32> {
         match self {
             Objective::Quantile(q) => Some(q[d % q.len()]),
-            Objective::L1 => Some(0.5),
+            Objective::L1 | Objective::Mape => Some(0.5),
             _ => None,
+        }
+    }
+
+    /// What the error at a target counts, next to the weight of its window.
+    pub(crate) fn importance(&self, y: f32) -> f32 {
+        match self {
+            Objective::Mape => 1.0 / y.abs().max(1.0),
+            _ => 1.0,
+        }
+    }
+
+    /// `lambda_l1` on the scale of `gradient`, which is half the derivative of absolute errors.
+    pub(crate) fn l1_penalty(&self, lambda: f64) -> f64 {
+        match self {
+            Objective::L1 | Objective::Mape => 0.5 * lambda,
+            _ => lambda,
         }
     }
 
@@ -106,6 +122,7 @@ impl Objective {
         match self {
             Objective::L2 => r * r,
             Objective::L1 => r.abs(),
+            Objective::Mape => r.abs() * self.importance(y) as f64,
             Objective::Huber(delta) => {
                 let delta = *delta as f64;
                 if r.abs() <= delta {
@@ -166,6 +183,34 @@ impl Objective {
             pull / zz
         };
         (slope, slope * pull, total)
+    }
+
+    /// `best_constant` when its absolute value costs `penalty`, given on the scale of `gradient`.
+    pub(crate) fn leaf_value(&self, d: usize, res: &mut [(f32, f32)], penalty: f64) -> (f64, f64) {
+        let (v, total) = self.best_constant(d, res);
+        if penalty <= 0.0 || total <= 0.0 {
+            return (v, total);
+        }
+        let Some(q) = self.quantile(d) else {
+            return (v.signum() * (v.abs() - penalty / total).max(0.0), total);
+        };
+        // The penalty pulls towards zero from both sides, which moves the level of the quantile.
+        // The residuals are sorted by now.
+        let at = |goal: f64| {
+            let mut seen = 0.0;
+            let reached = res.iter().find(|r| {
+                seen += r.1 as f64;
+                seen >= goal && r.1 > 0.0
+            });
+            reached.map(|r| r.0 as f64)
+        };
+        let goal = q as f64 * total * (1.0 - 1e-7);
+        let above = match goal > penalty {
+            true => at(goal - penalty).unwrap_or(0.0),
+            false => 0.0,
+        };
+        let below = at(goal + penalty).unwrap_or(0.0);
+        (above.max(0.0) + below.min(0.0), total)
     }
 
     /// Best constant (before shrinkage) for `(residual, weight)` pairs, with the total weight.

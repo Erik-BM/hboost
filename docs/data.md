@@ -11,3 +11,7 @@
 ## Categorical inputs
 
 --8<-- "README.md:categorical"
+
+## Starting from another forecast
+
+--8<-- "README.md:init"

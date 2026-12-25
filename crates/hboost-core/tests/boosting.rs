@@ -32,6 +32,7 @@ fn data<'a>(x: &'a Windows, y: &'a [f32], horizon: usize) -> FitData<'a> {
         future: None,
         y,
         weight: None,
+        init: None,
         horizon,
         n_targets: 1,
     }
@@ -653,6 +654,7 @@ fn invalid_requests_are_rejected() {
         future: None,
         y: &short,
         weight: None,
+        init: None,
         horizon: 1,
         n_targets: 1,
     };
@@ -755,6 +757,7 @@ fn thresholds_sit_in_the_middle_of_a_gap() {
     let x = Windows::new(v, 1, 11, 1, 1).unwrap();
     let d = FitData {
         weight: Some(&weight),
+        init: None,
         ..data(&x, &y, 1)
     };
     let m = fit(
@@ -784,6 +787,7 @@ fn unseen_large_values_do_not_join_the_missing_branch() {
     let x = Windows::new(v, 1, 17, 1, 1).unwrap();
     let d = FitData {
         weight: Some(&weight),
+        init: None,
         ..data(&x, &y, 1)
     };
     let m = fit(

@@ -114,8 +114,6 @@ def test_labels_and_wrappers_that_do_not_fit_are_rejected():
         HBoostClassifier(quantiles=[0.5])
     with pytest.raises(ValueError, match="-1, 0 and 1"):
         small(objective="opposite_penalty").fit(X, y + 1, X_future=F)
-    with pytest.raises(ValueError, match="two classes"):
-        small().fit(X, np.ones_like(y), X_future=F)
     with pytest.raises(ValueError, match="not in training"):
         small().fit(X, np.abs(y), X_future=F, eval_set=(X, y, F))
     days = np.zeros((40, 24))

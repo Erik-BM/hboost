@@ -239,6 +239,8 @@ class Thief:
             params |= levels.get(level, {})
             if params["objective"] == "quantile":
                 raise ValueError("quantiles of the levels do not add up; use another objective")
+            if params["objective"] == "mape":
+                raise ValueError("mape needs the size of the target, which its parts lack; use l1")
             if params["baseline"] != "none":
                 raise ValueError("Thief does not support a baseline")
             if params["monotone"] is not None or params["monotone_future"] is not None:

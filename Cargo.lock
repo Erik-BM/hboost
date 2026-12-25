@@ -55,6 +55,7 @@ dependencies = [
  "hboost-core",
  "numpy",
  "pyo3",
+ "rayon",
  "serde_json",
 ]
 

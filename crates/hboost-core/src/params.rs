@@ -22,6 +22,8 @@ pub enum Objective {
     L2,
     L1,
     Huber(f32),
+    /// The absolute error divided by the target's size, or by one for targets below one.
+    Mape,
     Quantile(Vec<f32>),
     /// Targets are class numbers from 0; the trees add up to one score per class, and a softmax
     /// turns those into probabilities. One weight per class.
@@ -43,6 +45,20 @@ pub enum ClassLoss {
     OppositePenalty(f32),
 }
 
+/// How a tree takes shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GrowPolicy {
+    /// Always split the leaf that gains the most.
+    Leafwise,
+    /// Level by level, with one question for all leaves of a level. Leaves for which its answer
+    /// would break a limit stay whole.
+    Symmetric,
+}
+
+/// Depth of symmetric trees without a `max_depth`.
+const SYMMETRIC_DEPTH: usize = 6;
+
 /// Forecast computed from the window itself; the trees learn the deviation from it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -60,17 +76,31 @@ pub struct Params {
     pub strategy: Strategy,
     pub n_estimators: usize,
     pub learning_rate: f32,
+    pub grow_policy: GrowPolicy,
+    /// 0 leaves it to `max_depth`; symmetric trees always do.
     pub max_leaves: usize,
-    /// 0 means unlimited.
+    /// 0 means unlimited, or 6 for symmetric trees.
     pub max_depth: usize,
     pub min_samples_leaf: usize,
+    /// Least sum of row weights in a leaf.
+    pub min_leaf_weight: f64,
+    /// Penalty on the absolute value of a leaf.
+    pub lambda_l1: f64,
     pub lambda_l2: f64,
     pub min_split_gain: f64,
     pub max_bins: usize,
     pub subsample: f64,
     /// Consecutive windows drawn together; 0 picks enough to cover one horizon.
     pub subsample_block: usize,
+    /// Weigh the blocks of every tree by random numbers `(-ln u)^t`; 0 keeps them equal.
+    pub bagging_temperature: f64,
+    /// Fraction of the columns drawn per tree.
     pub colsample: f64,
+    /// Fraction of those drawn again for every split, or every level of a symmetric tree.
+    pub colsample_split: f64,
+    /// Noise in the comparison of splits, relative to the spread of the gradients. It fades as the
+    /// model grows.
+    pub random_strength: f64,
     /// Gradient dimensions used for split search (1, 2, 4, 8 or 16).
     pub sketch_dim: usize,
     /// Lags (0 = last observed step) usable in splits; `None` means all of them.
@@ -107,15 +137,21 @@ impl Default for Params {
             strategy: Strategy::Trajectory,
             n_estimators: 300,
             learning_rate: 0.05,
+            grow_policy: GrowPolicy::Leafwise,
             max_leaves: 31,
             max_depth: 0,
             min_samples_leaf: 20,
+            min_leaf_weight: 0.0,
+            lambda_l1: 0.0,
             lambda_l2: 1.0,
             min_split_gain: 0.0,
             max_bins: 64,
             subsample: 1.0,
             subsample_block: 0,
+            bagging_temperature: 0.0,
             colsample: 1.0,
+            colsample_split: 1.0,
+            random_strength: 0.0,
             sketch_dim: 4,
             lags: None,
             rolling_windows: vec![],
@@ -135,6 +171,22 @@ impl Default for Params {
 }
 
 impl Params {
+    /// Levels of a symmetric tree.
+    pub(crate) fn symmetric_depth(&self) -> usize {
+        match self.max_depth {
+            0 => SYMMETRIC_DEPTH,
+            depth => depth,
+        }
+    }
+
+    /// Leaves that a tree may have.
+    pub(crate) fn leaf_limit(&self) -> usize {
+        match self.max_leaves {
+            0 => usize::MAX,
+            n => n,
+        }
+    }
+
     /// Whether any input is constrained.
     pub(crate) fn constrained(&self) -> bool {
         self.monotone
@@ -149,7 +201,28 @@ impl Params {
             self.learning_rate > 0.0 && self.learning_rate.is_finite(),
             "learning_rate must be positive"
         );
-        ensure!(self.max_leaves >= 2, "max_leaves must be at least 2");
+        if self.grow_policy == GrowPolicy::Symmetric {
+            ensure!(
+                self.max_depth <= 16,
+                "symmetric trees can have a max_depth of at most 16"
+            );
+        } else {
+            ensure!(
+                self.max_leaves >= 2 || (self.max_leaves == 0 && self.max_depth > 0),
+                "max_leaves must be at least 2, or 0 together with a max_depth"
+            );
+        }
+        for (value, name) in [
+            (self.lambda_l1, "lambda_l1"),
+            (self.min_leaf_weight, "min_leaf_weight"),
+            (self.random_strength, "random_strength"),
+            (self.bagging_temperature, "bagging_temperature"),
+        ] {
+            ensure!(
+                value >= 0.0 && value.is_finite(),
+                "{name} must be non-negative"
+            );
+        }
         ensure!(
             (2..=254).contains(&self.max_bins),
             "max_bins must be between 2 and 254"
@@ -169,6 +242,10 @@ impl Params {
         ensure!(
             self.colsample > 0.0 && self.colsample <= 1.0,
             "colsample must be in (0, 1]"
+        );
+        ensure!(
+            self.colsample_split > 0.0 && self.colsample_split <= 1.0,
+            "colsample_split must be in (0, 1]"
         );
         ensure!(
             matches!(self.sketch_dim, 1 | 2 | 4 | 8 | 16),
@@ -219,8 +296,8 @@ impl Params {
             ),
             Objective::Classes { loss, weights } => {
                 ensure!(
-                    weights.len() >= 2,
-                    "classification needs at least two classes"
+                    !weights.is_empty(),
+                    "classification needs at least one class"
                 );
                 ensure!(
                     weights.iter().all(|w| *w > 0.0 && w.is_finite()),
@@ -311,6 +388,22 @@ impl Params {
             ensure!(
                 w.iter().all(|w| *w >= 0.0 && w.is_finite()),
                 "weights must be non-negative"
+            );
+        }
+        if let Some(init) = d.init {
+            let n = d.x.n_samples * h * k * self.objective.n_quantiles();
+            ensure!(
+                init.len() == n,
+                "expected {n} starting values, got {}",
+                init.len()
+            );
+            ensure!(
+                init.iter().all(|v| v.is_finite()),
+                "starting values must be finite"
+            );
+            ensure!(
+                self.baseline == Baseline::None,
+                "starting values take the place of a baseline; use one of them"
             );
         }
         Ok(())

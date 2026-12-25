@@ -82,6 +82,7 @@ fn train(p: &Params, inputs: &Inputs, y: &[f32]) -> Result<Model> {
         future: Some(&future),
         y,
         weight: None,
+        init: None,
         horizon: H,
         n_targets: 1,
     };

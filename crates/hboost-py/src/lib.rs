@@ -4,6 +4,9 @@ use hboost_core::{fit as core_fit, FitData, Model, Params, Progress, Windows};
 use numpy::{IntoPyArray, PyArray1, PyReadonlyArray1};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::Duration;
 
 fn invalid(e: impl std::fmt::Display) -> PyErr {
     PyValueError::new_err(e.to_string())
@@ -11,11 +14,12 @@ fn invalid(e: impl std::fmt::Display) -> PyErr {
 
 /// `(values, n_features, n_samples, length, stride)`
 type RawWindows<'py> = (PyReadonlyArray1<'py, f32>, usize, usize, usize, usize);
-/// `(x, future, y, weight)`
+/// `(x, future, y, weight, init)`
 type RawData<'py> = (
     RawWindows<'py>,
     Option<RawWindows<'py>>,
     PyReadonlyArray1<'py, f32>,
+    Option<PyReadonlyArray1<'py, f32>>,
     Option<PyReadonlyArray1<'py, f32>>,
 );
 
@@ -31,11 +35,50 @@ fn windows(raw: &RawWindows) -> PyResult<Windows> {
     .map_err(invalid)
 }
 
+fn optional(values: &Option<PyReadonlyArray1<f32>>) -> PyResult<Option<Vec<f32>>> {
+    let copy = |v: &PyReadonlyArray1<f32>| Ok(v.as_slice()?.to_vec());
+    values.as_ref().map(copy).transpose()
+}
+
+/// Runs `work` on `n_jobs` threads, or on all cores if that is 0. In the first case this thread
+/// waits and looks out for signals such as Ctrl-C, which only the main thread hears of. One that
+/// raises sets `stop` and is returned once `work` has ended.
+fn with_threads<T: Send>(
+    n_jobs: usize,
+    stop: &AtomicBool,
+    work: impl FnOnce() -> T + Send,
+) -> PyResult<T> {
+    if n_jobs == 0 {
+        return Ok(work());
+    }
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(n_jobs).build();
+    let pool = pool.map_err(invalid)?;
+    std::thread::scope(|scope| {
+        let (done, waiting) = mpsc::channel::<()>();
+        let worker = scope.spawn(|| {
+            let _done = done; // Dropping it ends the wait.
+            pool.install(work)
+        });
+        let mut raised = Ok(());
+        while let Err(RecvTimeoutError::Timeout) = waiting.recv_timeout(Duration::from_millis(50)) {
+            if raised.is_ok() {
+                raised = Python::attach(|py| py.check_signals());
+                stop.store(raised.is_err(), Ordering::Relaxed);
+            }
+        }
+        let out = worker
+            .join()
+            .unwrap_or_else(|e| std::panic::resume_unwind(e));
+        raised.map(|()| out)
+    })
+}
+
 struct Owned {
     x: Windows,
     future: Option<Windows>,
     y: Vec<f32>,
     weight: Option<Vec<f32>>,
+    init: Option<Vec<f32>>,
 }
 
 impl Owned {
@@ -44,11 +87,8 @@ impl Owned {
             x: windows(&raw.0)?,
             future: raw.1.as_ref().map(windows).transpose()?,
             y: raw.2.as_slice()?.to_vec(),
-            weight: raw
-                .3
-                .as_ref()
-                .map(|w| w.as_slice().map(<[f32]>::to_vec))
-                .transpose()?,
+            weight: optional(&raw.3)?,
+            init: optional(&raw.4)?,
         })
     }
 
@@ -58,6 +98,7 @@ impl Owned {
             future: self.future.as_ref(),
             y: &self.y,
             weight: self.weight.as_deref(),
+            init: self.init.as_deref(),
             horizon,
             n_targets,
         }
@@ -69,6 +110,7 @@ struct PyModel(Model);
 
 /// Train; `on_round(round, train_loss, eval_loss)` runs after each round and may raise to stop.
 #[pyfunction]
+#[allow(clippy::too_many_arguments)]
 fn fit(
     py: Python<'_>,
     params: &str,
@@ -76,6 +118,7 @@ fn fit(
     eval: Option<RawData>,
     horizon: usize,
     n_targets: usize,
+    n_jobs: usize,
     on_round: Py<PyAny>,
 ) -> PyResult<PyModel> {
     let params: Params =
@@ -83,22 +126,25 @@ fn fit(
     let train = Owned::new(&train)?;
     let eval = eval.as_ref().map(Owned::new).transpose()?;
     let mut raised = None;
+    let stop = AtomicBool::new(false);
     let model = py.detach(|| {
-        core_fit(
-            &params,
-            &train.borrow(horizon, n_targets),
-            eval.as_ref().map(|e| e.borrow(horizon, n_targets)).as_ref(),
-            &mut |p: Progress| {
-                Python::attach(|py| {
-                    let called = py
-                        .check_signals()
-                        .and_then(|()| on_round.call1(py, (p.round, p.train_loss, p.eval_loss)));
-                    raised = called.err();
-                    raised.is_none()
-                })
-            },
-        )
-    });
+        with_threads(n_jobs, &stop, || {
+            core_fit(
+                &params,
+                &train.borrow(horizon, n_targets),
+                eval.as_ref().map(|e| e.borrow(horizon, n_targets)).as_ref(),
+                &mut |p: Progress| {
+                    Python::attach(|py| {
+                        let called = py.check_signals().and_then(|()| {
+                            on_round.call1(py, (p.round, p.train_loss, p.eval_loss))
+                        });
+                        raised = called.err();
+                        raised.is_none() && !stop.load(Ordering::Relaxed)
+                    })
+                },
+            )
+        })
+    })?;
     match raised {
         Some(e) => Err(e),
         None => model.map(PyModel).map_err(invalid),
@@ -135,11 +181,15 @@ impl PyModel {
         py: Python<'py>,
         x: RawWindows,
         future: Option<RawWindows>,
+        init: Option<PyReadonlyArray1<'py, f32>>,
+        n_jobs: usize,
     ) -> PyResult<Bound<'py, PyArray1<f32>>> {
         let x = windows(&x)?;
         let future = future.as_ref().map(windows).transpose()?;
+        let init = optional(&init)?;
+        let run = || self.0.predict_from(&x, future.as_ref(), init.as_deref());
         let out = py
-            .detach(|| self.0.predict(&x, future.as_ref()))
+            .detach(|| with_threads(n_jobs, &AtomicBool::new(false), run))?
             .map_err(invalid)?;
         Ok(out.into_pyarray(py))
     }

@@ -38,6 +38,7 @@ fn train(params: &Params, x: &Windows, y: &[f32]) -> Result<Model, String> {
         future: None,
         y,
         weight: None,
+        init: None,
         horizon: 1,
         n_targets: 1,
     };
@@ -110,6 +111,7 @@ fn every_loss_falls_and_beats_the_class_shares() {
                 future: None,
                 y: &y,
                 weight: None,
+                init: None,
                 horizon,
                 n_targets: 1,
             };
@@ -200,7 +202,7 @@ fn settings_and_labels_that_do_not_fit_are_rejected() {
     assert!(error(&good, &wrong).contains("class numbers"));
     wrong[3] = 0.5;
     assert!(error(&good, &wrong).contains("class numbers"));
-    assert!(error(&params(ClassLoss::LogLoss, vec![1.0]), &y).contains("two classes"));
+    assert!(error(&params(ClassLoss::LogLoss, vec![]), &y).contains("one class"));
     assert!(error(&params(ClassLoss::OppositePenalty(1.0), vec![1.0; 4]), &y).contains("three"));
     assert!(error(&even(ClassLoss::OppositePenalty(-1.0)), &y).contains("mu"));
     assert!(error(&even(ClassLoss::Focal(f32::NAN)), &y).contains("gamma"));

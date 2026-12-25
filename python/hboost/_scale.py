@@ -44,7 +44,7 @@ class Scaler:
     ) -> Scaler:
         if objective not in _POWER:
             raise ValueError(
-                f"normalize does not work with objective {objective!r}, whose loss has a fixed scale"
+                f"normalize does not work with objective {objective!r}, whose loss depends on the scale"
             )
         n_past, future = X.shape[2], dict(future or {})
         if not all(0 <= f < n_past for f in targets):
@@ -113,7 +113,9 @@ class Scaler:
         return extra if X_future is None else np.concatenate([X_future, extra], axis=2)
 
     def shrink(self, y: np.ndarray, levels: tuple[np.ndarray, np.ndarray]) -> np.ndarray:
-        center, scale = (a[:, None, self.targets] for a in levels)
+        """``(N, T, K)`` targets, or ``(N, T, K, Q)`` forecasts of quantiles, on the common scale."""
+        shape = (len(y), 1, len(self.targets)) + (1,) * (y.ndim - 3)
+        center, scale = (a[:, self.targets].reshape(shape) for a in levels)
         return ((y - center) / scale).astype(np.float32)
 
     def restore(self, forecast: np.ndarray, levels: tuple[np.ndarray, np.ndarray]) -> np.ndarray:

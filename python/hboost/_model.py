@@ -16,17 +16,19 @@ from ._encode import Categorical, Encoders
 from ._scale import KINDS, Scaler
 from ._windows import compact, purge_gap
 
-_OBJECTIVES = ("l2", "l1", "huber", "quantile")
+_OBJECTIVES = ("l2", "l1", "huber", "mape", "quantile")
+_GROW_POLICIES = ("leafwise", "symmetric")
 _BASELINES = ("none", "last", "mean")
 
 
 class HBoost:
-    """Gradient boosted trees over lookback windows.
+    """Gradient boosted trees over lookback windows, or over the rows of a plain table.
 
     Parameters
     ----------
     objective
-        ``"l2"``, ``"l1"``, ``"huber"`` or ``"quantile"``.
+        ``"l2"``, ``"l1"``, ``"huber"``, ``"mape"`` or ``"quantile"``. ``"mape"`` divides the absolute error
+        by the size of the target, or by 1 for targets smaller than that.
     quantiles
         Increasing levels in (0, 1); required by ``"quantile"``.
     huber_delta
@@ -37,6 +39,22 @@ class HBoost:
         step, step-aligned ``X_future`` and ``seasonal_lags``. ``"causal"`` grows one tree per step and
         round. Each step starts from the forecast of the step before and boosts what is left, so no step
         depends on a later one or its inputs.
+    grow_policy
+        ``"leafwise"`` always splits the leaf that gains the most. ``"symmetric"`` asks one question per level,
+        the same for all leaves, except that leaves which it would leave too small stay whole.
+    max_leaves, max_depth
+        Limits on the size of a tree. A ``max_depth`` of 0 means none and a ``max_leaves`` of 0 leaves the
+        size to ``max_depth``. Symmetric trees ignore ``max_leaves`` and are 6 levels deep unless
+        ``max_depth`` is set.
+    min_samples_leaf, min_leaf_weight
+        Fewest rows and least sum of their weights in a leaf.
+    lambda_l1, lambda_l2
+        Penalties on the absolute and the squared value of a leaf. The first one sets leaves with little to
+        say to zero.
+    min_split_gain
+        Loss that a split has to remove.
+    max_bins
+        Bins per input, at most 254, not counting the one for missing values.
     lags
         Raw lags available to splits, 0 being the last observed step. Default: all.
     rolling_windows, rolling_stats
@@ -92,14 +110,28 @@ class HBoost:
     subsample, subsample_block
         Fraction of windows per tree, drawn in blocks of consecutive windows. The default block covers one
         horizon.
+    bagging_temperature
+        Weigh the blocks for every tree by random numbers ``(-ln u) ** bagging_temperature``. 1 gives the
+        Bayesian bootstrap, 0 equal weights.
+    colsample, colsample_split
+        Fraction of the inputs drawn for every tree, and the fraction of those drawn again for every split
+        or every level of a symmetric tree.
+    random_strength
+        Noise added when splits are compared, relative to the spread of the gradients. It fades as the model
+        grows.
     sketch_dim
         Gradient dimensions used to search splits (1, 2, 4, 8 or 16). Leaf values always use every output.
     early_stopping_rounds
         0 disables it. Without an ``eval_set``, the latest ``validation_fraction`` of the windows is held
         out and training windows whose targets overlap it are dropped.
+    n_jobs
+        Threads for training and forecasting; 0 or -1 uses all cores. The model does not depend on it.
 
     Attributes
     ----------
+    feature_importances_
+        Share of the total gain of every input feature: those of ``X``, over all lags, then those of
+        ``X_future``. ``feature_importances()`` tells the lags apart.
     n_rounds_
         Number of boosting rounds kept.
     n_trees_
@@ -117,15 +149,21 @@ class HBoost:
         strategy: str = "trajectory",
         n_estimators: int = 300,
         learning_rate: float = 0.05,
+        grow_policy: str = "leafwise",
         max_leaves: int = 31,
         max_depth: int = 0,
         min_samples_leaf: int = 20,
+        min_leaf_weight: float = 0.0,
+        lambda_l1: float = 0.0,
         lambda_l2: float = 1.0,
         min_split_gain: float = 0.0,
         max_bins: int = 64,
         subsample: float = 1.0,
         subsample_block: int = 0,
+        bagging_temperature: float = 0.0,
         colsample: float = 1.0,
+        colsample_split: float = 1.0,
+        random_strength: float = 0.0,
         sketch_dim: int = 4,
         lags: Sequence[int] | None = None,
         rolling_windows: Sequence[int] = (),
@@ -147,6 +185,7 @@ class HBoost:
         early_stopping_rounds: int = 0,
         validation_fraction: float = 0.1,
         seed: int = 0,
+        n_jobs: int = 0,
     ) -> None:
         values = locals()
         for name in HBoost._defaults():
@@ -186,25 +225,40 @@ class HBoost:
         X_future: np.ndarray | None = None,
         sample_weight: np.ndarray | None = None,
         eval_set: tuple[np.ndarray, ...] | None = None,
+        init_score: np.ndarray | None = None,
         verbose: int = 0,
         callback: Callable[[int, float, float | None], Any] | None = None,
     ) -> HBoost:
         """Train on windows in time order.
 
         ``y`` is ``(N, T_out, K)``, or ``(N, T_out)`` for one target; NaN targets are ignored.
-        ``X_future`` is ``(N, T_out, F_future)``. ``eval_set`` is ``(X, y)``,
-        ``(X, y, X_future)`` or ``(X, y, X_future, sample_weight)``. ``verbose=n`` prints the loss
-        every ``n`` rounds, and ``callback(round, train_loss, eval_loss)`` may raise to abort.
+        ``X_future`` is ``(N, T_out, F_future)``. ``X`` may also be a table ``(N, F)`` with ``y`` as
+        ``(N,)`` or ``(N, K)``: one row per sample, without a time axis.
+
+        ``init_score`` is a forecast of every target to start from. It is laid out like ``y``, plus a last
+        axis for ``quantiles``, and ``predict`` needs one too. The model then learns what it lacks and has
+        no constant of its own.
+
+        ``eval_set`` is ``(X, y)``, optionally followed by ``X_future``, ``sample_weight`` and
+        ``init_score``, with None for those left out. ``verbose=n`` prints the loss every ``n`` rounds, and
+        ``callback(round, train_loss, eval_loss)`` may raise to abort.
         """
-        X, y = _windows(X, "X"), np.asarray(y)
-        squeeze = y.ndim == 2
-        y = _targets(y)
+        table = np.ndim(X) == 2
+        X, y = _samples(X, "X", table), np.asarray(y)
+        if table and X_future is not None:
+            raise ValueError("a table has no X_future; add its columns to X")
+        if table and self.normalize != "none":
+            raise ValueError("normalize needs windows with a past, not a table")
+        layout, squeeze = y.shape[1:], y.ndim == (1 if table else 2)
+        y = _targets(y, table)
+        init = self._starts(init_score, (len(y), *layout), y.shape)
         X_future = None if X_future is None else _windows(X_future, "X_future")
         weight = None if sample_weight is None else np.asarray(sample_weight)
         _same_length(X=X, y=y, X_future=X_future, sample_weight=weight)
         horizon, n_targets = y.shape[1:]
         params = self._core_params(n_targets)
         n_future = 0 if X_future is None else X_future.shape[2]
+        sizes = [X.shape[2], n_future]
         params["monotone"] = _directions(self.monotone, X.shape[2], "monotone")
         params["monotone_future"] = _directions(self.monotone_future, n_future, "monotone_future")
         encoders = Encoders.fit(self, X, X_future)
@@ -223,9 +277,12 @@ class HBoost:
         held_out = None
         if eval_set is not None:
             ex, ey, *rest = eval_set
-            ex, ey = _windows(ex, "eval X"), _targets(np.asarray(ey))
+            ex, ey = _samples(ex, "eval X", table), np.asarray(ey)
+            shape = ey.shape
+            ey = _targets(ey, table)
             ef = _windows(rest[0], "eval X_future") if rest and rest[0] is not None else None
             ew = np.asarray(rest[1]) if len(rest) > 1 and rest[1] is not None else None
+            es = self._starts(rest[2] if len(rest) > 2 else None, shape, ey.shape)
             _same_length(X=ex, y=ey, X_future=ef, sample_weight=ew)
             if ey.shape[1:] != y.shape[1:]:
                 raise ValueError(f"eval y has shape {ey.shape}, expected (N, {horizon}, {n_targets})")
@@ -234,11 +291,11 @@ class HBoost:
             if self.transform is not None:
                 ey = _transform.apply(self.transform[0], ey, "transform")
                 ex = self._forward(ex, n_targets)
-            held_out = (ex, ey, ef, ew)
+            held_out = (ex, ey, ef, ew, es)
         elif self.early_stopping_rounds:
             train, val = self._ordered_holdout(X, horizon)
-            held_out = tuple(None if a is None else a[val] for a in (X, y, X_future, weight))
-        fitted = tuple(None if a is None else a[train] for a in (X, y, X_future, weight))
+            held_out = tuple(None if a is None else a[val] for a in (X, y, X_future, weight, init))
+        fitted = tuple(None if a is None else a[train] for a in (X, y, X_future, weight, init))
 
         scaler, units = None, [1.0, 1.0]
         if self.normalize != "none":
@@ -280,11 +337,14 @@ class HBoost:
             None if held_out is None else _pack(*held_out),
             horizon,
             n_targets,
+            self._threads(),
             on_round,
         )
         self._encoders = encoders
         self._scaler = scaler
         self._squeeze = squeeze
+        self._table = table
+        self._sizes = sizes
         self._shape = (horizon, n_targets)
         self.evals_result_ = history
         self.n_trees_ = self._model.n_trees
@@ -293,10 +353,20 @@ class HBoost:
         self.n_validation_ = 0 if held_out is None else len(held_out[0])
         return self
 
-    def predict(self, X: np.ndarray, *, X_future: np.ndarray | None = None) -> np.ndarray:
-        """Forecasts laid out like the training ``y``, plus a last axis for ``quantiles``."""
+    def predict(
+        self,
+        X: np.ndarray,
+        *,
+        X_future: np.ndarray | None = None,
+        init_score: np.ndarray | None = None,
+    ) -> np.ndarray:
+        """Forecasts laid out like the training ``y``, plus a last axis for ``quantiles``. A model
+        that was trained from an ``init_score`` needs one here too."""
         model = self._fitted()
-        X = _windows(X, "X")
+        table = getattr(self, "_table", False)
+        X = _samples(X, "X", table)
+        full = (len(X), *self._shape)
+        init = self._starts(init_score, self._outer(full), full)
         X_future = None if X_future is None else _windows(X_future, "X_future")
         _same_length(X=X, X_future=X_future)
         if getattr(self, "_encoders", None) is not None:
@@ -307,13 +377,51 @@ class HBoost:
         if scaler is not None:
             levels = scaler.levels(X)
             X, X_future = self._scaled_inputs(scaler, levels, X, X_future, self._shape[0])
-        flat = model.predict(compact(X), None if X_future is None else compact(X_future))
+            if init is not None and not self._labels:
+                init = scaler.shrink(init, levels)
+        ahead = None if X_future is None else compact(X_future)
+        flat = model.predict(compact(X), ahead, None if init is None else _flat(init), self._threads())
         out = flat.reshape(len(X), *self._shape, *self._last_axis())
         if scaler is not None and not self._labels:
             out = scaler.restore(out, levels)
         if self.transform is not None:
             out = _transform.restore(self.transform, out)
-        return out[:, :, 0] if self._squeeze else out
+        return out.reshape(self._outer(full) + out.shape[3:])
+
+    def _outer(self, shape: tuple[int, ...]) -> tuple[int, ...]:
+        """How ``(N, T_out, K)`` targets look to the user."""
+        n, horizon, n_targets = shape
+        steps = () if getattr(self, "_table", False) else (horizon,)
+        return (n, *steps) if self._squeeze else (n, *steps, n_targets)
+
+    def _starts(self, given: Any, outer: tuple[int, ...], inner: tuple[int, ...]) -> np.ndarray | None:
+        """``init_score`` with all axes, on the scale of the transformed target."""
+        if given is None:
+            return None
+        given, last = np.asarray(given, float), tuple(self._last_axis())
+        if given.shape != outer + last:
+            raise ValueError(f"init_score has shape {given.shape}, expected {outer + last}")
+        if self.transform is not None:
+            given = _transform.apply(self.transform[0], given, "transform")
+        return given.reshape(inner + last)
+
+    def _threads(self) -> int:
+        if self.n_jobs < -1:
+            raise ValueError(
+                f"n_jobs must be a number of threads, or 0 or -1 for all cores, got {self.n_jobs}"
+            )
+        return max(int(self.n_jobs), 0)
+
+    @property
+    def feature_importances_(self) -> np.ndarray:
+        if not hasattr(self, "_sizes"):  # An AttributeError, as ``hasattr`` expects.
+            raise AttributeError("feature_importances_ needs a model fitted by this version of hBoost")
+        gain = np.zeros(sum(self._sizes))
+        for item in self.feature_importances():
+            if "feature" in item:
+                ahead = item["kind"].startswith("future")
+                gain[item["feature"] + (self._sizes[0] if ahead else 0)] += item["gain"]
+        return gain / (gain.sum() or 1.0)
 
     def feature_importances(self) -> list[dict[str, Any]]:
         """Total gain and number of splits per split feature, largest gain first."""
@@ -408,13 +516,14 @@ class HBoost:
         ahead = scaler.ahead(X_future, levels, horizon)
         return scaler.past(X, levels), scaler.with_levels(ahead, levels, horizon, self.strategy == "step")
 
-    def _scaled(self, scaler, X, y, X_future, weight):
+    def _scaled(self, scaler, X, y, X_future, weight, init):
         levels = scaler.levels(X)
         X, X_future = self._scaled_inputs(scaler, levels, X, X_future, y.shape[1])
         if self._labels:
-            return (X, y, X_future, weight), 1.0
+            return (X, y, X_future, weight, init), 1.0
         weight, unit = scaler.weigh(weight, levels)
-        return (X, scaler.shrink(y, levels), X_future, weight), unit
+        init = None if init is None else scaler.shrink(init, levels)
+        return (X, scaler.shrink(y, levels), X_future, weight, init), unit
 
     def _fitted(self) -> _core.Model:
         if not hasattr(self, "_model"):
@@ -458,14 +567,17 @@ class HBoost:
             baseline = {"seasonal": int(baseline[1])}
         elif baseline not in _BASELINES:
             raise ValueError(f"baseline must be one of {_BASELINES} or ('seasonal', s), got {baseline!r}")
+        if self.grow_policy not in _GROW_POLICIES:
+            raise ValueError(f"grow_policy must be one of {_GROW_POLICIES}, got {self.grow_policy!r}")
         neighbors = (self.neighbors,) * 2 if np.ndim(self.neighbors) == 0 else tuple(self.neighbors)
         if len(neighbors) != 2 or min(neighbors) < 0:
             raise ValueError(f"neighbors must be n or (before, after), got {self.neighbors!r}")
         targets = range(n_targets) if self.target_features is None else self.target_features
 
         same = (
-            "strategy n_estimators learning_rate max_leaves max_depth min_samples_leaf lambda_l2 "
-            "min_split_gain max_bins subsample subsample_block colsample sketch_dim "
+            "strategy n_estimators learning_rate grow_policy max_leaves max_depth min_samples_leaf "
+            "min_leaf_weight lambda_l1 lambda_l2 min_split_gain max_bins subsample subsample_block "
+            "bagging_temperature colsample colsample_split random_strength sketch_dim "
             "early_stopping_rounds seed extrapolate linear_leaves"
         ).split()
         params = {name: _plain(getattr(self, name)) for name in same}
@@ -514,11 +626,26 @@ def _windows(a: np.ndarray, name: str) -> np.ndarray:
     return a
 
 
-def _targets(y: np.ndarray) -> np.ndarray:
+def _samples(a: np.ndarray, name: str, table: bool) -> np.ndarray:
+    """Windows; the rows of a table become windows of one step."""
+    a = np.asarray(a)
+    if table != (a.ndim == 2):
+        kind = "a (samples, features) table" if table else "(samples, time, features) windows, not a table"
+        raise ValueError(f"{name} must be {kind}, got {a.shape}")
+    return _windows(a[:, None] if table else a, name)
+
+
+def _targets(y: np.ndarray, table: bool = False) -> np.ndarray:
+    shape = y.shape
+    if table and y.ndim == 3:
+        raise ValueError(f"X must be (samples, time, features) windows for y of shape {shape}, not a table")
+    if table:
+        y = y[:, None] if y.ndim in (1, 2) else np.empty(0)
     if y.ndim == 2:
         y = y[:, :, None]
     if y.ndim != 3 or 0 in y.shape:
-        raise ValueError(f"y must have shape (samples, horizon[, targets]), got {y.shape}")
+        want = "(samples[, targets])" if table else "(samples, horizon[, targets])"
+        raise ValueError(f"y must have shape {want}, got {shape}")
     return y
 
 
@@ -528,11 +655,15 @@ def _same_length(**arrays: np.ndarray | None) -> None:
         raise ValueError(f"arrays differ in number of samples: {sizes}")
 
 
-def _pack(X, y, X_future, weight):
-    flat = lambda a: np.ascontiguousarray(a, dtype=np.float32).reshape(-1)  # noqa: E731
+def _flat(a: np.ndarray) -> np.ndarray:
+    return np.ascontiguousarray(a, dtype=np.float32).reshape(-1)
+
+
+def _pack(X, y, X_future, weight, init):
     return (
         compact(X),
         None if X_future is None else compact(X_future),
-        flat(y),
-        None if weight is None else flat(weight),
+        _flat(y),
+        None if weight is None else _flat(weight),
+        None if init is None else _flat(init),
     )

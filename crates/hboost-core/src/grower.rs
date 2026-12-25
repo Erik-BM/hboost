@@ -1,8 +1,9 @@
-//! Leaf-wise histogram tree growing over binned, time-indexed inputs.
+//! Histogram tree growing over binned, time-indexed inputs.
 
 use crate::binning::Binner;
 use crate::data::Windows;
-use crate::params::Params;
+use crate::params::{GrowPolicy, Params};
+use crate::rng::Rng;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -491,18 +492,34 @@ impl<const W: usize> Cell<W> {
         self
     }
 
+    /// Loss that the best constant for these rows removes, given the penalties on its absolute
+    /// value and its square.
     #[inline]
-    fn score(&self, lambda: f64) -> f64 {
-        self.g.iter().map(|g| g * g).sum::<f64>() / (self.h + lambda)
+    fn score(&self, l1: f64, l2: f64) -> f64 {
+        let square = |g: &f64| match l1 > 0.0 {
+            true => (g.abs() - l1).max(0.0).powi(2),
+            false => g * g,
+        };
+        self.g.iter().map(square).sum::<f64>() / (self.h + l2)
     }
 }
 
 #[derive(Clone, Copy)]
 struct Split {
     gain: f64,
+    /// What splits are compared by: the gain, or a noisy version of it.
+    key: f64,
     col: usize,
     threshold: u8,
     missing_left: bool,
+}
+
+/// The columns that one split may use, and the noise in comparing them.
+struct Draw {
+    seed: u64,
+    /// Per column; empty if all are allowed.
+    allowed: Vec<bool>,
+    noise: f64,
 }
 
 struct Leaf<const W: usize> {
@@ -526,7 +543,7 @@ fn link(nodes: &mut [Node], (node, is_left): (usize, bool)) -> &mut i32 {
 /// Ties go to the earlier column so that results do not depend on scheduling.
 fn better(a: Option<Split>, b: Option<Split>) -> Option<Split> {
     match (a, b) {
-        (Some(a), Some(b)) if b.gain > a.gain || (b.gain == a.gain && b.col < a.col) => Some(b),
+        (Some(a), Some(b)) if b.key > a.key || (b.key == a.key && b.col < a.col) => Some(b),
         (None, b) => b,
         (a, _) => a,
     }
@@ -551,14 +568,112 @@ pub(crate) struct Grower<'a, const W: usize> {
     pub signs: &'a [i8],
     /// How to get the average output's gradient from a sketched one.
     pub average: [f64; W],
+    /// Penalty on the absolute value of a leaf, on the scale of `grad`.
+    pub l1: f64,
+    /// Noise in the comparison of splits, relative to the spread of the gradients.
+    pub noise: f64,
+    /// For the draws of this tree.
+    pub seed: u64,
 }
 
 impl<const W: usize> Grower<'_, W> {
     /// `pool` recycles histogram buffers between trees.
     pub fn grow(&self, mut rows: Vec<u32>, pool: &mut Vec<Vec<Cell<W>>>) -> Grown {
-        let max_leaves = self.params.max_leaves;
-        let size = self.n_bins.iter().sum();
         let mut nodes: Vec<Node> = vec![];
+        let leaves = match self.params.grow_policy {
+            GrowPolicy::Leafwise => self.grow_leafwise(&mut rows, &mut nodes, pool),
+            GrowPolicy::Symmetric => self.grow_levels(&mut rows, &mut nodes, pool),
+        };
+        for (i, leaf) in leaves.iter().enumerate() {
+            if let Some(slot) = leaf.parent {
+                *link(&mut nodes, slot) = !(i as i32);
+            }
+        }
+        let out = leaves.iter().map(|l| rows[l.start..l.end].to_vec());
+        let out = Grown {
+            nodes,
+            leaves: out.collect(),
+        };
+        pool.extend(leaves.into_iter().map(|l| l.hist).filter(|h| !h.is_empty()));
+        out
+    }
+
+    fn grow_leafwise(
+        &self,
+        rows: &mut [u32],
+        nodes: &mut Vec<Node>,
+        pool: &mut Vec<Vec<Cell<W>>>,
+    ) -> Vec<Leaf<W>> {
+        let (max_leaves, spread) = (self.params.leaf_limit(), self.spread(rows));
+        let mut root = self.root(rows, pool);
+        if !root.hist.is_empty() {
+            let draws = [Some(self.draw(0, spread)), None];
+            root.split = self.scan(rows, &mut root.hist, None, draws)[0];
+        }
+        let mut leaves = vec![root];
+        while leaves.len() < max_leaves {
+            let best = (0..leaves.len())
+                .filter_map(|i| leaves[i].split.map(|s| (i, s)))
+                .reduce(|a, b| if b.1.gain > a.1.gain { b } else { a });
+            let Some((at, split)) = best else { break };
+            let last = leaves.len() + 1 == max_leaves;
+            let wanted = |leaf: &Leaf<W>| !last && self.splittable(leaf);
+            let (left, right) = self.divide(
+                &mut leaves[at],
+                split,
+                rows,
+                nodes,
+                pool,
+                wanted,
+                Some(spread),
+            );
+            leaves[at] = left;
+            leaves.push(right);
+        }
+        leaves
+    }
+
+    /// One question per level. A leaf that cannot be split by it stays as it is and takes part in
+    /// the next level.
+    fn grow_levels(
+        &self,
+        rows: &mut [u32],
+        nodes: &mut Vec<Node>,
+        pool: &mut Vec<Vec<Cell<W>>>,
+    ) -> Vec<Leaf<W>> {
+        let (depth, spread) = (self.params.symmetric_depth(), self.spread(rows));
+        let mut root = self.root(rows, pool);
+        if !root.hist.is_empty() {
+            self.scan(rows, &mut root.hist, None, [None, None]);
+        }
+        let mut leaves = vec![root];
+        for level in 1..=depth {
+            let draw = self.draw(level as u64, spread);
+            let Some(split) = self.best_question(&leaves, &draw) else {
+                break;
+            };
+            let wanted = |leaf: &Leaf<W>| level < depth && self.splittable(leaf);
+            let mut next = Vec::with_capacity(2 * leaves.len());
+            for mut leaf in leaves {
+                let gain = match leaf.hist.is_empty() {
+                    true => None,
+                    false => self.gain(split, self.column(&leaf.hist, split.col)),
+                };
+                let Some(gain) = gain else {
+                    next.push(leaf);
+                    continue;
+                };
+                let split = Split { gain, ..split };
+                let (left, right) = self.divide(&mut leaf, split, rows, nodes, pool, wanted, None);
+                next.extend([left, right]);
+            }
+            leaves = next;
+        }
+        leaves
+    }
+
+    /// The leaf of all rows, with room for its histogram if it can be split.
+    fn root(&self, rows: &[u32], pool: &mut Vec<Vec<Cell<W>>>) -> Leaf<W> {
         let mut root = Leaf {
             start: 0,
             end: rows.len(),
@@ -568,101 +683,120 @@ impl<const W: usize> Grower<'_, W> {
             split: None,
         };
         if self.splittable(&root) {
-            root.hist = pool.pop().unwrap_or_default();
-            root.hist.resize(size, Cell::ZERO);
-            root.split = self.scan(&rows, &mut root.hist, None, [true, false])[0];
+            root.hist = self.histogram(pool);
         }
-        let mut leaves = vec![root];
+        root
+    }
 
-        while leaves.len() < max_leaves {
-            let best = (0..leaves.len())
-                .filter_map(|i| leaves[i].split.map(|s| (i, s)))
-                .reduce(|a, b| if b.1.gain > a.1.gain { b } else { a });
-            let Some((at, split)) = best else { break };
-            let mut parent_hist = std::mem::take(&mut leaves[at].hist);
-            let Leaf {
-                start,
-                end,
-                depth,
-                parent,
-                ..
-            } = leaves[at];
+    fn histogram(&self, pool: &mut Vec<Vec<Cell<W>>>) -> Vec<Cell<W>> {
+        let mut hist = pool.pop().unwrap_or_default();
+        hist.resize(self.n_bins.iter().sum(), Cell::ZERO);
+        hist
+    }
 
-            let node = Node {
-                col: self.cols[split.col],
-                threshold: split.threshold,
-                missing_left: split.missing_left,
-                left: 0,
-                right: 0,
-                gain: split.gain,
-            };
-            let mid = start + self.partition(&node, &mut rows[start..end]);
-            let id = nodes.len();
-            nodes.push(node);
-            if let Some(slot) = parent {
-                *link(&mut nodes, slot) = id as i32;
-            }
-
-            let child = |start, end, is_left| Leaf {
-                start,
-                end,
-                depth: depth + 1,
-                parent: Some((id, is_left)),
-                hist: vec![],
-                split: None,
-            };
-            let (mut left, mut right) = (child(start, mid, true), child(mid, end, false));
-            let (small, large) = if mid - start <= end - mid {
-                (&mut left, &mut right)
-            } else {
-                (&mut right, &mut left)
-            };
-            let last = leaves.len() + 1 == max_leaves;
-            let wanted = [small, large].map(|leaf| (!last && self.splittable(leaf), leaf));
-            let [(want_small, small), (want_large, large)] = wanted;
-            if want_small || want_large {
-                let mut hist = pool.pop().unwrap_or_default();
-                hist.resize(size, Cell::ZERO);
-                let rows = &rows[small.start..small.end];
-                [small.split, large.split] = self.scan(
-                    rows,
-                    &mut hist,
-                    Some(&mut parent_hist),
-                    [want_small, want_large],
-                );
-                (small.hist, large.hist) = (hist, parent_hist);
-            } else {
-                pool.push(parent_hist);
-            }
-            for leaf in [small, large] {
-                if leaf.split.is_none() && !leaf.hist.is_empty() {
-                    pool.push(std::mem::take(&mut leaf.hist));
-                }
-            }
-            leaves[at] = left;
-            leaves.push(right);
+    /// Splits a leaf in two. Children that are `wanted` for further splits get a histogram, and
+    /// given the `spread` of the gradients also their best split.
+    #[allow(clippy::too_many_arguments)]
+    fn divide(
+        &self,
+        leaf: &mut Leaf<W>,
+        split: Split,
+        rows: &mut [u32],
+        nodes: &mut Vec<Node>,
+        pool: &mut Vec<Vec<Cell<W>>>,
+        wanted: impl Fn(&Leaf<W>) -> bool,
+        spread: Option<f64>,
+    ) -> (Leaf<W>, Leaf<W>) {
+        let mut parent_hist = std::mem::take(&mut leaf.hist);
+        let (start, end) = (leaf.start, leaf.end);
+        let node = Node {
+            col: self.cols[split.col],
+            threshold: split.threshold,
+            missing_left: split.missing_left,
+            left: 0,
+            right: 0,
+            gain: split.gain,
+        };
+        let mid = start + self.partition(&node, &mut rows[start..end]);
+        let id = nodes.len();
+        nodes.push(node);
+        if let Some(slot) = leaf.parent {
+            *link(nodes, slot) = id as i32;
         }
 
-        for (i, leaf) in leaves.iter_mut().enumerate() {
-            if let Some(slot) = leaf.parent {
-                *link(&mut nodes, slot) = !(i as i32);
-            }
-            if !leaf.hist.is_empty() {
+        let child = |start, end, is_left| Leaf {
+            start,
+            end,
+            depth: leaf.depth + 1,
+            parent: Some((id, is_left)),
+            hist: vec![],
+            split: None,
+        };
+        let (mut left, mut right) = (child(start, mid, true), child(mid, end, false));
+        let (small, large) = if mid - start <= end - mid {
+            (&mut left, &mut right)
+        } else {
+            (&mut right, &mut left)
+        };
+        let open = [wanted(small), wanted(large)];
+        if open == [false; 2] {
+            pool.push(parent_hist);
+            return (left, right);
+        }
+        let draw = |leaf: &Leaf<W>, open: bool| {
+            let (id, is_left) = leaf.parent?;
+            let of_leaf = 1 + 2 * id as u64 + u64::from(is_left);
+            spread.filter(|_| open).map(|s| self.draw(of_leaf, s))
+        };
+        let draws = [draw(small, open[0]), draw(large, open[1])];
+        let mut hist = self.histogram(pool);
+        let own = &rows[small.start..small.end];
+        [small.split, large.split] = self.scan(own, &mut hist, Some(&mut parent_hist), draws);
+        (small.hist, large.hist) = (hist, parent_hist);
+        for (leaf, open) in [small, large].into_iter().zip(open) {
+            if !open || (spread.is_some() && leaf.split.is_none()) {
                 pool.push(std::mem::take(&mut leaf.hist));
             }
         }
-        Grown {
-            nodes,
-            leaves: leaves
-                .iter()
-                .map(|l| rows[l.start..l.end].to_vec())
-                .collect(),
-        }
+        (left, right)
     }
 
     fn splittable(&self, leaf: &Leaf<W>) -> bool {
         let depth_ok = self.params.max_depth == 0 || leaf.depth < self.params.max_depth;
         depth_ok && leaf.end - leaf.start >= 2 * self.params.min_samples_leaf.max(1)
+    }
+
+    /// Typical size of the gradients of `rows`; only needed for noise.
+    fn spread(&self, rows: &[u32]) -> f64 {
+        if self.noise == 0.0 {
+            return 0.0;
+        }
+        let (mut squares, mut total) = (0.0, 0.0);
+        for &r in rows {
+            let g = &self.grad[r as usize];
+            squares += g.iter().map(|g| (*g as f64).powi(2)).sum::<f64>();
+            total += self.hess[r as usize] as f64;
+        }
+        (squares / total.max(f64::MIN_POSITIVE)).sqrt()
+    }
+
+    /// What chance decides about split number `id` of the tree.
+    fn draw(&self, id: u64, spread: f64) -> Draw {
+        let seed = Rng::new(self.seed ^ id.wrapping_mul(0xD6E8_FEB8_6659_FD93)).next();
+        let (n, share) = (self.cols.len(), self.params.colsample_split);
+        let mut allowed = vec![];
+        if share < 1.0 {
+            allowed = vec![false; n];
+            let k = ((share * n as f64).ceil() as usize).max(1);
+            for c in Rng::new(seed).choose(n, k) {
+                allowed[c] = true;
+            }
+        }
+        Draw {
+            seed,
+            allowed,
+            noise: self.noise * spread,
+        }
     }
 
     /// Stable partition; returns the size of the left part.
@@ -687,13 +821,14 @@ impl<const W: usize> Grower<'_, W> {
 
     /// Fills `hist` from `rows` and finds the best split of that leaf. Given the parent's
     /// histogram, also turns it into the sibling's and finds the sibling's best split. Doing it
-    /// all in one pass over the columns keeps each column's cells in cache.
+    /// all in one pass over the columns keeps each column's cells in cache. Without a draw a leaf
+    /// only gets its histogram.
     fn scan(
         &self,
         rows: &[u32],
         hist: &mut [Cell<W>],
         parent: Option<&mut [Cell<W>]>,
-        wanted: [bool; 2],
+        draws: [Option<Draw>; 2],
     ) -> [Option<Split>; 2] {
         // Gather once so that every column reads gradients sequentially.
         let cells: Vec<Cell<W>> = rows
@@ -731,21 +866,17 @@ impl<const W: usize> Grower<'_, W> {
                 self.table.visit(self.table.slot(col), rows, |k, bin| {
                     own[bin as usize].add(&cells[k])
                 });
-                let first = if wanted[0] {
-                    self.best_threshold(c, own)
-                } else {
-                    None
+                let best = |draw: &Option<Draw>, cells: &[Cell<W>]| {
+                    let draw = draw.as_ref()?;
+                    self.best_threshold(c, cells, draw)
                 };
+                let first = best(&draws[0], own);
                 let second = sibling.and_then(|sibling| {
                     sibling
                         .iter_mut()
                         .zip(&*own)
                         .for_each(|(p, s)| *p = p.minus(s));
-                    if wanted[1] {
-                        self.best_threshold(c, sibling)
-                    } else {
-                        None
-                    }
+                    best(&draws[1], sibling)
                 });
                 [first, second]
             })
@@ -777,26 +908,69 @@ impl<const W: usize> Grower<'_, W> {
         self.n_bins.iter().map(split).collect()
     }
 
-    fn best_threshold(&self, col: usize, cells: &[Cell<W>]) -> Option<Split> {
-        let lambda = self.params.lambda_l2;
+    fn column<'h>(&self, hist: &'h [Cell<W>], col: usize) -> &'h [Cell<W>] {
+        let start: usize = self.n_bins[..col].iter().sum();
+        &hist[start..][..self.n_bins[col]]
+    }
+
+    /// Whether both sides of a split are large enough.
+    fn allowed(&self, left: &Cell<W>, right: &Cell<W>) -> bool {
         let min_n = self.params.min_samples_leaf.max(1) as f64;
+        let min_h = self.params.min_leaf_weight;
+        let ok = |c: &Cell<W>| c.n >= min_n && c.h > 0.0 && c.h >= min_h;
+        ok(left) && ok(right)
+    }
+
+    /// Whether moving from the lower to the higher values of a column moves the average forecast
+    /// against its constraint.
+    fn against(&self, col: usize, lower: &Cell<W>, higher: &Cell<W>) -> bool {
         let sign = self.signs[col] as f64;
         let average = |c: &Cell<W>| {
             let g: f64 = c.g.iter().zip(self.average).map(|(g, a)| g * a).sum();
-            -g / (c.h + lambda)
+            -g / (c.h + self.params.lambda_l2)
         };
+        sign != 0.0
+            && higher.n > 0.0
+            && higher.h > 0.0
+            && sign * (average(higher) - average(lower)) < 0.0
+    }
+
+    fn score(&self, cell: &Cell<W>) -> f64 {
+        cell.score(self.l1, self.params.lambda_l2)
+    }
+
+    /// Splits are compared on the root of the score they reach, on which gradients without any
+    /// pattern scatter equally much whatever their number.
+    fn key(&self, gain: f64, parent: f64, noise: f64, rng: &mut Rng) -> f64 {
+        match noise > 0.0 {
+            true => (parent + gain).max(0.0).sqrt() + noise * rng.normal(),
+            false => gain,
+        }
+    }
+
+    fn best_threshold(&self, col: usize, cells: &[Cell<W>], draw: &Draw) -> Option<Split> {
+        if draw.allowed.get(col) == Some(&false) {
+            return None;
+        }
+        let mut rng = Rng::new(draw.seed.wrapping_add(col as u64 + 1));
+        let min_n = self.params.min_samples_leaf.max(1) as f64;
         let missing = cells[0];
         let present = cells[1..].iter().fold(Cell::ZERO, |a, c| a.plus(c));
-        let parent = present.plus(&missing).score(lambda);
+        let parent = self.score(&present.plus(&missing));
         let mut best: Option<Split> = None;
         let mut consider = |left: Cell<W>, right: Cell<W>, threshold: usize, missing_left: bool| {
-            if left.n < min_n || right.n < min_n || left.h <= 0.0 || right.h <= 0.0 {
+            if !self.allowed(&left, &right) {
                 return;
             }
-            let gain = left.score(lambda) + right.score(lambda) - parent;
-            if gain > self.params.min_split_gain && best.is_none_or(|b| gain > b.gain) {
+            let gain = self.score(&left) + self.score(&right) - parent;
+            if gain <= self.params.min_split_gain || gain.is_nan() {
+                return;
+            }
+            let key = self.key(gain, parent, draw.noise, &mut rng);
+            if best.is_none_or(|b| key > b.key) {
                 best = Some(Split {
                     gain,
+                    key,
                     col,
                     threshold: threshold as u8,
                     missing_left,
@@ -816,11 +990,7 @@ impl<const W: usize> Grower<'_, W> {
                 break;
             }
             let right = present.minus(&left);
-            if sign != 0.0
-                && right.n > 0.0
-                && right.h > 0.0
-                && sign * (average(&right) - average(&left)) < 0.0
-            {
+            if self.against(col, &left, &right) {
                 continue;
             }
             if missing.n > 0.0 {
@@ -833,6 +1003,106 @@ impl<const W: usize> Grower<'_, W> {
         }
         best.map(|b| Split {
             threshold: middle_of_gap(cells, b.threshold),
+            ..b
+        })
+    }
+
+    /// What a leaf gains from `split`, or `None` if it has to stay whole.
+    fn gain(&self, split: Split, cells: &[Cell<W>]) -> Option<f64> {
+        let sum = |cells: &[Cell<W>]| cells.iter().fold(Cell::ZERO, |a, c| a.plus(c));
+        let (lower, higher) = cells[1..].split_at(split.threshold as usize);
+        let (lower, higher, missing) = (sum(lower), sum(higher), cells[0]);
+        let (left, right) = match split.missing_left {
+            true => (lower.plus(&missing), higher),
+            false => (lower, higher.plus(&missing)),
+        };
+        let ok = self.allowed(&left, &right) && !self.against(split.col, &lower, &higher);
+        ok.then(|| self.score(&left) + self.score(&right) - self.score(&left.plus(&right)))
+    }
+
+    /// The split that gains the most over all leaves with a histogram together.
+    fn best_question(&self, leaves: &[Leaf<W>], draw: &Draw) -> Option<Split> {
+        let open: Vec<&Leaf<W>> = leaves.iter().filter(|l| !l.hist.is_empty()).collect();
+        (0..self.cols.len())
+            .into_par_iter()
+            .filter(|&col| draw.allowed.get(col) != Some(&false))
+            .map(|col| {
+                let columns: Vec<_> = open.iter().map(|l| self.column(&l.hist, col)).collect();
+                self.best_common_threshold(col, &columns, draw)
+            })
+            .reduce(|| None, better)
+    }
+
+    /// Like `best_threshold`, for one column of several leaves.
+    fn best_common_threshold(
+        &self,
+        col: usize,
+        leaves: &[&[Cell<W>]],
+        draw: &Draw,
+    ) -> Option<Split> {
+        let n_bins = self.n_bins[col];
+        // All leaves together, which tells the thresholds that make a difference.
+        let mut all = vec![Cell::ZERO; n_bins];
+        // Per threshold the gain with missing values on the right and on the left.
+        let mut gains = vec![[0.0; 2]; n_bins];
+        let mut parents = 0.0;
+        for cells in leaves {
+            let missing = cells[0];
+            let present = cells[1..].iter().fold(Cell::ZERO, |a, c| a.plus(c));
+            let parent = self.score(&present.plus(&missing));
+            parents += parent;
+            all.iter_mut().zip(*cells).for_each(|(a, c)| a.add(c));
+            let (mut left, mut own) = (Cell::ZERO, [0.0; 2]);
+            for (b, cell) in cells.iter().enumerate().skip(1) {
+                if cell.n > 0.0 {
+                    left.add(cell);
+                    let right = present.minus(&left);
+                    let ok = !self.against(col, &left, &right);
+                    let gain =
+                        |left: Cell<W>, right: Cell<W>| match ok && self.allowed(&left, &right) {
+                            true => self.score(&left) + self.score(&right) - parent,
+                            false => 0.0,
+                        };
+                    own = [
+                        gain(left, right.plus(&missing)),
+                        gain(left.plus(&missing), right),
+                    ];
+                }
+                (0..2).for_each(|side| gains[b][side] += own[side]);
+            }
+        }
+        let total: f64 = all[1..].iter().map(|c| c.n).sum();
+        let mut rng = Rng::new(draw.seed.wrapping_add(col as u64 + 1));
+        let mut best: Option<Split> = None;
+        let mut seen = 0.0;
+        for (b, cell) in all.iter().enumerate().skip(1) {
+            if cell.n == 0.0 {
+                continue;
+            }
+            seen += cell.n;
+            let sides = match all[0].n > 0.0 {
+                true => vec![true, false],
+                false => vec![2.0 * seen >= total],
+            };
+            for missing_left in sides {
+                let gain = gains[b][usize::from(missing_left)];
+                if gain <= self.params.min_split_gain || gain.is_nan() {
+                    continue;
+                }
+                let key = self.key(gain, parents, draw.noise, &mut rng);
+                if best.is_none_or(|b| key > b.key) {
+                    best = Some(Split {
+                        gain,
+                        key,
+                        col,
+                        threshold: b as u8,
+                        missing_left,
+                    });
+                }
+            }
+        }
+        best.map(|b| Split {
+            threshold: middle_of_gap(&all, b.threshold),
             ..b
         })
     }

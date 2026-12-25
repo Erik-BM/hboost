@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import inspect
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import numpy as np
@@ -33,6 +33,9 @@ class HBoostClassifier(HBoost):
         Extra cost of the opposite direction. 0 leaves the plain log loss.
     gamma
         How strongly ``"focal"`` turns away from easy windows. 0 leaves the plain log loss.
+    classes
+        All labels there are, for when the training data may lack some. Those get a small probability.
+        Default: the labels in the training data, of which there may be just one.
     class_weight
         ``{label: weight}``, with 1 for labels it leaves out, or ``"balanced"``, which makes all classes
         count the same.
@@ -42,7 +45,7 @@ class HBoostClassifier(HBoost):
     Attributes
     ----------
     classes_
-        The labels, in the order of ``predict_proba``.
+        The labels in sorted order, which is that of ``predict_proba``.
     """
 
     _labels = True
@@ -53,6 +56,7 @@ class HBoostClassifier(HBoost):
         objective: str = "log_loss",
         mu: float = 1.0,
         gamma: float = 2.0,
+        classes: Sequence[Any] | None = None,
         class_weight: Mapping[Any, float] | str | None = None,
         **params: Any,
     ) -> None:
@@ -63,6 +67,7 @@ class HBoostClassifier(HBoost):
         self.objective = objective
         self.mu = mu
         self.gamma = gamma
+        self.classes = classes
         self.class_weight = class_weight
 
     @classmethod
@@ -73,7 +78,8 @@ class HBoostClassifier(HBoost):
 
     def fit(self, X, y, *, eval_set=None, **kwargs) -> HBoostClassifier:
         """Train on windows in time order. The arguments are those of ``HBoost.fit``, with labels in
-        ``y`` and in ``eval_set``."""
+        ``y`` and in ``eval_set``. ``init_score`` has a last axis for ``classes_`` and holds scores whose
+        softmax is the starting forecast, such as the logarithms of its probabilities."""
         if self.objective not in _LOSSES:
             raise ValueError(f"objective must be one of {_LOSSES}, got {self.objective!r}")
         y = np.asarray(y)
@@ -82,10 +88,15 @@ class HBoostClassifier(HBoost):
             if not np.isin(seen, [-1, 0, 1]).all():
                 raise ValueError(f"the opposite_penalty loss needs the labels -1, 0 and 1, got {seen[:5]}")
             seen = np.array([-1, 0, 1])
-        elif len(seen) < 2:
-            raise ValueError(f"classification needs at least two classes, got {list(seen)}")
+        elif not len(seen):
+            raise ValueError("y holds no label")
         elif seen.dtype.kind == "f" and (seen == np.round(seen)).all():
             seen = seen.astype(int)  # Whole numbers that shared an array with NaN.
+        if self.classes is not None:
+            declared = np.unique(np.asarray(self.classes))
+            if not np.isin(seen, declared).all():
+                raise ValueError(f"classes lacks the labels {list(np.setdiff1d(seen, declared)[:5])}")
+            seen = declared if self.objective != "opposite_penalty" else seen
         self.classes_ = seen
         codes = self._codes(y)
         self._weights = self._class_weights(codes)
@@ -94,13 +105,26 @@ class HBoostClassifier(HBoost):
         super().fit(X, codes, eval_set=eval_set, **kwargs)
         return self
 
-    def predict_proba(self, X: np.ndarray, *, X_future: np.ndarray | None = None) -> np.ndarray:
+    def predict_proba(
+        self,
+        X: np.ndarray,
+        *,
+        X_future: np.ndarray | None = None,
+        init_score: np.ndarray | None = None,
+    ) -> np.ndarray:
         """Probabilities laid out like the training ``y``, plus a last axis for ``classes_``."""
-        return super().predict(X, X_future=X_future)
+        return super().predict(X, X_future=X_future, init_score=init_score)
 
-    def predict(self, X: np.ndarray, *, X_future: np.ndarray | None = None) -> np.ndarray:
+    def predict(
+        self,
+        X: np.ndarray,
+        *,
+        X_future: np.ndarray | None = None,
+        init_score: np.ndarray | None = None,
+    ) -> np.ndarray:
         """The most likely label, laid out like the training ``y``."""
-        return self.classes_[self.predict_proba(X, X_future=X_future).argmax(axis=-1)]
+        scores = self.predict_proba(X, X_future=X_future, init_score=init_score)
+        return self.classes_[scores.argmax(axis=-1)]
 
     def _codes(self, y: np.ndarray) -> np.ndarray:
         """Position of every label in ``classes_``; NaN where it is missing."""
@@ -119,7 +143,7 @@ class HBoostClassifier(HBoost):
             return [1.0] * n
         if isinstance(given, str) and given == "balanced":
             count = np.bincount(codes[~np.isnan(codes)].astype(int), minlength=n)
-            return (count.sum() / (n * np.maximum(count, 1))).tolist()
+            return (count.sum() / ((count > 0).sum() * np.maximum(count, 1))).tolist()
         if not isinstance(given, Mapping) or any(k not in self.classes_ for k in given):
             raise ValueError(
                 f"class_weight must be 'balanced' or map labels among {list(self.classes_)}, got {given!r}"

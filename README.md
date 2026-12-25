@@ -109,6 +109,24 @@ linear leaves. Two limits:
   constraint also holds back hours that the input does not affect, which costs accuracy.
 <!-- --8<-- [end:monotone] -->
 
+### Shape and randomness of trees
+
+<!-- --8<-- [start:trees] -->
+| Parameter | What it does |
+|---|---|
+| `grow_policy="symmetric"` | One question per level for the whole tree, instead of always splitting the leaf that gains the most. Leaves that the question would make too small stay whole. |
+| `max_leaves`, `max_depth` | Limits on the size. `max_leaves=0` leaves it to the depth. Symmetric trees only use `max_depth`, 6 by default. |
+| `min_samples_leaf`, `min_leaf_weight` | Fewest rows in a leaf, and the least sum of their weights. |
+| `lambda_l2`, `lambda_l1` | Pull leaf values towards zero. `lambda_l1` sets those of leaves with little to say to exactly zero. The slopes of linear leaves only feel `lambda_l2`. |
+| `subsample`, `bagging_temperature` | Train every tree on some of the windows, or on all with random weights (1 is the Bayesian bootstrap). Both draw blocks of consecutive windows. |
+| `colsample`, `colsample_split` | Draw some of the inputs for every tree, and again for every split or level. |
+| `random_strength` | Adds noise when splits are compared, which fades as the model grows. |
+
+On the price benchmark none of the settings that are off by default clearly helps: over five markets they change the
+error in the tuning year by -1.3 to +1.4% on average, about as much as another random seed does. Try them when a
+model overfits.
+<!-- --8<-- [end:trees] -->
+
 ### Temporal hierarchy (THieF)
 
 <!-- --8<-- [start:thief] -->
@@ -207,6 +225,21 @@ with 4, 8 and 16 waves and one-hot columns all came within 1.3% of the plain num
 the error by 0.6%. Expect more from features with many categories in no useful order.
 <!-- --8<-- [end:categorical] -->
 
+### Starting from another forecast
+
+<!-- --8<-- [start:init] -->
+With `init_score`, training starts from a forecast of your own, and the trees learn what it lacks:
+
+```python
+model.fit(X, y, init_score=first)                 # laid out like y, in its units
+model.predict(X_new, init_score=first_new)        # needed here too
+```
+
+For quantiles it has a last axis with one value per quantile. For classes that axis holds one score per class,
+such as `np.log(probabilities)`. Use forecasts for windows that the first model was not trained on, or it looks better
+than it is. An `eval_set` takes them as fifth entry: `(X, y, X_future, sample_weight, init_score)`.
+<!-- --8<-- [end:init] -->
+
 ### Everything at once
 
 <!-- --8<-- [start:ensembler] -->
@@ -268,6 +301,9 @@ With `"opposite_penalty"`, calling a rise a fall costs up to `mu` more than call
 purpose, so do not read them as frequencies. `class_weight` takes weights per label or `"balanced"`. `Thief` and
 `Ensembler` add up forecasts and do not take classes.
 
+`classes=[...]` names all labels when the training data may lack some, as with rare events. The missing ones get a
+small probability instead of no column. Training also works when only one label occurs.
+
 On the five markets of the price benchmark, with the move against the same hour of the day before as the label (a third of the
 training hours count as flat), scored on the tuning year and averaged over the markets:
 
@@ -286,9 +322,13 @@ The last two columns are shares of all hours. `mu=3` removes a third of the wron
 ## Also supported
 
 <!-- --8<-- [start:more] -->
-L2, L1, Huber and multi-quantile losses (`objective="quantile", quantiles=[0.1, 0.5, 0.9]`, sorted
-so they never cross), NaN in inputs and targets, sample weights, column sampling, callbacks,
-`feature_importances()`, `save`/`load` as JSON, and pickling.
+L2, L1, Huber, MAPE and multi-quantile losses (`objective="quantile", quantiles=[0.1, 0.5, 0.9]`, sorted
+so they never cross), NaN in inputs and targets, sample weights, callbacks, `n_jobs` to limit the threads,
+`save`/`load` as JSON, and pickling. `feature_importances_` has one number per input feature and
+`feature_importances()` one per lag. MAPE divides by the size of the target, or by 1 for smaller ones, so
+targets should be well above 1.
+
+`X` can also be a plain `(N, F)` table with `(N,)` or `(N, K)` targets, for problems without a time axis.
 
 Windows from several series can be concatenated. The model then cannot infer their time order, so
 pass `eval_set` instead of relying on the automatic hold-out.
