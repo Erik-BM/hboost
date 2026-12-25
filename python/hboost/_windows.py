@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator, Sequence
+from numbers import Real
 from typing import NamedTuple
 
 import numpy as np
@@ -98,6 +99,22 @@ def compact(X: np.ndarray) -> tuple[np.ndarray, int, int, int, int]:
         X = as_strided(X, (rows, n_features), X.strides[1:], writeable=False)
     values = np.ascontiguousarray(X, dtype=np.float32).reshape(-1)
     return values, n_features, n, length, stride
+
+
+def without(a: np.ndarray, missing: float | None) -> np.ndarray:
+    """``(N, T, F)`` windows with NaN for ``missing`` and for infinities. Overlapping windows stay views
+    of one series, and an array that holds neither is returned as it is."""
+    if missing is not None and (not isinstance(missing, Real) or isinstance(missing, bool)):
+        raise ValueError(f"missing must be a number or None, got {missing!r}")
+    with np.errstate(over="ignore"):  # What the trees cannot store counts as infinite too.
+        values, n_features, _, length, stride = compact(a)
+    bad = np.isinf(values)
+    if missing is not None:
+        bad |= values == np.float32(missing)
+    if not bad.any():
+        return a
+    series = np.where(bad, np.float32(np.nan), values).reshape(-1, n_features)
+    return sliding_window_view(series, length, axis=0)[::stride].swapaxes(1, 2)
 
 
 def _as_2d(a: np.ndarray, name: str) -> np.ndarray:

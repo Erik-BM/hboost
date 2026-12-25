@@ -10,25 +10,28 @@ import numpy as np
 
 from ._model import HBoost
 
-_LOSSES = ("log_loss", "focal", "opposite_penalty")
+_LOSSES = ("log_loss", "focal", "opposite_penalty", "wrong_side")
+_DIRECTED = _LOSSES[2:]  # Between -1, 0 and 1.
 # What only makes sense for a target that is a number.
 _NUMBERS = (
-    "objective quantiles huber_delta monotone monotone_future baseline transform target_features"
+    "objective quantiles huber_delta monotone monotone_future baseline transform target_features "
+    "balance_targets"
 ).split()
 
 
 class HBoostClassifier(HBoost):
     """Gradient boosted trees that forecast a class for every step and target.
 
-    ``y`` holds labels of any type; NaN and None are ignored. All targets share the same classes.
+    ``y`` holds labels of any type; NaN, None and ``missing`` are ignored. All targets share the same classes.
 
     Parameters
     ----------
     objective
-        ``"log_loss"``; ``"focal"``, which cares less about windows that are already right; or
-        ``"opposite_penalty"`` for the labels -1, 0 and 1. That one is the log loss plus ``mu`` times the
-        probability of the opposite direction, so that calling a rise a fall costs more than calling it
-        flat.
+        ``"log_loss"``; ``"focal"``, which cares less about windows that are already right; or, for the
+        labels -1, 0 and 1, one that makes calling a rise a fall cost more than calling it flat. With ``q``
+        the probability of the opposite direction, ``"opposite_penalty"`` adds ``mu * q`` to the log loss,
+        and ``"wrong_side"`` adds ``-mu * ln(1 - q)``, which has no limit and so is harder on forecasts that
+        are sure of the wrong direction.
     mu
         Extra cost of the opposite direction. 0 leaves the plain log loss.
     gamma
@@ -48,6 +51,7 @@ class HBoostClassifier(HBoost):
         The labels in sorted order, which is that of ``predict_proba``.
     """
 
+    _kind = "HBoostClassifier"
     _labels = True
 
     def __init__(
@@ -83,10 +87,10 @@ class HBoostClassifier(HBoost):
         if self.objective not in _LOSSES:
             raise ValueError(f"objective must be one of {_LOSSES}, got {self.objective!r}")
         y = np.asarray(y)
-        seen = np.unique(y[~_missing(y)])
-        if self.objective == "opposite_penalty":
+        seen = np.unique(y[~self._absent(y)])
+        if self.objective in _DIRECTED:
             if not np.isin(seen, [-1, 0, 1]).all():
-                raise ValueError(f"the opposite_penalty loss needs the labels -1, 0 and 1, got {seen[:5]}")
+                raise ValueError(f"the {self.objective} loss needs the labels -1, 0 and 1, got {seen[:5]}")
             seen = np.array([-1, 0, 1])
         elif not len(seen):
             raise ValueError("y holds no label")
@@ -96,11 +100,11 @@ class HBoostClassifier(HBoost):
             declared = np.unique(np.asarray(self.classes))
             if not np.isin(seen, declared).all():
                 raise ValueError(f"classes lacks the labels {list(np.setdiff1d(seen, declared)[:5])}")
-            if self.objective != "opposite_penalty":
+            if self.objective not in _DIRECTED:
                 seen = declared
             elif len(declared) > len(seen):
                 raise ValueError(
-                    f"the opposite_penalty loss needs the classes -1, 0 and 1, got {declared[:5]}"
+                    f"the {self.objective} loss needs the classes -1, 0 and 1, got {declared[:5]}"
                 )
         self.classes_ = seen
         codes = self._codes(y)
@@ -131,9 +135,18 @@ class HBoostClassifier(HBoost):
         scores = self.predict_proba(X, X_future=X_future, init_score=init_score)
         return self.classes_[scores.argmax(axis=-1)]
 
+    def _absent(self, y: np.ndarray) -> np.ndarray:
+        """Which labels are missing: NaN, None, infinities and the parameter ``missing``."""
+        if y.dtype.kind not in "fiuO":
+            return np.zeros(y.shape, bool)
+        out = y != y  # Only NaN differs from itself.
+        for code in (None, np.inf, -np.inf, self.missing):
+            out = out | (y == code)
+        return out.astype(bool)
+
     def _codes(self, y: np.ndarray) -> np.ndarray:
         """Position of every label in ``classes_``; NaN where it is missing."""
-        missing = _missing(y)
+        missing = self._absent(y)
         labels = y[~missing]
         if not np.isin(labels, self.classes_).all():
             new = np.setdiff1d(labels, self.classes_)
@@ -160,6 +173,7 @@ class HBoostClassifier(HBoost):
             "log_loss": "logloss",
             "focal": {"focal": self.gamma},
             "opposite_penalty": {"opposite_penalty": self.mu},
+            "wrong_side": {"wrong_side": self.mu},
         }
         return {"classes": {"loss": loss[self.objective], "weights": self._weights}}
 
@@ -182,8 +196,3 @@ class HBoostClassifier(HBoost):
         if hasattr(model, "classes_"):
             model.classes_ = np.array(model.classes_)
         return model
-
-
-def _missing(y: np.ndarray) -> np.ndarray:
-    # Only NaN differs from itself.
-    return (y != y) | (y == None) if y.dtype.kind == "O" else y != y  # noqa: E711

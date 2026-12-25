@@ -23,7 +23,7 @@ def small(**params):
 
 
 @pytest.mark.parametrize("strategy", ["step", "trajectory", "causal"])
-@pytest.mark.parametrize("objective", ["log_loss", "focal", "opposite_penalty"])
+@pytest.mark.parametrize("objective", ["log_loss", "focal", "opposite_penalty", "wrong_side"])
 def test_every_loss_and_strategy_learns_the_classes(strategy, objective):
     X, y, F = moves()
     model = small(strategy=strategy, objective=objective, n_estimators=80)
@@ -37,7 +37,8 @@ def test_every_loss_and_strategy_learns_the_classes(strategy, objective):
     assert (label == y[1200:]).mean() > 0.8
 
 
-def test_the_penalty_trades_wrong_directions_for_flat_calls():
+@pytest.mark.parametrize("objective", ["opposite_penalty", "wrong_side"])
+def test_the_penalty_trades_wrong_directions_for_flat_calls(objective):
     rng = np.random.default_rng(1)
     X = rng.normal(size=(6000, 4, 1)).astype(np.float32)
     # Moves are common, and the input only hints at their direction.
@@ -45,7 +46,7 @@ def test_the_penalty_trades_wrong_directions_for_flat_calls():
     y = np.where(rng.random((6000, 1)) < 0.25, 0, np.where(up, 1, -1))
 
     def wrong(mu):
-        model = small(objective="opposite_penalty", mu=mu, n_estimators=60).fit(X[:4000], y[:4000])
+        model = small(objective=objective, mu=mu, n_estimators=60).fit(X[:4000], y[:4000])
         p = model.predict(X[4000:])
         return (p * y[4000:] == -1).mean(), (p == 0).mean()
 
@@ -99,6 +100,7 @@ def test_normalising_scales_the_inputs_only():
     [
         (dict(objective="l2"), "objective"),
         (dict(objective="opposite_penalty", mu=-1), "mu"),
+        (dict(objective="wrong_side", mu=-1), "mu"),
         (dict(objective="focal", gamma=-1), "gamma"),
         (dict(class_weight={7: 1}), "class_weight"),
         (dict(class_weight="even"), "class_weight"),
@@ -124,10 +126,11 @@ def test_labels_and_wrappers_that_do_not_fit_are_rejected():
             wrap(small(), PEAK).fit(np.zeros((40, 48, 1)), days)
 
 
-def test_the_opposite_penalty_works_with_only_two_directions_seen():
+@pytest.mark.parametrize("objective", ["opposite_penalty", "wrong_side"])
+def test_the_opposite_penalty_works_with_only_two_directions_seen(objective):
     X, y, F = moves(400)
     y = np.where(y == 0, 1, y)
-    model = small(objective="opposite_penalty").fit(X, y, X_future=F)
+    model = small(objective=objective).fit(X, y, X_future=F)
     np.testing.assert_array_equal(model.classes_, [-1, 0, 1])
     assert model.predict_proba(X, X_future=F)[..., 1].max() < 0.1
 
@@ -149,9 +152,10 @@ def test_a_file_is_only_loaded_by_the_class_that_saved_it(tmp_path):
         HBoostClassifier.load(tmp_path / "numbers.json")
 
 
-def test_the_opposite_penalty_refuses_other_classes():
+@pytest.mark.parametrize("objective", ["opposite_penalty", "wrong_side"])
+def test_the_opposite_penalty_refuses_other_classes(objective):
     X, y, F = moves(200)
     with pytest.raises(ValueError, match="-1, 0 and 1"):
-        small(objective="opposite_penalty", classes=[-1, 0, 1, 2]).fit(X, y, X_future=F)
-    model = small(objective="opposite_penalty", classes=[-1, 0, 1], n_estimators=2).fit(X, y, X_future=F)
+        small(objective=objective, classes=[-1, 0, 1, 2]).fit(X, y, X_future=F)
+    model = small(objective=objective, classes=[-1, 0, 1], n_estimators=2).fit(X, y, X_future=F)
     np.testing.assert_array_equal(model.classes_, [-1, 0, 1])

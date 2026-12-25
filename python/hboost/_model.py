@@ -15,7 +15,7 @@ import numpy as np
 from . import _budget, _core, _transform
 from ._encode import Categorical, Encoders
 from ._scale import KINDS, Scaler
-from ._windows import compact, purge_gap
+from ._windows import compact, purge_gap, without
 
 _OBJECTIVES = ("l2", "l1", "huber", "mape", "quantile")
 _GROW_POLICIES = ("leafwise", "symmetric")
@@ -105,9 +105,16 @@ class HBoost:
         that training did not see count as missing.
     fourier_dim
         Random Fourier features per categorical feature.
+    missing
+        A number that stands for a missing value in ``X``, ``X_future`` and ``y``, next to NaN; None if
+        there is none. Infinite values always count as missing.
     target_features
         Input feature holding the history of each target, needed by ``baseline``, ``normalize`` and
         ``transform``. Defaults to ``0..K``.
+    balance_targets
+        Divide every target by its typical distance from the forecast that training starts from, so that
+        targets in different units count the same, which matters most for ``"l2"``. Forecasts keep their
+        units. Losses and ``huber_delta`` are then those of a target of average size.
     subsample, subsample_block
         Fraction of windows per tree, drawn in blocks of consecutive windows. The default block covers one
         horizon.
@@ -142,7 +149,9 @@ class HBoost:
         repeats the training without a budget.
     """
 
+    _kind = "HBoost"  # Whose files ``load`` reads.
     _labels = False  # Whether the targets are classes.
+    _n_series: int | None = None  # Of which the targets are parts, one after the other.
 
     def __init__(
         self,
@@ -185,7 +194,9 @@ class HBoost:
         categorical: Categorical | None = None,
         categorical_future: Categorical | None = None,
         fourier_dim: int = 8,
+        missing: float | None = -99999.0,
         target_features: Sequence[int] | None = None,
+        balance_targets: bool = False,
         early_stopping_rounds: int = 0,
         validation_fraction: float = 0.1,
         seed: int = 0,
@@ -240,6 +251,9 @@ class HBoost:
         axis for ``quantiles``, and ``predict`` needs one too. The model then learns what it lacks and has
         no constant of its own.
 
+        ``sample_weight`` is laid out like ``y`` and says how much every target counts, 0 being the same as a
+        missing one. One number per window, ``(N,)``, counts for all targets of the window.
+
         ``eval_set`` is ``(X, y)``, optionally followed by ``X_future``, ``sample_weight`` and
         ``init_score``, with None for those left out.
 
@@ -256,17 +270,18 @@ class HBoost:
         """
         end = None if budget is None else _budget.deadline(budget)
         table = np.ndim(X) == 2
-        X, y = _samples(X, "X", table), np.asarray(y)
+        X, y = _samples(X, "X", table, self.missing), np.asarray(y)
         if table and X_future is not None:
             raise ValueError("a table has no X_future; add its columns to X")
         if table and self.normalize != "none":
             raise ValueError("normalize needs windows with a past, not a table")
+        code = None if self._labels else self.missing  # Classes come as their numbers.
         layout, squeeze = y.shape[1:], y.ndim == (1 if table else 2)
-        y = _targets(y, table)
+        y = _targets(y, table, code)
         init = self._starts(init_score, (len(y), *layout), y.shape)
-        X_future = None if X_future is None else _windows(X_future, "X_future")
-        weight = None if sample_weight is None else np.asarray(sample_weight)
-        _same_length(X=X, y=y, X_future=X_future, sample_weight=weight)
+        X_future = None if X_future is None else _windows(X_future, "X_future", self.missing)
+        weight = _weights(sample_weight, (len(y), *layout), y.shape)
+        _same_length(X=X, y=y, X_future=X_future)
         horizon, n_targets = y.shape[1:]
         params = self._core_params(n_targets)
         n_future = 0 if X_future is None else X_future.shape[2]
@@ -289,13 +304,14 @@ class HBoost:
         held_out = None
         if eval_set is not None:
             ex, ey, *rest = eval_set
-            ex, ey = _samples(ex, "eval X", table), np.asarray(ey)
+            ex, ey = _samples(ex, "eval X", table, self.missing), np.asarray(ey)
             shape = ey.shape
-            ey = _targets(ey, table)
-            ef = _windows(rest[0], "eval X_future") if rest and rest[0] is not None else None
-            ew = np.asarray(rest[1]) if len(rest) > 1 and rest[1] is not None else None
+            ey = _targets(ey, table, code)
+            ef = rest[0] if rest else None
+            ef = None if ef is None else _windows(ef, "eval X_future", self.missing)
+            ew = _weights(rest[1] if len(rest) > 1 else None, shape, ey.shape)
             es = self._starts(rest[2] if len(rest) > 2 else None, shape, ey.shape)
-            _same_length(X=ex, y=ey, X_future=ef, sample_weight=ew)
+            _same_length(X=ex, y=ey, X_future=ef)
             if ey.shape[1:] != y.shape[1:]:
                 raise ValueError(f"eval y has shape {ey.shape}, expected (N, {horizon}, {n_targets})")
             if encoders is not None:
@@ -386,10 +402,10 @@ class HBoost:
         """Forecasts laid out like the training ``y``, plus a last axis for ``quantiles``. A model
         that was trained from an ``init_score`` needs one here too."""
         model = self._fitted()
-        X = _samples(X, "X", self._table)
+        X = _samples(X, "X", self._table, self.missing)
         full = (len(X), *self._shape)
         init = self._starts(init_score, self._outer(full), full)
-        X_future = None if X_future is None else _windows(X_future, "X_future")
+        X_future = None if X_future is None else _windows(X_future, "X_future", self.missing)
         _same_length(X=X, X_future=X_future)
         if self._encoders is not None:
             X, X_future = self._encoders.apply(X, X_future)
@@ -473,9 +489,10 @@ class HBoost:
     def load(cls, path: str | Path, *, transform: _transform.Transform | None = None) -> HBoost:
         """Read a saved model. ``transform`` is needed again if the model had one."""
         state = json.loads(Path(path).read_text())
-        if ("classes_" in state) != cls._labels:
-            other = "HBoost" if cls._labels else "HBoostClassifier"
-            raise ValueError(f"this file holds another kind of model; read it with {other}.load")
+        kinds = {"thresholds": "HBoostExceedance", "classes_": "HBoostClassifier"}
+        kind = next((kind for name, kind in kinds.items() if name in state), "HBoost")
+        if kind != cls._kind:
+            raise ValueError(f"this file holds another kind of model; read it with {kind}.load")
         return cls._from_state(state, transform)
 
     def _state(self) -> dict[str, Any]:
@@ -495,7 +512,7 @@ class HBoost:
         if transform is not None and not state["transform"]:
             raise ValueError("this model was saved without a transform")
         state["transform"] = transform
-        for name in cls._defaults():
+        for name in cls._defaults().keys() & state.keys():
             value = state[name]
             if isinstance(value, list):  # JSON has no tuples,
                 state[name] = tuple(value)
@@ -516,7 +533,8 @@ class HBoost:
         return state
 
     def __setstate__(self, state: dict[str, Any]) -> None:
-        state = dict(state)
+        # Models from before these parameters took every number as it is.
+        state = {"missing": None, "balance_targets": False} | state
         if "_model" in state:
             state["_model"] = _core.Model.from_json(state["_model"])
         if state.get("_scaler") is not None:
@@ -546,7 +564,7 @@ class HBoost:
         X, X_future = self._scaled_inputs(scaler, levels, X, X_future, y.shape[1])
         if self._labels:
             return (X, y, X_future, weight, init), 1.0
-        weight, unit = scaler.weigh(weight, levels)
+        weight, unit = scaler.weigh(weight, y, levels)
         init = None if init is None else scaler.shrink(init, levels)
         return (X, scaler.shrink(y, levels), X_future, weight, init), unit
 
@@ -610,6 +628,7 @@ class HBoost:
             "objective": objective,
             "baseline": baseline,
             "target_features": [int(f) for f in targets],
+            "balance": (self._n_series or n_targets) if self.balance_targets else 0,
             "lags": None if self.lags is None else sorted({int(v) for v in self.lags}),
             "rolling_windows": [int(v) for v in self.rolling_windows],
             "rolling_stats": list(self.rolling_stats),
@@ -644,23 +663,23 @@ def _plain(v: Any) -> Any:
     return v.tolist() if isinstance(v, (np.generic, np.ndarray)) else v
 
 
-def _windows(a: np.ndarray, name: str) -> np.ndarray:
+def _windows(a: np.ndarray, name: str, missing: float | None) -> np.ndarray:
     a = np.asarray(a)
     if a.ndim != 3 or 0 in a.shape:
         raise ValueError(f"{name} must be a non-empty (samples, time, features) array, got {a.shape}")
-    return a
+    return without(a, missing)
 
 
-def _samples(a: np.ndarray, name: str, table: bool) -> np.ndarray:
+def _samples(a: np.ndarray, name: str, table: bool, missing: float | None) -> np.ndarray:
     """Windows; the rows of a table become windows of one step."""
     a = np.asarray(a)
     if table != (a.ndim == 2):
         kind = "a (samples, features) table" if table else "(samples, time, features) windows, not a table"
         raise ValueError(f"{name} must be {kind}, got {a.shape}")
-    return _windows(a[:, None] if table else a, name)
+    return _windows(a[:, None] if table else a, name, missing)
 
 
-def _targets(y: np.ndarray, table: bool = False) -> np.ndarray:
+def _targets(y: np.ndarray, table: bool, missing: float | None) -> np.ndarray:
     shape = y.shape
     if table and y.ndim == 3:
         raise ValueError(f"X must be (samples, time, features) windows for y of shape {shape}, not a table")
@@ -671,7 +690,21 @@ def _targets(y: np.ndarray, table: bool = False) -> np.ndarray:
     if y.ndim != 3 or 0 in y.shape:
         want = "(samples[, targets])" if table else "(samples, horizon[, targets])"
         raise ValueError(f"y must have shape {want}, got {shape}")
-    return y
+    return without(y, missing)
+
+
+def _weights(given: Any, outer: tuple[int, ...], inner: tuple[int, ...]) -> np.ndarray | None:
+    """One weight per target of shape ``inner``, which the user knows as ``outer``."""
+    if given is None:
+        return None
+    given = np.asarray(given, float)
+    if given.shape == outer:
+        return given.reshape(inner)
+    if given.shape == outer[:1]:
+        return np.broadcast_to(given.reshape(-1, 1, 1), inner)
+    raise ValueError(
+        f"sample_weight has shape {given.shape}, expected {outer} like y, or {outer[:1]} for one per window"
+    )
 
 
 def _same_length(**arrays: np.ndarray | None) -> None:

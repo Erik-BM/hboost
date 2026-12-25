@@ -14,11 +14,13 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::HashMap;
 
+#[derive(Clone, Copy)]
 pub struct FitData<'a> {
     pub x: &'a Windows,
     pub future: Option<&'a Windows>,
     /// `(n_samples, horizon, n_targets)`, row-major; NaN entries are ignored.
     pub y: &'a [f32],
+    /// What every target counts, laid out like `y`; all the same by default.
     pub weight: Option<&'a [f32]>,
     /// Where the forecast of every output starts, instead of a constant: one value per window,
     /// step, target and quantile or class, on the scale of the scores for classes.
@@ -166,6 +168,9 @@ pub struct Model {
     forecast_bins: Vec<Vec<Binner>>,
     /// Whether every forecast needs starting values.
     needs_init: bool,
+    /// With `balance`, what every target is divided by before the trees see it.
+    #[serde(default)]
+    sizes: Vec<f32>,
 }
 
 /// Train a model. `on_round` runs after every round; returning `false` stops training.
@@ -179,6 +184,15 @@ pub fn fit(
     let mut model = Model::prepare(params, train)?;
     if let Some(e) = eval {
         params.validate(e)?;
+    }
+    let (mut y, mut eval_y) = (vec![], vec![]);
+    let train = &model.balanced(train, &mut y);
+    let eval = eval.map(|e| model.balanced(e, &mut eval_y));
+    let eval = eval.as_ref();
+    if params.balance > 0 {
+        model.bias = model.fit_bias(train)?;
+    }
+    if let Some(e) = eval {
         ensure!(
             e.horizon == train.horizon && e.n_targets == train.n_targets,
             "eval targets differ in shape from training"
@@ -265,8 +279,12 @@ impl Model {
             trees: vec![],
             forecast_bins: vec![],
             needs_init: d.init.is_some(),
+            sizes: vec![],
         };
         model.bias = model.fit_bias(d)?;
+        if params.balance > 0 {
+            model.sizes = model.fit_sizes(d);
+        }
         Ok(model)
     }
 
@@ -348,9 +366,10 @@ impl Model {
             };
             let (mut own, mut total) = (0.0, 0.0);
             for r in 0..d.x.n_samples * steps {
-                let y = d.y[r * y_dims + o / nq];
+                let at = r * y_dims + o / nq;
+                let y = d.y[at];
                 if !y.is_nan() {
-                    let w = weights[y as usize] * d.weight.map_or(1.0, |w| w[r / steps]);
+                    let w = weights[y as usize] * d.weight.map_or(1.0, |w| w[at]);
                     total += w as f64;
                     own += f64::from(y as usize == o % nq) * w as f64;
                 }
@@ -367,10 +386,10 @@ impl Model {
                     return share(o);
                 }
                 let mut res: Vec<(f32, f32)> = (0..d.x.n_samples * steps)
-                    .map(|r| (r, r * y_dims + o / nq))
-                    .filter(|&(_, at)| !d.y[at].is_nan())
-                    .map(|(r, at)| {
-                        let w = d.weight.map_or(1.0, |w| w[r / steps]);
+                    .map(|r| r * y_dims + o / nq)
+                    .filter(|&at| !d.y[at].is_nan())
+                    .map(|at| {
+                        let w = d.weight.map_or(1.0, |w| w[at]);
                         (
                             d.y[at] - base[at],
                             w * self.params.objective.importance(d.y[at]),
@@ -398,6 +417,50 @@ impl Model {
             }
         }
         Ok(bias)
+    }
+
+    /// How far each target usually is from where its forecast starts, relative to the others.
+    fn fit_sizes(&self, d: &FitData) -> Vec<f32> {
+        let (k, nq, series) = (self.n_targets, self.n_quantiles(), self.params.balance);
+        let mut sums = vec![(0.0, 0.0, 0.0); series];
+        for (p, start) in self.start(d.x, d.init).into_iter().enumerate() {
+            let y = d.y[p / nq];
+            if !y.is_nan() {
+                let w = d.weight.map_or(1.0, |w| w[p / nq]) as f64;
+                let (far, level, total) = &mut sums[p / nq % k % series];
+                *far += w * (y - start).abs() as f64;
+                *level += w * y.abs() as f64;
+                *total += w;
+            }
+        }
+        // What rounding leaves of a constant target is no size.
+        let known =
+            |(far, level, total): (f64, f64, f64)| (far > 1e-6 * level).then(|| far / total);
+        let sizes: Vec<Option<f64>> = sums.into_iter().map(known).collect();
+        let seen = sizes.iter().flatten();
+        let mean = seen.clone().sum::<f64>() / seen.count() as f64;
+        (0..k)
+            .map(|t| sizes[t % series].map_or(1.0, |s| (s / mean) as f32))
+            .collect()
+    }
+
+    /// `d` with every target divided by its size; `y` holds them.
+    fn balanced<'a>(&self, d: &FitData<'a>, y: &'a mut Vec<f32>) -> FitData<'a> {
+        if self.sizes.is_empty() {
+            return *d;
+        }
+        y.extend_from_slice(d.y);
+        self.resize(y, 1, |y, size| y / size);
+        FitData { y, ..*d }
+    }
+
+    /// `change`s every value, `per` of them for each target, by the size of its target.
+    fn resize(&self, values: &mut [f32], per: usize, change: impl Fn(f32, f32) -> f32) {
+        if !self.sizes.is_empty() {
+            for (at, v) in values.iter_mut().enumerate() {
+                *v = change(*v, self.sizes[at / per % self.n_targets]);
+            }
+        }
     }
 
     /// Window-based forecast per (window, step, target); zeros without a baseline.
@@ -442,13 +505,16 @@ impl Model {
                 }
             }
         });
+        self.resize(&mut out, 1, |v, size| v / size);
         out
     }
 
     /// Forecast before any tree, one value per (window, step, target, quantile).
     fn start(&self, x: &Windows, init: Option<&[f32]>) -> Vec<f32> {
         if let Some(init) = init {
-            return init.to_vec();
+            let mut init = init.to_vec();
+            self.resize(&mut init, self.n_quantiles(), |v, size| v / size);
+            return init;
         }
         let (base, nq, outputs) = (self.baseline(x), self.n_quantiles(), self.outputs());
         (0..x.n_samples * outputs)
@@ -674,22 +740,36 @@ impl Model {
                 columns
             })
             .collect();
-        let weight = |r: usize| train.weight.map_or(1.0, |w| w[r / steps]);
-        // Fraction of a row's outputs that are observed, times its weight.
+        // The weight of every target, times what it counts by its size; None if all are 1.
+        let weights: Option<Cow<[f32]>> = match params.objective {
+            Objective::Mape => {
+                let given = |at: usize| train.weight.map_or(1.0, |w| w[at]);
+                let sized = |(at, y): (usize, &f32)| given(at) * params.objective.importance(*y);
+                Some(train.y.iter().enumerate().map(sized).collect())
+            }
+            _ => train.weight.map(Cow::Borrowed),
+        };
+        let weights = weights.as_deref();
+        let weight = |at: usize| weights.map_or(1.0, |w| w[at]);
+        // The mean weight of a row's targets, in which missing ones have none.
         let hess = |stage: usize| -> Vec<f32> {
             (0..table.n_rows())
                 .into_par_iter()
                 .map(|r| {
-                    let seen: f32 = train.y[y_at(r, stage)..][..y_dims]
-                        .iter()
-                        .filter(|y| !y.is_nan())
-                        .map(|y| params.objective.importance(*y))
-                        .sum();
-                    weight(r) * seen / y_dims as f32
+                    let at = y_at(r, stage);
+                    let seen = (at..at + y_dims).filter(|&at| !train.y[at].is_nan());
+                    seen.map(weight).sum::<f32>() / y_dims as f32
                 })
                 .collect()
         };
         let hess: Vec<Vec<f32>> = (0..stages).map(hess).collect();
+        // The mean weight of a row over the targets that count at all.
+        let row_weight = |given: &[f32], r: usize, stage: usize| {
+            let at = y_at(r, stage);
+            let seen = (at..at + y_dims).filter(|&at| !train.y[at].is_nan() && given[at] > 0.0);
+            let (sum, n) = seen.fold((0.0, 0), |(sum, n), at| (sum + given[at], n + 1));
+            sum / n as f32
+        };
 
         let classes = params.objective.is_classes();
         let mut pred = self.start(train.x, train.init);
@@ -747,9 +827,10 @@ impl Model {
                 }
                 let rows = sample_rows(&params, train.x, self.horizon, steps, hess, rng);
                 let bag = bag_weights(&params, train.x, self.horizon, rng);
-                let weight = |r: usize| match bag.is_empty() {
-                    true => weight(r),
-                    false => weight(r) * bag[r / steps],
+                // That of target `t` of row `r` for this tree.
+                let weight = |r: usize, t: usize| match bag.is_empty() {
+                    true => weight(y_at(r, stage) + t),
+                    false => weight(y_at(r, stage) + t) * bag[r / steps],
                 };
                 let hess: Cow<[f32]> = match bag.is_empty() {
                     true => Cow::Borrowed(hess),
@@ -782,7 +863,7 @@ impl Model {
                         .into_par_iter()
                         .with_min_len(256)
                         .map(|r| {
-                            let (w, mut out) = (weight(r), [0.0; W]);
+                            let mut out = [0.0; W];
                             let (p, y) = (
                                 &pred[pred_at(r, stage)..][..dims],
                                 &train.y[y_at(r, stage)..][..y_dims],
@@ -790,7 +871,7 @@ impl Model {
                             if classes {
                                 let mut terms = vec![(0.0, 0.0); nq];
                                 for (t, y) in y.iter().enumerate().filter(|(_, y)| !y.is_nan()) {
-                                    let at = t * nq..(t + 1) * nq;
+                                    let (w, at) = (weight(r, t), t * nq..(t + 1) * nq);
                                     params.objective.class_terms(&p[at.clone()], *y, &mut terms);
                                     for ((g, _), axis) in terms.iter().zip(&projection[at]) {
                                         (0..W).for_each(|k| out[k] += w * g * axis[k]);
@@ -800,9 +881,8 @@ impl Model {
                             }
                             for (d, (p, axis)) in p.iter().zip(&projection).enumerate() {
                                 if !y[d / nq].is_nan() {
-                                    let y = y[d / nq];
-                                    let w = w * params.objective.importance(y);
-                                    let g = w * params.objective.gradient(*p, y, d);
+                                    let g = weight(r, d / nq)
+                                        * params.objective.gradient(*p, y[d / nq], d);
                                     (0..W).for_each(|k| out[k] += g * axis[k]);
                                 }
                             }
@@ -836,7 +916,7 @@ impl Model {
                         }
                         let scores = &pred[pred_at(r, stage) + t * nq..][..nq];
                         params.objective.class_terms(scores, y, terms);
-                        let w = weight(r);
+                        let w = weight(r, t);
                         terms.iter_mut().for_each(|t| *t = (-t.0 / t.1, w * t.1));
                     };
                     let mut steps_left = vec![];
@@ -855,8 +935,7 @@ impl Model {
                             return steps_left[r * dims + d];
                         }
                         let y = train.y[y_at(r, stage) + d / nq];
-                        let w = weight(r) * params.objective.importance(y);
-                        (y - pred[pred_at(r, stage) + d], w)
+                        (y - pred[pred_at(r, stage) + d], weight(r, d / nq))
                     };
                     let shrink = |h: f64| {
                         if h > 0.0 {
@@ -923,7 +1002,13 @@ impl Model {
                                         .collect();
                                     let (mut sum, mut total) = (0.0, 0.0);
                                     for &(r, v) in &z {
-                                        let w = weight(r as usize) as f64;
+                                        let r = r as usize;
+                                        let given =
+                                            train.weight.map_or(1.0, |w| row_weight(w, r, stage));
+                                        let w = match bag.is_empty() {
+                                            true => given as f64,
+                                            false => (given * bag[r / steps]) as f64,
+                                        };
                                         sum += w * v as f64;
                                         total += w;
                                     }
@@ -1046,19 +1131,19 @@ impl Model {
             .with_min_len(64)
             .map(|(i, p)| {
                 let y = &d.y[i * y_dims..][..y_dims];
-                let w = d.weight.map_or(1.0, |w| w[i]) as f64;
+                let w = |t: usize| d.weight.map_or(1.0, |w| w[i * y_dims + t]) as f64;
                 if self.params.objective.is_classes() {
-                    let seen = p.chunks(nq).zip(y).filter(|(_, y)| !y.is_nan());
-                    return seen.fold((0.0, 0.0), |(sum, n), (p, y)| {
-                        let (loss, own) = self.params.objective.class_loss(p, *y);
-                        (sum + w * loss, n + w * own)
+                    let seen = p.chunks(nq).enumerate().filter(|(t, _)| !y[*t].is_nan());
+                    return seen.fold((0.0, 0.0), |(sum, n), (t, p)| {
+                        let (loss, own) = self.params.objective.class_loss(p, y[t]);
+                        (sum + w(t) * loss, n + w(t) * own)
                     });
                 }
                 let seen = p.iter().enumerate().filter(|(o, _)| !y[o / nq].is_nan());
                 seen.fold((0.0, 0.0), |(sum, n), (o, p)| {
                     (
-                        sum + w * self.params.objective.loss(*p, y[o / nq], o),
-                        n + w,
+                        sum + w(o / nq) * self.params.objective.loss(*p, y[o / nq], o),
+                        n + w(o / nq),
                     )
                 })
             })
@@ -1176,6 +1261,7 @@ impl Model {
                 .with_min_len(1024)
                 .for_each(|q| q.sort_unstable_by(f32::total_cmp));
         }
+        self.resize(&mut pred, self.n_quantiles(), |v, size| v * size);
         Ok(pred)
     }
 

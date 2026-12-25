@@ -12,7 +12,7 @@ import numpy as np
 
 from . import _budget, _transform
 from ._encode import Encoders
-from ._model import HBoost, _plain, _same_length, _targets, _windows
+from ._model import HBoost, _plain, _same_length, _targets, _weights, _windows
 from ._scale import Scaler
 
 _LEVELS = ("period", "blocks", "steps", "direct")
@@ -31,8 +31,8 @@ class Thief:
     model
         An unfitted ``HBoost`` whose parameters every level uses. The levels above the steps use
         ``strategy="trajectory"`` unless ``levels`` changes it. Baselines, quantiles and monotonic
-        constraints do not survive the split and are refused. ``transform``, ``normalize`` and encodings
-        apply once, before the split.
+        constraints do not survive the split and are refused. ``transform``, ``normalize``, ``missing`` and
+        encodings apply once, before the split.
     blocks
         One label per step of a period; steps with the same label form a block.
     period
@@ -87,13 +87,14 @@ class Thief:
         A period with missing targets only trains the direct model.
         """
         end = None if budget is None else _budget.deadline(budget)
-        models = self._new_models()
-        X, y = _windows(X, "X"), np.asarray(y)
-        X_future = None if X_future is None else _windows(X_future, "X_future")
+        models, missing = self._new_models(), self.model.missing
+        X, y = _windows(X, "X", missing), np.asarray(y)
+        X_future = None if X_future is None else _windows(X_future, "X_future", missing)
         self._encoders = Encoders.fit(self.model, X, X_future)
         if self._encoders is not None:
             X, X_future = self._encoders.apply(X, X_future)
-        squeeze, y = y.ndim == 2, _targets(y)
+        layout, squeeze, y = y.shape, y.ndim == 2, _targets(y, False, missing)
+        weight = _weights(sample_weight, layout, y.shape)
         self._check_shapes(X, y.shape[1])
         history = models["steps"].target_features
         self._history = list(range(y.shape[2]) if history is None else map(int, history))
@@ -115,25 +116,30 @@ class Thief:
             )
 
         def prepare(X, y, X_future=None, weight=None):
-            """Past, weights, and every level's future inputs and targets."""
-            _same_length(X=X, y=y, X_future=X_future, sample_weight=weight)
+            """The past, and every level's weights, future inputs and targets."""
+            _same_length(X=X, y=y, X_future=X_future)
             X, X_future, levels = self._scaled_inputs(X, X_future, horizon)
             if levels is not None:
-                y, weight = (self._scaler.shrink(y, levels), self._scaler.weigh(weight, levels)[0])
+                weight = self._scaler.weigh(weight, y, levels)[0]
+                y = self._scaler.shrink(y, levels)
+            weight = dict.fromkeys(_LEVELS) if weight is None else self._split_weights(weight)
             return (X, weight, self._inputs(X, X_future, horizon, levels), self._split_targets(y))
 
-        X, weight, inputs, targets = prepare(X, y, X_future, sample_weight)
+        X, weight, inputs, targets = prepare(X, y, X_future, weight)
         held_out = None
         if eval_set is not None:
             ex, ey, *rest = eval_set
             if any(a is not None for a in rest[2:]):
                 raise ValueError("Thief does not take an init_score; leave it out of eval_set")
             rest = rest[:2]
-            ex, ey = _windows(ex, "eval X"), _targets(np.asarray(ey))
+            ex, layout = _windows(ex, "eval X", missing), np.shape(ey)
+            ey = _targets(np.asarray(ey), False, missing)
             if ey.shape[1:] != y.shape[1:]:
                 raise ValueError(f"eval y has shape {ey.shape}, expected (N, {y.shape[1]}, {y.shape[2]})")
             if rest and rest[0] is not None:
-                rest[0] = _windows(rest[0], "eval X_future")
+                rest[0] = _windows(rest[0], "eval X_future", missing)
+            if len(rest) > 1:
+                rest[1] = _weights(rest[1], layout, ey.shape)
             if self._encoders is not None:
                 ex, ahead = self._encoders.apply(ex, rest[0] if rest else None)
                 rest = [ahead, *rest[1:]]
@@ -142,15 +148,16 @@ class Thief:
                 ex = _transform.history(transform, ex, self._history)
             held_out = prepare(ex, ey, *rest)
         for k, (level, model) in enumerate(models.items()):
+            model._n_series = y.shape[2]
             on = None
             if held_out is not None:
                 ex, ew, e_inputs, e_targets = held_out
-                on = (ex, e_targets[level], e_inputs[level], ew)
+                on = (ex, e_targets[level], e_inputs[level], ew[level])
             model.fit(
                 X,
                 targets[level],
                 X_future=inputs[level],
-                sample_weight=weight,
+                sample_weight=weight[level],
                 eval_set=on,
                 budget=None if end is None else _budget.share(end, len(models) - k),
             )
@@ -173,10 +180,11 @@ class Thief:
         training, and what ``_restored`` needs to turn them back."""
         if not hasattr(self, "models_"):
             raise ValueError("this Thief is not fitted yet")
-        X = _windows(X, "X")
+        missing = self.model.missing
+        X = _windows(X, "X", missing)
         horizon, n_targets = self._shape
         self._check_shapes(X, horizon)
-        X_future = None if X_future is None else _windows(X_future, "X_future")
+        X_future = None if X_future is None else _windows(X_future, "X_future", missing)
         _same_length(X=X, X_future=X_future)
         if self._encoders is not None:
             X, X_future = self._encoders.apply(X, X_future)
@@ -263,7 +271,7 @@ class Thief:
             if params["monotone"] is not None or params["monotone_future"] is not None:
                 raise ValueError("monotone constraints on the levels do not carry over to their sum")
             whole = {"normalize": "none"} | dict.fromkeys(
-                ("transform", "normalize_future", "categorical", "categorical_future")
+                ("transform", "normalize_future", "categorical", "categorical_future", "missing")
             )
             for k in whole:
                 own = getattr(self.model, k)
@@ -307,6 +315,22 @@ class Thief:
             "blocks": blocks.reshape(*period.shape[:2], -1),
             "steps": steps,
             "direct": y,
+        }
+
+    def _split_weights(self, weight: np.ndarray) -> dict[str, np.ndarray]:
+        """The weights of ``_split_targets``. A weight stands for the inverse of a variance, so that of
+        a mean is the harmonic mean of its parts. Like a missing target, one without weight leaves
+        its period to the direct model."""
+        steps = np.asarray(weight, float).reshape(len(weight), -1, self.period, weight.shape[2])
+        none = (steps == 0).any(axis=2, keepdims=True)
+        noise = 1 / np.where(none, 1, steps)
+        period, blocks = noise.mean(axis=2, keepdims=True), self._members()[1].T @ noise
+        period, blocks, steps = (np.where(none, 0, 1 / a) for a in (period, blocks, noise))
+        return {
+            "period": period[:, :, 0],
+            "blocks": blocks.reshape(*period.shape[:2], -1),
+            "steps": steps.reshape(weight.shape),
+            "direct": weight,
         }
 
     def _scaled_inputs(self, X: np.ndarray, X_future: np.ndarray | None, horizon: int) -> tuple:
