@@ -10,7 +10,7 @@ from typing import Any
 
 import numpy as np
 
-from . import _transform
+from . import _budget, _transform
 from ._encode import Encoders
 from ._model import HBoost, _plain, _same_length, _targets, _windows
 from ._scale import Scaler
@@ -78,11 +78,14 @@ class Thief:
         X_future: np.ndarray | None = None,
         sample_weight: np.ndarray | None = None,
         eval_set: tuple[np.ndarray, ...] | None = None,
+        budget: float | None = None,
     ) -> Thief:
-        """Train every level. The arguments are those of ``HBoost.fit``.
+        """Train every level. The arguments are those of ``HBoost.fit``. The levels share the ``budget``
+        equally, and what one leaves goes to those after it.
 
         A period with missing targets only trains the direct model.
         """
+        end = None if budget is None else _budget.deadline(budget)
         models = self._new_models()
         X, y = _windows(X, "X"), np.asarray(y)
         X_future = None if X_future is None else _windows(X_future, "X_future")
@@ -134,12 +137,19 @@ class Thief:
                 ey = _transform.apply(transform[0], ey, "transform")
                 ex = _transform.history(transform, ex, self._history)
             held_out = prepare(ex, ey, *rest)
-        for level, model in models.items():
+        for k, (level, model) in enumerate(models.items()):
             on = None
             if held_out is not None:
                 ex, ew, e_inputs, e_targets = held_out
                 on = (ex, e_targets[level], e_inputs[level], ew)
-            model.fit(X, targets[level], X_future=inputs[level], sample_weight=weight, eval_set=on)
+            model.fit(
+                X,
+                targets[level],
+                X_future=inputs[level],
+                sample_weight=weight,
+                eval_set=on,
+                budget=None if end is None else _budget.share(end, len(models) - k),
+            )
         self.models_ = models
         self._squeeze = squeeze
         self._shape = y.shape[1:]

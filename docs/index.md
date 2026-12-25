@@ -10,6 +10,10 @@
 
 --8<-- "README.md:time"
 
+## Training for a given time
+
+--8<-- "README.md:budget"
+
 ## Also supported
 
 --8<-- "README.md:more"

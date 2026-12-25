@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict
 from pathlib import Path
@@ -11,7 +12,7 @@ from typing import Any
 
 import numpy as np
 
-from . import _core, _transform
+from . import _budget, _core, _transform
 from ._encode import Categorical, Encoders
 from ._scale import KINDS, Scaler
 from ._windows import compact, purge_gap
@@ -136,6 +137,9 @@ class HBoost:
         Number of boosting rounds kept.
     n_trees_
         Number of trees, which differs from ``n_rounds_`` for ``strategy="causal"``.
+    budget_params_
+        The parameters that ``budget`` led to, None without one. ``set_params(**model.budget_params_)``
+        repeats the training without a budget.
     """
 
     _labels = False  # Whether the targets are classes.
@@ -222,6 +226,7 @@ class HBoost:
         sample_weight: np.ndarray | None = None,
         eval_set: tuple[np.ndarray, ...] | None = None,
         init_score: np.ndarray | None = None,
+        budget: float | None = None,
         verbose: int = 0,
         callback: Callable[[int, float, float | None], Any] | None = None,
     ) -> HBoost:
@@ -236,9 +241,20 @@ class HBoost:
         no constant of its own.
 
         ``eval_set`` is ``(X, y)``, optionally followed by ``X_future``, ``sample_weight`` and
-        ``init_score``, with None for those left out. ``verbose=n`` prints the loss every ``n`` rounds, and
-        ``callback(round, train_loss, eval_loss)`` may raise to abort.
+        ``init_score``, with None for those left out.
+
+        ``budget`` is how many seconds ``fit`` should take, such as 60. A short trial on the data tells how
+        long a round takes. The number of rounds follows from it, and ``learning_rate`` changes so that its
+        product with ``n_estimators`` stays the same. If there is time for few rounds only, ``subsample``
+        shrinks as well, and the patience of early stopping grows as steps get smaller. Training ends sooner
+        through early stopping or after 20 000 rounds, and later if preparing the data and the first few
+        rounds already exceed the budget. The model depends on the speed of the machine;
+        ``budget_params_`` holds the chosen parameters, which give the same model again.
+
+        ``verbose=n`` prints the loss every ``n`` rounds, and ``callback(round, train_loss, eval_loss)`` may
+        raise to abort.
         """
+        end = None if budget is None else _budget.deadline(budget)
         table = np.ndim(X) == 2
         X, y = _samples(X, "X", table), np.asarray(y)
         if table and X_future is not None:
@@ -311,11 +327,26 @@ class HBoost:
             if params["monotone_future"]:
                 params["monotone_future"] += [0] * (2 * X.shape[2])
 
+        train_set, eval_data = _pack(*fitted), None if held_out is None else _pack(*held_out)
+
+        def train_core(changed: dict[str, Any], on_round: Callable[..., bool]) -> _core.Model:
+            shape = (horizon, n_targets)
+            return _core.fit(
+                json.dumps(params | changed), train_set, eval_data, *shape, self._threads(), on_round
+            )
+
+        chosen: dict[str, Any] = {}
+        another = lambda: True  # noqa: E731
+        if end is not None:
+            setup, each = _budget.trial(train_core, end)
+            chosen = _budget.choose(self, end - time.perf_counter() - setup, each)
+            another = _budget.timer(end)
+
         history: dict[str, list[float]] = {"train": []}
         if held_out is not None:
             history["eval"] = []
 
-        def on_round(round: int, train_loss: float, eval_loss: float | None) -> None:
+        def on_round(round: int, train_loss: float, eval_loss: float | None) -> bool:
             train_loss *= units[0]
             history["train"].append(train_loss)
             if eval_loss is not None:
@@ -326,16 +357,12 @@ class HBoost:
                 print(f"[{round}] train {train_loss:.6g}{tail}")
             if callback is not None:
                 callback(round, train_loss, eval_loss)
+            return another()
 
-        self._model = _core.fit(
-            json.dumps(params),
-            _pack(*fitted),
-            None if held_out is None else _pack(*held_out),
-            horizon,
-            n_targets,
-            self._threads(),
-            on_round,
-        )
+        self._model = train_core(chosen, on_round)
+        if chosen:
+            chosen["n_estimators"] = max(len(history["train"]), 1)
+        self.budget_params_ = chosen or None
         self._encoders = encoders
         self._scaler = scaler
         self._squeeze = squeeze

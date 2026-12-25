@@ -108,7 +108,8 @@ impl Owned {
 #[pyclass(frozen, name = "Model")]
 struct PyModel(Model);
 
-/// Train; `on_round(round, train_loss, eval_loss)` runs after each round and may raise to stop.
+/// Train; `on_round(round, train_loss, eval_loss)` runs after each round. It may return `False` to
+/// stop and keep the model so far, or raise to give it up.
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
 fn fit(
@@ -136,10 +137,13 @@ fn fit(
                 &mut |p: Progress| {
                     Python::attach(|py| {
                         let called = py.check_signals().and_then(|()| {
-                            on_round.call1(py, (p.round, p.train_loss, p.eval_loss))
+                            on_round
+                                .call1(py, (p.round, p.train_loss, p.eval_loss))?
+                                .extract::<bool>(py)
                         });
+                        let another = *called.as_ref().unwrap_or(&false);
                         raised = called.err();
-                        raised.is_none() && !stop.load(Ordering::Relaxed)
+                        another && !stop.load(Ordering::Relaxed)
                     })
                 },
             )

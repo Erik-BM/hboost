@@ -319,6 +319,32 @@ The last two columns are shares of all hours. `mu=3` removes a third of the wron
 `mu=10` removes two thirds, mostly by answering 0 more often.
 <!-- --8<-- [end:classes] -->
 
+## Training for a given time
+
+<!-- --8<-- [start:budget] -->
+`budget` is the number of seconds that `fit` should take:
+
+```python
+model = HBoost(strategy="step").fit(X, y, X_future=X_future, budget=60)
+model.budget_params_        # such as {'n_estimators': 1615, 'learning_rate': 0.0097, 'subsample': 1.0}
+```
+
+A short trial on your data, about 5% of the budget, tells how long a round takes. From that follow the number of rounds and
+the learning rate, whose product stays what `n_estimators` and `learning_rate` make it. If that would take a
+learning rate above 0.2, every tree gets fewer windows instead, down to a tenth. With early stopping, its patience grows
+as the learning rate shrinks. All other parameters stay as they are, and training ends when the time is up.
+
+It takes less time if early stopping ends it, or on small data, where it ends after 20 000 rounds. It takes more if preparing the
+data and the first few rounds already exceed the budget. A long budget on small data gives many trees, which makes `predict` and
+saved files slower and larger.
+
+The model depends on how fast the machine is at that moment. To get the same one again, train without a budget:
+`model.set_params(**model.budget_params_).fit(X, y, X_future=X_future)`.
+
+`HBoostClassifier`, `Thief` and `Ensembler` take a `budget` too; the last two divide it among their models. Do not
+pass the `rounds_` of an `Ensembler` trained that way to a new one, since its models had learning rates of their own.
+<!-- --8<-- [end:budget] -->
+
 ## Also supported
 
 <!-- --8<-- [start:more] -->

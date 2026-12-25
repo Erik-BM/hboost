@@ -9,6 +9,7 @@ from typing import Any
 
 import numpy as np
 
+from . import _budget
 from ._model import HBoost, _plain, _same_length, _targets, _windows
 from ._thief import Thief
 from ._transform import Transform
@@ -83,8 +84,13 @@ class Ensembler:
         X_future: np.ndarray | None = None,
         sample_weight: np.ndarray | None = None,
         eval_set: tuple[np.ndarray, ...] | None = None,
+        budget: float | None = None,
     ) -> Ensembler:
-        """Train both models. The arguments are those of ``HBoost.fit``."""
+        """Train both models. The arguments are those of ``HBoost.fit``. All eight models share the
+        ``budget``, which cannot go with ``rounds``: it finds its own, for its own learning rates."""
+        end = None if budget is None else _budget.deadline(budget)
+        if end is not None and self.rounds is not None:
+            raise ValueError("budget finds the number of rounds itself; leave out rounds")
         if self.model._labels:
             raise ValueError("Ensembler averages forecasts, which must be numbers, not classes")
         if self.model.normalize != "none":
@@ -120,7 +126,7 @@ class Ensembler:
             eval_set = (ex, ey, ef, *rest[1:])
 
         models = {}
-        for kind in _KINDS:
+        for k, kind in enumerate(_KINDS):
             params = self.model.get_params() | {"normalize": kind}
             params["normalize_future"] = dict(pairs) | extra
             levels = None
@@ -128,7 +134,12 @@ class Ensembler:
                 params["early_stopping_rounds"] = 0
                 levels = {level: {"n_estimators": n} for level, n in self.rounds[kind].items()}
             models[kind] = Thief(HBoost(**params), self.blocks, period=self.period, levels=levels).fit(
-                X, y, X_future=X_future, sample_weight=weight, eval_set=eval_set
+                X,
+                y,
+                X_future=X_future,
+                sample_weight=weight,
+                eval_set=eval_set,
+                budget=None if end is None else _budget.share(end, len(_KINDS) - k),
             )
         self.models_ = models
         self._squeeze = y.ndim == 2
