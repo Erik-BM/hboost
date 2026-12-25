@@ -94,6 +94,7 @@ fn every_loss_falls_and_beats_the_class_shares() {
         ClassLoss::LogLoss,
         ClassLoss::Focal(2.0),
         ClassLoss::OppositePenalty(3.0),
+        ClassLoss::WrongSide(3.0),
     ] {
         for strategy in [Strategy::Trajectory, Strategy::Step, Strategy::Causal] {
             let (horizon, n) = (3, N / 3);
@@ -162,6 +163,75 @@ fn the_opposite_penalty_moves_doubt_to_the_middle() {
 }
 
 #[test]
+fn the_wrong_side_loss_reaches_its_minimum() {
+    // Two groups of windows, which hold every class in these numbers.
+    let groups = [[42, 16, 42], [10, 30, 60]];
+    let mut rows = vec![];
+    for (g, counts) in groups.iter().enumerate() {
+        for (c, &n) in counts.iter().enumerate() {
+            rows.extend(vec![(g as f32, c as f32); n]);
+        }
+    }
+    let y: Vec<f32> = rows.iter().map(|r| r.1).collect();
+    let x = Windows::new(rows.iter().map(|r| r.0).collect(), 1, 200, 1, 1).unwrap();
+    for mu in [1.0f32, 5.0, 50.0] {
+        let p = Params {
+            n_estimators: 400,
+            lambda_l2: 0.0,
+            ..even(ClassLoss::WrongSide(mu))
+        };
+        let p = train(&p, &x, &y).unwrap().predict(&x, None).unwrap();
+        for (g, counts) in groups.iter().enumerate() {
+            let [down, flat, up] = counts.map(|n| n as f64);
+            let loss = |d: f64, u: f64| {
+                let wrong = mu as f64 * (down * (1.0 - u).ln() + up * (1.0 - d).ln());
+                -(down * d.ln() + flat * (1.0 - d - u).ln() + up * u.ln() + wrong)
+            };
+            let grid = || (1..1000).map(|i| i as f64 / 1000.0);
+            let pairs = grid().flat_map(|d| grid().map(move |u| (d, u)));
+            let best = pairs
+                .filter(|(d, u)| d + u < 0.9995)
+                .min_by(|a, b| loss(a.0, a.1).total_cmp(&loss(b.0, b.1)))
+                .unwrap();
+            let got = &p[g * 300..][..3];
+            for (got, want) in [(got[0], best.0), (got[2], best.1)] {
+                assert!((got as f64 - want).abs() < 3e-3, "{mu} {g}: {got} {want}");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_wrong_side_loss_survives_a_forecast_that_is_sure_and_wrong() {
+    let (x, y, _) = data(|a| [a, 0.0, 1.0 - a]);
+    // Scores that start as far as possible on the wrong side.
+    let init: Vec<f32> = (y.iter())
+        .flat_map(|&y| [200.0 * (y - 1.0), 0.0, -200.0 * (y - 1.0)])
+        .collect();
+    let d = FitData {
+        x: &x,
+        future: None,
+        y: &y,
+        weight: None,
+        init: Some(&init),
+        horizon: 1,
+        n_targets: 1,
+    };
+    let p = Params {
+        n_estimators: 20,
+        ..even(ClassLoss::WrongSide(20.0))
+    };
+    let mut seen = vec![];
+    let m = fit(&p, &d, None, &mut |r| {
+        seen.push(r.train_loss);
+        true
+    });
+    let p = m.unwrap().predict_from(&x, None, Some(&init)).unwrap();
+    assert!(p.iter().all(|p| p.is_finite()));
+    assert!(seen.iter().all(|l| l.is_finite()), "{seen:?}");
+}
+
+#[test]
 fn a_penalty_of_zero_leaves_the_log_loss() {
     let (x, y, _) = data(|a| [a, 0.0, 1.0 - a]);
     let run = |loss| {
@@ -174,6 +244,7 @@ fn a_penalty_of_zero_leaves_the_log_loss() {
         run(ClassLoss::OppositePenalty(0.0)),
         run(ClassLoss::LogLoss)
     );
+    assert_eq!(run(ClassLoss::WrongSide(0.0)), run(ClassLoss::LogLoss));
     let focal = run(ClassLoss::Focal(0.0));
     for (a, b) in focal.iter().zip(run(ClassLoss::LogLoss)) {
         assert!((a - b).abs() < 1e-4);
@@ -205,6 +276,8 @@ fn settings_and_labels_that_do_not_fit_are_rejected() {
     assert!(error(&params(ClassLoss::LogLoss, vec![]), &y).contains("one class"));
     assert!(error(&params(ClassLoss::OppositePenalty(1.0), vec![1.0; 4]), &y).contains("three"));
     assert!(error(&even(ClassLoss::OppositePenalty(-1.0)), &y).contains("mu"));
+    assert!(error(&params(ClassLoss::WrongSide(1.0), vec![1.0; 4]), &y).contains("three"));
+    assert!(error(&even(ClassLoss::WrongSide(-1.0)), &y).contains("mu"));
     assert!(error(&even(ClassLoss::Focal(f32::NAN)), &y).contains("gamma"));
     let monotone = Params {
         monotone: vec![1, 0],

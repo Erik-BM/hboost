@@ -45,14 +45,24 @@ impl Objective {
                     None,
                 )
             }
-            ClassLoss::OppositePenalty(mu) => (1.0, (y != 1).then(|| (mu, 2 - y))),
+            ClassLoss::OppositePenalty(mu) | ClassLoss::WrongSide(mu) => {
+                (1.0, (y != 1).then(|| (mu, 2 - y)))
+            }
+        };
+        // How fast the penalty on the wrong side grows with the score of class `c`.
+        let push = |c: usize, wrong: usize| match loss {
+            ClassLoss::WrongSide(_) if c == wrong => p(wrong),
+            ClassLoss::WrongSide(_) => {
+                -p(wrong) * (scores[c] - normaliser(&[scores[1], scores[y]])).exp()
+            }
+            _ => p(wrong) * (f32::from(c == wrong) - p(c)),
         };
         for (c, out) in out.iter_mut().enumerate() {
             let own = p(c);
             let mut g = pull * (own - f32::from(c == y));
             let mut h = pull * own * (1.0 - own);
             if let Some((mu, wrong)) = extra {
-                g += mu * p(wrong) * (f32::from(c == wrong) - own);
+                g += mu * push(c, wrong);
                 h *= 1.0 + mu;
             }
             *out = (weight * g, weight * h.max(1e-6));
@@ -69,9 +79,13 @@ impl Objective {
         let value = match *loss {
             ClassLoss::LogLoss => -ln,
             ClassLoss::Focal(gamma) => -(1.0 - ln.exp()).max(0.0).powf(gamma as f64) * ln,
-            ClassLoss::OppositePenalty(_) if y == 1 => -ln,
+            ClassLoss::OppositePenalty(_) | ClassLoss::WrongSide(_) if y == 1 => -ln,
             ClassLoss::OppositePenalty(mu) => {
                 mu as f64 * ((scores[2 - y] - total) as f64).exp() - ln
+            }
+            ClassLoss::WrongSide(mu) => {
+                let right = normaliser(&[scores[1], scores[y]]);
+                -(mu as f64) * (right - total) as f64 - ln
             }
         };
         let weight = weights[y] as f64;
@@ -87,7 +101,7 @@ impl Objective {
         }
     }
 
-    /// What the error at a target counts, next to the weight of its window.
+    /// What the error at a target counts, next to its weight.
     pub(crate) fn importance(&self, y: f32) -> f32 {
         match self {
             Objective::Mape => 1.0 / y.abs().max(1.0),
@@ -258,10 +272,11 @@ mod tests {
             ClassLoss::Focal(2.0),
             ClassLoss::Focal(0.5),
             ClassLoss::OppositePenalty(2.5),
+            ClassLoss::WrongSide(2.5),
         ] {
             let weights = vec![0.5, 1.0, 2.0];
             let objective = Objective::Classes { loss, weights };
-            for scores in [[0.3, -0.5, 0.9], [2.0, 0.0, -1.0]] {
+            for scores in [[0.3, -0.5, 0.9], [2.0, 0.0, -1.0], [6.0, 0.5, -1.0]] {
                 for y in 0..3 {
                     let mut terms = [(0.0, 0.0); 3];
                     objective.class_terms(&scores, y as f32, &mut terms);

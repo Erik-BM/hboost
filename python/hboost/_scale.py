@@ -125,12 +125,12 @@ class Scaler:
         return (forecast * scale + center).astype(np.float32)
 
     def weigh(
-        self, weight: np.ndarray | None, levels: tuple[np.ndarray, np.ndarray]
+        self, weight: np.ndarray | None, y: np.ndarray, levels: tuple[np.ndarray, np.ndarray]
     ) -> tuple[np.ndarray, float]:
-        """Window weights that turn the scaled loss into the original one, and the factor between
-        the two averages. Targets of one window share a weight, the average of their own."""
-        own = (levels[1][:, self.targets] ** self.power).mean(axis=1)
-        given = np.ones(len(own)) if weight is None else np.asarray(weight, float)
+        """Weights of the ``(N, T, K)`` targets ``y`` that turn the scaled loss into the original one,
+        and the factor between the two averages."""
+        own = levels[1][:, None, self.targets] ** self.power
+        given = np.where(np.isnan(y), 0, 1.0 if weight is None else weight)
         total = given.sum()
         return given * own / own.mean(), float((given * own).sum() / total) if total else 1.0
 

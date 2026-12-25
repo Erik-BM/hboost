@@ -43,6 +43,10 @@ pub enum ClassLoss {
     /// Down, flat and up. `-ln p`, plus `mu` times the probability of the opposite direction.
     #[serde(rename = "opposite_penalty")]
     OppositePenalty(f32),
+    /// The same with `-mu ln(1 - q)` for the probability `q` of the opposite direction, which grows
+    /// without limit as the forecast gets surer of it.
+    #[serde(rename = "wrong_side")]
+    WrongSide(f32),
 }
 
 /// How a tree takes shape.
@@ -125,6 +129,10 @@ pub struct Params {
     pub baseline: Baseline,
     /// Input feature that carries the history of each target; needed by `baseline`.
     pub target_features: Vec<usize>,
+    /// Divide targets by their typical size, so that all count the same. Every `balance`-th target
+    /// belongs to the same series and shares one size; 0 leaves the targets alone.
+    #[serde(default)]
+    pub balance: usize,
     /// 0 disables early stopping.
     pub early_stopping_rounds: usize,
     pub seed: u64,
@@ -164,6 +172,7 @@ impl Default for Params {
             monotone_future: vec![],
             baseline: Baseline::None,
             target_features: vec![],
+            balance: 0,
             early_stopping_rounds: 0,
             seed: 0,
         }
@@ -306,10 +315,10 @@ impl Params {
                         *gamma >= 0.0 && gamma.is_finite(),
                         "gamma must be non-negative"
                     ),
-                    ClassLoss::OppositePenalty(mu) => {
+                    ClassLoss::OppositePenalty(mu) | ClassLoss::WrongSide(mu) => {
                         ensure!(
                             weights.len() == 3,
-                            "the opposite_penalty loss needs three classes: down, flat and up"
+                            "a penalty on the opposite direction needs three classes: down, flat and up"
                         );
                         ensure!(*mu >= 0.0 && mu.is_finite(), "mu must be non-negative");
                     }
@@ -340,6 +349,17 @@ impl Params {
                 self.target_features.iter().all(|&f| f < d.x.n_features),
                 "target_features must be below the feature count {}",
                 d.x.n_features
+            );
+        }
+        if self.balance > 0 {
+            ensure!(
+                k.is_multiple_of(self.balance),
+                "{k} targets cannot belong to {} series",
+                self.balance
+            );
+            ensure!(
+                !matches!(self.objective, Objective::Mape | Objective::Classes { .. }),
+                "balancing needs a loss that depends on the size of the target, unlike mape"
             );
         }
         let n_future = d.future.map_or(0, |f| f.n_features);
@@ -381,7 +401,12 @@ impl Params {
             "targets must not contain infinities"
         );
         if let Some(w) = d.weight {
-            ensure!(w.len() == d.x.n_samples, "expected one weight per window");
+            ensure!(
+                w.len() == d.y.len(),
+                "expected {} weights, got {}",
+                d.y.len(),
+                w.len()
+            );
             ensure!(
                 w.iter().all(|w| *w >= 0.0 && w.is_finite()),
                 "weights must be non-negative"

@@ -10,7 +10,7 @@ from typing import Any
 import numpy as np
 
 from . import _budget
-from ._model import HBoost, _plain, _same_length, _targets, _windows
+from ._model import HBoost, _plain, _same_length, _targets, _weights, _windows
 from ._thief import Thief
 from ._transform import Transform
 
@@ -95,12 +95,16 @@ class Ensembler:
             raise ValueError("Ensembler averages forecasts, which must be numbers, not classes")
         if self.model.normalize != "none":
             raise ValueError("Ensembler normalises by the mean and by the median; leave normalize at 'none'")
-        X, y = _windows(X, "X"), np.asarray(y)
-        X_future = None if X_future is None else _windows(X_future, "X_future")
-        weight = None if sample_weight is None else np.asarray(sample_weight)
-        _same_length(X=X, y=y, X_future=X_future, sample_weight=weight)
+        missing = self.model.missing
+        X, y = _windows(X, "X", missing), np.asarray(y)
+        X_future = None if X_future is None else _windows(X_future, "X_future", missing)
+        full = _targets(y, False, missing)
+        weight = _weights(sample_weight, y.shape, full.shape)
+        weight = None if weight is None else weight.reshape(y.shape)
+        y = full.reshape(y.shape)
+        _same_length(X=X, y=y, X_future=X_future)
         # Rather now than after training eight models.
-        self._combined(np.random.default_rng(0).normal(size=(4, 2, *_targets(y).shape[1:])))
+        self._combined(np.random.default_rng(0).normal(size=(4, 2, *full.shape[1:])))
         if self.rounds is None and eval_set is None and self.model.early_stopping_rounds:
             # Here, since the windows no longer reveal their spacing once they are extended.
             train, held = self.model._ordered_holdout(X, y.shape[1])
@@ -116,7 +120,7 @@ class Ensembler:
         self._sizes = [X.shape[2], n_future]
         weights = None
         if len(pairs) > 1:
-            weights = _fit_combination(X_future[:, :, [f for f, _ in pairs]], _targets(y), weight)
+            weights = _fit_combination(X_future[:, :, [f for f, _ in pairs]], y, weight)
         self.weights_ = weights
         extra = {} if weights is None else {n_future + k: X.shape[2] + k for k in range(len(weights))}
         X, X_future = self._extended(X, X_future)
@@ -213,8 +217,9 @@ class Ensembler:
 
     def _extended(self, X: np.ndarray, X_future: np.ndarray | None) -> tuple[Any, Any]:
         """Both inputs, followed by the combination of the known series for every target."""
-        X = _windows(X, "X")
-        X_future = None if X_future is None else _windows(X_future, "X_future")
+        missing = self.model.missing
+        X = _windows(X, "X", missing)
+        X_future = None if X_future is None else _windows(X_future, "X_future", missing)
         sizes = [X.shape[2], 0 if X_future is None else X_future.shape[2]]
         if sizes != self._sizes:
             raise ValueError(f"X and X_future have {sizes} features, expected {self._sizes}")
@@ -227,16 +232,16 @@ class Ensembler:
 
 def _fit_combination(known: np.ndarray, y: np.ndarray, weight: np.ndarray | None) -> np.ndarray:
     """Least-squares weights of the known series for each target, skipping missing values."""
-    n, horizon, n_known = known.shape
+    n_known = known.shape[2]
     known = np.asarray(known, float).reshape(-1, n_known)
     y = np.asarray(y, float).reshape(len(known), -1)
-    weight = np.repeat(np.ones(n) if weight is None else np.asarray(weight, float), horizon)
+    weight = np.ones(y.shape) if weight is None else weight.reshape(y.shape)
     out = np.zeros((y.shape[1], n_known))
     for k, target in enumerate(y.T):
-        rows = (weight > 0) & ~np.isnan(target) & ~np.isnan(known).any(axis=1)
+        rows = (weight[:, k] > 0) & ~np.isnan(target) & ~np.isnan(known).any(axis=1)
         if not rows.any():
             continue
-        a, b, w = known[rows], target[rows], weight[rows]
+        a, b, w = known[rows], target[rows], weight[rows, k]
         a, b = a - np.average(a, axis=0, weights=w), b - np.average(b, weights=w)
         size = a.std(axis=0)
         size[size == 0] = 1

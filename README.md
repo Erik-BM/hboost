@@ -150,6 +150,32 @@ Quantiles, baselines and monotonic constraints do not carry over from the levels
 `Thief` refuses them.
 <!-- --8<-- [end:thief] -->
 
+### Missing values
+
+<!-- --8<-- [start:missing] -->
+NaN counts as missing in `X`, `X_future` and `y`, and so do infinite values and the number -99999. `missing=-1` names
+another number and `missing=None` none at all. Every split learns which side missing inputs go to, and missing
+targets are ignored.
+<!-- --8<-- [end:missing] -->
+
+### Weights
+
+<!-- --8<-- [start:weights] -->
+`sample_weight` is laid out like `y`, with one weight per window, step and target. A weight of 0 is the same as a missing
+target. An array of shape `(N,)` holds one weight per window, which counts for all of its targets. The weights of an
+`eval_set` work the same way.
+<!-- --8<-- [end:weights] -->
+
+### Targets of different size
+
+<!-- --8<-- [start:balance] -->
+Targets share the splits of a tree, so one in large units decides them, above all with the L2 loss.
+`balance_targets=True` divides every target by its typical distance from the forecast that training starts from.
+All then count the same, whatever their units, and forecasts come back in the original ones. The reported losses, and
+`huber_delta`, are then those of a target of average size. `Thief` and `Ensembler` balance the targets of every level.
+MAPE needs no balance and refuses it.
+<!-- --8<-- [end:balance] -->
+
 ### Transforming the target
 
 <!-- --8<-- [start:transform] -->
@@ -296,8 +322,10 @@ model.predict_proba(w.X[-30:], X_future=w.X_future[-30:])    # (30, 24, 1, 3), i
 | `"log_loss"` | `-ln p`, for two or more classes |
 | `"focal"` | `-(1 - p)^gamma ln p`, which cares less about windows that are already right |
 | `"opposite_penalty"` | `-ln p + mu * p_opposite` for the labels -1, 0 and 1. The last term only counts when the truth is -1 or 1 |
+| `"wrong_side"` | `-ln p - mu * ln(1 - p_opposite)` for the same labels, which keeps rising as the forecast gets surer of the wrong direction |
 
-With `"opposite_penalty"`, calling a rise a fall costs up to `mu` more than calling it flat. The probabilities then lean towards 0 on
+With `"opposite_penalty"`, calling a rise a fall costs up to `mu` more than calling it flat; with `"wrong_side"` there is no
+limit. The probabilities then lean towards 0 on
 purpose, so do not read them as frequencies. `class_weight` takes weights per label or `"balanced"`. `Thief` and
 `Ensembler` add up forecasts and do not take classes.
 
@@ -318,6 +346,25 @@ training hours count as flat), scored on the tuning year and averaged over the m
 The last two columns are shares of all hours. `mu=3` removes a third of the wrong directions at no cost in accuracy;
 `mu=10` removes two thirds, mostly by answering 0 more often.
 <!-- --8<-- [end:classes] -->
+
+### Passing a threshold
+
+<!-- --8<-- [start:exceedance] -->
+`HBoostExceedance` forecasts how likely the target is to pass each of several thresholds. `y` holds numbers:
+
+```python
+from hboost import HBoostExceedance
+
+model = HBoostExceedance([-100, -50, 50, 100], strategy="step", seasonal_lags=[24, 168])
+model.fit(w.X[:-30], w.y[:-30], X_future=w.X_future[:-30])
+p = model.predict(w.X[-30:], X_future=w.X_future[-30:])       # (30, 24, 1, 4): P(y <= -100) ... P(y >= 100)
+p[..., 1] + p[..., 2]                                         # P(|y| >= 50)
+model.predict(w.X[-30:], X_future=w.X_future[-30:], conditional=True)    # P(y >= 50 | y > 0) and so on
+```
+
+One model learns all intervals between the thresholds, so a threshold further from zero is never more likely to be passed
+than a nearer one on the same side. It takes the parameters of `HBoostClassifier` except those about classes and their loss.
+<!-- --8<-- [end:exceedance] -->
 
 ## Training for a given time
 
@@ -341,7 +388,7 @@ saved files slower and larger.
 The model depends on how fast the machine is at that moment. To get the same one again, train without a budget:
 `model.set_params(**model.budget_params_).fit(X, y, X_future=X_future)`.
 
-`HBoostClassifier`, `Thief` and `Ensembler` take a `budget` too; the last two divide it among their models. Do not
+The other models take a `budget` too; `Thief` and `Ensembler` divide it among their models. Do not
 pass the `rounds_` of an `Ensembler` trained that way to a new one, since its models had learning rates of their own.
 <!-- --8<-- [end:budget] -->
 
@@ -349,7 +396,7 @@ pass the `rounds_` of an `Ensembler` trained that way to a new one, since its mo
 
 <!-- --8<-- [start:more] -->
 L2, L1, Huber, MAPE and multi-quantile losses (`objective="quantile", quantiles=[0.1, 0.5, 0.9]`, sorted
-so they never cross), NaN in inputs and targets, sample weights, callbacks, `n_jobs` to limit the threads,
+so they never cross), missing inputs and targets, weights for every target, callbacks, `n_jobs` to limit the threads,
 `save`/`load` as JSON, and pickling. `feature_importances_` has one number per input feature and
 `feature_importances()` one per lag. MAPE divides by the size of the target, or by 1 for smaller ones, so
 targets should be well above 1.
