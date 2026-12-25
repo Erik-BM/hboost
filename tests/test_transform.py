@@ -71,29 +71,33 @@ def test_only_the_history_of_the_target_is_transformed():
 
     X = w.X[:, :, ::-1]  # The price is now the second feature.
     small(transform=(spy, sexp), target_features=[1]).fit(X, w.y)
-    assert not any(np.isin(X[:20, :, 0], a).any() for a in seen)
+    assert not any(np.isin(X[:20, :, 0].astype(np.float32), a.astype(np.float32)).any() for a in seen)
     assert any(np.isin(X[:20, :, 1].astype(np.float32), a.astype(np.float32)).all() for a in seen)
     # Without history in X there is nothing else to transform.
     small(transform=(np.log, np.exp), target_features=[]).fit(-np.abs(w.X), np.abs(w.y) + 1)
 
 
 def test_overlapping_windows_are_still_stored_once_and_held_out_in_order():
-    w = windows(stride=1, days=60)
+    w = windows(stride=6, days=60)
     model = small(transform=SLOG, early_stopping_rounds=5)
-    assert compact(model._forward(w.X))[4] == 1
+    assert compact(model._forward(w.X))[4] == 6
     model.fit(w.X, w.y, X_future=w.X_future)
-    assert model.n_train_ == len(w.X) - model.n_validation_ - 23
+    # Copies hide their spacing, which would drop 23 windows.
+    assert model.n_train_ == len(w.X) - model.n_validation_ - 3
 
 
 def test_gaps_stay_gaps_and_quantiles_stay_in_order():
     w = windows()
     X, y = w.X.copy(), w.y.copy()
-    X[3, :5], y[4, :5] = np.nan, np.nan
-    model = small(transform=SLOG, objective="quantile", quantiles=[0.1, 0.5, 0.9]).fit(
-        X, y, X_future=w.X_future
-    )
-    pred = model.predict(X, X_future=w.X_future)
-    assert np.isfinite(pred).all() and (np.diff(pred, axis=-1) >= 0).all()
+    rng = np.random.default_rng(0)
+    X[rng.random(X.shape) < 0.2], y[rng.random(y.shape) < 0.2] = np.nan, np.nan
+    made = X.copy()
+    made[:, :, 0] = slog(X[:, :, 0])
+    quantiles = dict(objective="quantile", quantiles=[0.1, 0.5, 0.9])
+    pred = small(transform=SLOG, **quantiles).fit(X, y, X_future=w.X_future).predict(X, X_future=w.X_future)
+    want = small(**quantiles).fit(made, slog(y), X_future=w.X_future).predict(made, X_future=w.X_future)
+    np.testing.assert_allclose(pred, sexp(want), rtol=1e-3, atol=1e-3)
+    assert (np.diff(pred, axis=-1) >= 0).all()
 
 
 def test_thief_transforms_once_and_ensembler_passes_it_on():

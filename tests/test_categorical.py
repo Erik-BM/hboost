@@ -78,11 +78,12 @@ def test_other_features_keep_their_numbers():
     swap = X[:, :, ::-1]
     model = small(
         categorical={0: "onehot"}, categorical_future={1: "fourier"}, target_features=[1],
-        normalize="mean", normalize_future={0: 1}, monotone_future={0: 1},
+        normalize="mean", normalize_future={0: 1}, monotone_future={0: -1},
     ).fit(swap, y, X_future=F)  # fmt: skip
     up = F.copy()
     up[:, :, 0] += 1
-    assert (model.predict(swap, X_future=up) >= model.predict(swap, X_future=F) - 1e-4).all()
+    # The target rises with this input, so only the constraint keeps the forecast from rising.
+    assert (model.predict(swap, X_future=up) <= model.predict(swap, X_future=F) + 1e-4).all()
     found = model.feature_importances()
     past = [f for f in found if f["kind"] == "past"]
     assert {f["feature"] for f in found if "feature" in f} <= {0, 1}
@@ -102,12 +103,13 @@ def test_encoded_columns_are_not_normalised():
 
 def test_overlapping_windows_stay_shared():
     series = np.column_stack([np.arange(500.0), np.arange(500) // 24 % 7])
-    w = make_windows(series, 48, 24, targets=[0], future=series[:, 1:])
+    w = make_windows(series, 48, 24, stride=6, targets=[0], future=series[:, 1:])
     model = HBoost(categorical=[1], categorical_future=[0], fourier_dim=4)
     X, F = Encoders.fit(model, w.X, w.X_future).apply(w.X, w.X_future)
-    assert compact(X)[4] == compact(F)[4] == 1 and X.shape[2] == 5
+    assert compact(X)[4] == compact(F)[4] == 6 and X.shape[2] == 5
     model = small(categorical=[1], early_stopping_rounds=5).fit(w.X, w.y)
-    assert model.n_train_ == len(w.X) - model.n_validation_ - 23
+    # Copies hide their spacing, which would drop 23 windows.
+    assert model.n_train_ == len(w.X) - model.n_validation_ - 3
 
 
 @pytest.mark.parametrize("wrap", [lambda m: m, lambda m: Thief(m, PEAK), lambda m: Ensembler(m, PEAK)])

@@ -86,10 +86,12 @@ def test_balanced_weights_raise_the_rare_class():
 
 
 def test_normalising_scales_the_inputs_only():
-    X, y, F = moves()
-    level = np.random.default_rng(3).normal(0, 1000, size=(len(X), 1, 2))
-    model = small(normalize="mean").fit(X + level, y, X_future=F)
-    assert (model.predict(X + level, X_future=F) == y).mean() > 0.8
+    rng = np.random.default_rng(3)
+    X = rng.normal(size=(1500, 10, 1)) + rng.normal(0, 1000, size=(1500, 1, 1))
+    # Only the level of its window tells whether the last value is high.
+    y = np.where(X[:, -1] > X.mean(axis=1), "high", "low")
+    model = small(normalize="mean").fit(X[:1000], y[:1000])
+    assert (model.predict(X[1000:]) == y[1000:]).mean() > 0.9
 
 
 @pytest.mark.parametrize(

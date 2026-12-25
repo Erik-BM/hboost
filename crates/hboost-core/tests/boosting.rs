@@ -473,14 +473,17 @@ fn seasonal_and_mean_baselines_use_the_window() {
             target_features: vec![0],
             ..one_tree()
         };
-        // Zero targets make the bias cancel the baseline, so add it back with a shifted window.
+        // With zero targets, the constant cancels the baseline of the training window.
         let y = [0.0; 4];
         let m = fit(&p, &data(&x, &y, 4), None, &mut quiet()).unwrap();
-        let up = Windows::new(vec![11., 12., 13., 14., f32::NAN, 16.], 1, 1, 6, 6).unwrap();
-        m.predict(&up, None).unwrap()
+        let other = Windows::new(vec![11., 12., 13., 24., f32::NAN, 16.], 1, 1, 6, 6).unwrap();
+        m.predict(&other, None).unwrap()
     };
-    assert_close(&base(Baseline::Mean), &[10.0; 4], 1e-4);
-    assert_close(&base(Baseline::Seasonal(3)), &[10.0; 4], 1e-4);
+    // The means are 15.2 and 3.2.
+    assert_close(&base(Baseline::Mean), &[12.0; 4], 1e-4);
+    // 24, 12 (a season earlier, for the gap) and 16, minus 4, 2 and 6.
+    let seasonal = [20.0, 10.0, 10.0, 20.0];
+    assert_close(&base(Baseline::Seasonal(3)), &seasonal, 1e-4);
 }
 
 #[test]
@@ -516,10 +519,7 @@ fn early_stopping_keeps_only_the_best_rounds() {
         .sum::<f64>()
         / n as f64;
     let best = losses.iter().cloned().fold(f64::INFINITY, f64::min);
-    assert!(
-        (mse - best).abs() < 1e-6 || m.n_trees() == 0,
-        "{mse} vs {best}"
-    );
+    assert!((mse - best).abs() < 1e-6, "{mse} vs {best}");
     assert!(m.n_trees() <= losses.len() - 5);
 }
 

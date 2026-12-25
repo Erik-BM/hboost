@@ -413,6 +413,36 @@ fn training_continues_from_the_forecast_of_every_row() {
 }
 
 #[test]
+fn classes_learn_on_top_of_the_starting_scores() {
+    let n = 200;
+    let a: Vec<f32> = (0..n).map(|i| (i % 2) as f32).collect();
+    let x = table(&a, 1);
+    // A quarter of the rows are of class 1, more often where the feature is 1.
+    let y: Vec<f32> = (0..n)
+        .map(|i| f32::from(i % 8 == 1 || i % 8 == 3))
+        .collect();
+    let p = Params {
+        objective: Objective::Classes {
+            loss: ClassLoss::LogLoss,
+            weights: vec![1.0; 2],
+        },
+        ..one_tree()
+    };
+    let plain = train(&p, &data(&x, &y)).predict(&x, None).unwrap();
+    assert!((plain[1] - plain[3]).abs() > 0.1, "the tree must split");
+    // Without scores, a model starts from the logarithms of the shares.
+    let init = [0.75f32.ln(), 0.25f32.ln()].repeat(n);
+    let d = FitData {
+        init: Some(&init),
+        ..data(&x, &y)
+    };
+    let f = train(&p, &d).predict_from(&x, None, Some(&init)).unwrap();
+    for (f, want) in f.iter().zip(&plain) {
+        assert!((f - want).abs() < 1e-5, "{f} vs {want}");
+    }
+}
+
+#[test]
 fn classes_start_from_the_scores_of_every_row() {
     let n = 200;
     let x = table(&vec![0.0; n], 1);
