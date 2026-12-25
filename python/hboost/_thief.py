@@ -29,9 +29,10 @@ class Thief:
     Parameters
     ----------
     model
-        An unfitted ``HBoost`` whose parameters every level uses. The levels above the steps always use
-        ``strategy="trajectory"``. Baselines, quantiles and monotonic constraints do not survive the split
-        and are refused. ``transform``, ``normalize`` and encodings apply once, before the split.
+        An unfitted ``HBoost`` whose parameters every level uses. The levels above the steps use
+        ``strategy="trajectory"`` unless ``levels`` changes it. Baselines, quantiles and monotonic
+        constraints do not survive the split and are refused. ``transform``, ``normalize`` and encodings
+        apply once, before the split.
     blocks
         One label per step of a period; steps with the same label form a block.
     period

@@ -12,7 +12,7 @@ dependencies = ["numpy>=1.24"]
 
 [dependency-groups]
 dev = ["pytest"]
-bench = ["catboost", "lightgbm", "xgboost", "pandas", "scikit-learn"]
+bench = ["catboost", "lightgbm", "xgboost", "pandas"]
 
 [tool.maturin]
 python-source = "python"

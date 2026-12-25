@@ -193,7 +193,7 @@ mean and standard deviation, `"median"` the median and interquartile range, whic
 instance a load forecast on that of the load; others stay as they are. The loss is still measured in the
 original units. `Thief` normalises once, before it splits the day.
 
-It does not work with the Huber loss or with `monotone` (`monotone_future` is fine), and overlapping
+It does not work with the Huber and MAPE losses or with `monotone` (`monotone_future` is fine), and overlapping
 windows are no longer stored once, so many of them need more memory.
 <!-- --8<-- [end:normalize] -->
 
@@ -409,7 +409,7 @@ of two to four runs, taken in turn on a 10-core machine.
 
 With its default linear leaves, a single hBoost model trains fastest in every setup, by a wide margin with
 one row per day. With one row per (day, hour) it predicts more slowly than CatBoost and XGBoost. `Thief` trains
-four models, which takes about four times as long, and `Ensembler` eight.
+four models, which takes about four times as long, and `Ensembler` eight, which takes about ten times as long.
 
 Price spikes and lows are the 5% of hours furthest above and below the previous week's median price.
 With one row per (day, hour), average of the five markets:
@@ -429,16 +429,18 @@ An hour is caught when it is also among the model's own 5% most extreme forecast
 to the naive forecast. Without normalising, L2 is better on spikes. Every model forecasts spikes too low
 and lows too high.
 
-Data from the other four markets does not improve the German forecast. The table shows the mean
-absolute error in euros per MWh for 2016, the last year all five datasets share:
+Data from the other four markets hardly helps the German forecast. With the L2 loss, yesterday's prices
+lower the error of three of the four models by 3 to 7%. With L1, which is more accurate here, they change
+little. More data than that raises most errors, and the lowest one of all needs Germany only. The table
+shows the mean absolute error in euros per MWh for 2016, the last year all five datasets share:
 
 | Model | Loss | Germany only | + yesterday's prices | + past week's prices | + their other series |
 |---|---|---|---|---|---|
-| hBoost `step` | L1 | **3.45** | 3.47 | 3.69 | 3.85 |
+| hBoost `step`, linear leaves | L1 | **3.45** | 3.47 | 3.69 | 3.85 |
 | CatBoost | L1 | **3.61** | 3.62 | 3.71 | 3.90 |
 | XGBoost | L1 | 3.54 | **3.49** | 3.76 | 3.87 |
 | LightGBM | L1 | **3.56** | 3.60 | 3.73 | 3.98 |
-| hBoost `step` | L2 | 3.80 | **3.67** | 3.78 | 4.18 |
+| hBoost `step`, linear leaves | L2 | 3.80 | **3.67** | 3.78 | 4.18 |
 | CatBoost | L2 | 4.28 | **3.97** | 4.05 | 4.15 |
 | XGBoost | L2 | 3.80 | **3.68** | 4.04 | 4.24 |
 | LightGBM | L2 | **3.80** | 3.90 | 4.04 | 4.08 |
@@ -505,7 +507,8 @@ which is the fairer basis for choosing a setting:
 **Residual load.** The German dataset holds the load forecast of one grid zone, Amprion, but national wind and
 solar, so load minus renewables mixes two scopes. Before the tuning year the price correlates 0.65 with the
 load, 0.70 with that difference and 0.83 with the load minus 0.4 times the renewables. Adding the last one as an
-input (`epf.py --residual 0.4`) changes the German MAE, in euros per MWh, as follows:
+input (`epf.py --residual 0.4`) changes the German MAE, in euros per MWh, as follows. All
+three setups have linear leaves:
 
 | Setup | L2 loss | L1 loss | Tuning year, L2 / L1 |
 |---|---|---|---|
@@ -518,7 +521,9 @@ input (`epf.py --residual 0.4`) changes the German MAE, in euros per MWh, as fol
 hourly test-year forecasts, `benchmarks/spikes.py` prints the spike and low results,
 `benchmarks/joint.sh` runs the multi-market test and `benchmarks/variants.sh` the setups above, `benchmarks/residual.sh` the residual-load cases,
 `benchmarks/fourier.py` one case of the CatBoost and Fourier trials, and
-`benchmarks/report.py` turns everything into a page of charts, `benchmarks/report.html`.
+`benchmarks/report.py` turns everything into a page of charts, `benchmarks/report.html`. There is no script for the classifier
+losses, the spikes with constant leaves, the trials of the signed logarithm and of `combine`, and the
+95% intervals.
 <!-- --8<-- [end:benchmark] -->
 
 ## Development

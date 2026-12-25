@@ -23,7 +23,7 @@ class Ensembler:
 
     All of them also see a combination of the known series, such as load minus a share of the wind: the one
     that follows the target best in a linear fit to the training windows. It trains eight models, so
-    it takes about eight times as long as a single ``HBoost``.
+    it takes about ten times as long as a single ``HBoost``.
 
     Parameters
     ----------

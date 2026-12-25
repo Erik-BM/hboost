@@ -51,8 +51,8 @@ pub(crate) struct Table {
     n_rows: usize,
     rows_per_window: usize,
     forecasts: Option<Forecasts>,
-    /// The values behind the past and future `bins`, position by position; empty unless leaves
-    /// extrapolate.
+    /// The values behind the past and future `bins`, position by position; empty without linear
+    /// leaves or extrapolation.
     pub raw: Vec<f32>,
 }
 

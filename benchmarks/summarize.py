@@ -23,5 +23,6 @@ setups["tuning_%"] = 100 * (setups["tuning_%"] - 1)
 table = setups.pivot_table(index="variant", columns="objective", values=["mae", "rmse", "tuning_%"])
 print("\nsetups: test error relative to naive, tuning-year error against step\n" + table.round(3).to_string())
 speed = pd.read_json(here / "speed.jsonl", lines=True)
-keys = ["threads", "rounds", "layout", "model"]
-print("\nbest run\n" + speed.groupby(keys)[["fit_s", "fit_cpu_s", "predict_ms"]].min().round(2).to_string())
+keys = ["threads", "rounds", "layout", "model", "variant"]
+best = speed.groupby(keys, dropna=False)[["fit_s", "fit_cpu_s", "predict_ms"]].min()
+print("\nbest run\n" + best.round(2).to_string())

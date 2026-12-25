@@ -93,7 +93,7 @@ class HBoost:
         by its spread, and turn the forecast back. ``"mean"`` takes the mean and standard deviation,
         ``"median"`` the median and interquartile range, which a single spike does not move. Both numbers
         become inputs as well. Helps when level and spread drift. The loss keeps its original units. Not for
-        ``"huber"`` or ``monotone``, and windows that overlap are no longer stored once.
+        ``"huber"``, ``"mape"`` or ``monotone``, and windows that overlap are no longer stored once.
     normalize_future
         ``{feature of X_future: feature of X}``, future inputs to put on the scale of a past feature, such
         as a load forecast on that of the load. Needs ``normalize``.
