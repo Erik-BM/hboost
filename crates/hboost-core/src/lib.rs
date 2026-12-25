@@ -17,7 +17,7 @@ pub use binning::Binner;
 pub use booster::{fit, Feature, FitData, Importance, Model, Progress};
 pub use data::Windows;
 pub use features::{Channel, Stat};
-pub use params::{Baseline, Objective, Params, Strategy};
+pub use params::{Baseline, ClassLoss, Objective, Params, Strategy};
 
 /// Invalid input or parameters.
 #[derive(Debug, Clone, PartialEq)]

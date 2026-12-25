@@ -126,7 +126,7 @@ HBoost(strategy="step", objective="l1", transform=(slog, sexp), baseline="last")
 The function applies to the target and to its history in `X`, before `baseline` and `normalize`.
 `target_features` says which features hold that history (default: the first ones); `[]` leaves `X` alone.
 `fit` checks on the training targets that the function rises, has a finite value everywhere, and that the
-inverse undoes it. `Thief` and `Super` transform once, before they split the day.
+inverse undoes it. `Thief` and `Ensembler` transform once, before they split the day.
 
 The loss is that of the transformed target. With L1 and quantiles the forecast stays a median or
 quantile of the original target. With L2 it is no longer the mean: a logarithm makes it lower. A JSON file cannot
@@ -155,25 +155,103 @@ original units. `Thief` normalises once, before it splits the day.
 It does not work with the Huber loss or with `monotone` (`monotone_future` is fine), and overlapping
 windows are no longer stored once, so many of them need more memory.
 
-### Everything at once
+### Categorical inputs
 
-`Super` combines the settings that lowered the error in the benchmark below: linear leaves, two `Thief` models,
-one normalised by the mean and one by the median, and an extra input, the combination of the known series that
-follows the target best in a linear fit, such as load minus a share of the wind. The forecast is the average.
+Name the features that hold category codes, such as a weekday, a plant or a bidding zone:
 
 ```python
-from hboost import HBoost, Super
+HBoost(strategy="step", categorical_future=[0], fourier_dim=8)                    # random Fourier features
+HBoost(strategy="step", categorical={1: "onehot"}, categorical_future={0: "count"})
+HBoost(strategy="step", categorical_future={0: lambda codes: table[codes.astype(int)]})
+```
 
-model = Super(
+`categorical` is for `X` and `categorical_future` for `X_future`. The encodings:
+
+- `"fourier"`, the default: `fourier_dim` random waves per feature. Each one puts the categories in another random
+  order, so a single split can separate a group of them. Together they approximate a Gaussian kernel for which
+  all categories are equally far apart. `seed` sets the draw.
+- `"onehot"`: a column per category. `"ordinal"`: the rank of its code. `"count"`: its share of the training data.
+- A function: it gets the sorted codes and returns one row of numbers for each, for instance learned embeddings.
+
+Codes must be numbers. A category that training did not see counts as missing. Encoded features cannot be
+constrained, and `normalize` leaves them as they are. Every column costs training time, so prefer a small `fourier_dim` to
+one-hot columns when there are many categories.
+
+For the weekday in the price benchmark the encoding makes no real difference: on the tuning year, Fourier features
+with 4, 8 and 16 waves and one-hot columns all came within 1.3% of the plain number, and another seed alone moved
+the error by 0.6%. Expect more from features with many categories in no useful order.
+
+### Everything at once
+
+`Ensembler` combines the settings that lowered the error in the benchmark below: linear leaves, two `Thief` models,
+one normalised by the mean and one by the median, and an extra input, the combination of the known series that
+follows the target best in a linear fit, such as load minus a share of the wind.
+
+```python
+from hboost import HBoost, Ensembler
+
+model = Ensembler(
     HBoost(strategy="step", seasonal_lags=[24, 168], early_stopping_rounds=30, normalize_future={0: 1}),
     blocks=[8 <= hour < 20 for hour in range(24)],
 )
 model.fit(w.X[:-30], w.y[:-30], X_future=w.X_future[:-30])
-final = Super(model.model, model.blocks, rounds=model.rounds_)   # to train again on all windows
+final = Ensembler(model.model, model.blocks, rounds=model.rounds_)   # to train again on all windows
 ```
+
+Each `Thief` gives two forecasts, that of its cascade and that of its direct model. `combine` is the function that turns
+these four into one; the default is the average. It gets an array of shape `(4, N, T_out, K)`:
+
+```python
+model.combine = lambda f: np.median(f, axis=0)                                  # one bad forecast does no harm
+model.combine = lambda f: np.average(f, axis=0, weights=[0.1, 0.1, 0.4, 0.4])   # trust the median scaling more
+```
+
+The order is cascade and direct model normalised by the mean, then both normalised by the median. The function only acts in
+`predict`, so it can change without training again, and `Ensembler(..., combine=...)` sets it from the start.
+`Ensembler.load` needs it again.
 
 `normalize_future` names the known series and their own past; the combination needs at least two. It trains eight
 models, so it takes about ten times as long as one `HBoost`. The limits of `Thief` and `normalize` apply.
+
+## Forecasting classes
+
+`HBoostClassifier` forecasts a label for every step. It takes the parameters of `HBoost`, except those that need a
+numeric target, and adds `predict_proba`:
+
+```python
+from hboost import HBoostClassifier
+
+move = np.sign(np.round(np.diff(load, prepend=load[0])))     # -1, 0 or 1
+w = make_windows(np.column_stack([load, move]), 168, 24, stride=24, targets=[1], future=temperature[:, None])
+model = HBoostClassifier(objective="direction", mu=3, strategy="step", seasonal_lags=[24, 168])
+model.fit(w.X[:-30], w.y[:-30], X_future=w.X_future[:-30])
+model.predict(w.X[-30:], X_future=w.X_future[-30:])          # (30, 24, 1) labels
+model.predict_proba(w.X[-30:], X_future=w.X_future[-30:])    # (30, 24, 1, 3), in the order of model.classes_
+```
+
+| `objective` | Loss, with `p` the probability of the true class |
+|---|---|
+| `"log_loss"` | `-ln p`, for two or more classes |
+| `"focal"` | `-(1 - p)^gamma ln p`, which cares less about windows that are already right |
+| `"direction"` | `-ln p + mu * p_opposite` for the labels -1, 0 and 1. The last term only counts when the truth is -1 or 1 |
+
+With `"direction"`, calling a rise a fall costs up to `mu` more than calling it flat. The probabilities then lean towards 0 on
+purpose, so do not read them as frequencies. `class_weight` takes weights per label or `"balanced"`. `Thief` and
+`Ensembler` add up forecasts and do not take classes.
+
+On the five price markets below, with the move against the same hour of the day before as the label (a third of the
+training hours count as flat), scored on the tuning year and averaged over the markets:
+
+| `objective` | Accuracy | Hours called up or down | Called in the wrong direction |
+|---|---|---|---|
+| `"log_loss"` | 66.1% | 63.7% | 4.3% |
+| `"focal"` | 65.1% | 60.9% | 4.2% |
+| `"direction"`, `mu=1` | 66.6% | 61.2% | 3.6% |
+| `"direction"`, `mu=3` | 66.3% | 56.0% | 2.9% |
+| `"direction"`, `mu=10` | 62.7% | 43.9% | 1.4% |
+
+The last two columns are shares of all hours. `mu=3` removes a third of the wrong directions at no cost in accuracy;
+`mu=10` removes two thirds, mostly by answering 0 more often.
 
 ## Also supported
 
@@ -221,7 +299,7 @@ of two to four runs, taken in turn on a 10-core machine.
 |---|---|---|---|---|---|
 | one row per (day, hour) | hBoost `step` | **7.4 s** | **2.7 s** | 48 ms | 13 ms |
 | | hBoost `Thief`, normalised by the mean | 30.6 s | 10.4 s | 122 ms | 40 ms |
-| | hBoost `Super` | 77.5 s | 25.9 s | 260 ms | 91 ms |
+| | hBoost `Ensembler` | 77.5 s | 25.9 s | 260 ms | 91 ms |
 | | CatBoost | 37.9 s | 9.9 s | **24 ms** | **7 ms** |
 | | XGBoost | 11.1 s | 5.4 s | 29 ms | 8 ms |
 | | LightGBM | 9.8 s | 3.9 s | 96 ms | 27 ms |
@@ -232,17 +310,17 @@ of two to four runs, taken in turn on a 10-core machine.
 
 With its default linear leaves, a single hBoost model trains fastest in every setup, by a wide margin with
 one row per day. With one row per (day, hour) it predicts more slowly than CatBoost and XGBoost. `Thief` trains
-four models, which takes about four times as long, and `Super` eight.
+four models, which takes about four times as long, and `Ensembler` eight.
 
 Price spikes and lows are the 5% of hours furthest above and below the previous week's median price.
 With one row per (day, hour), average of the five markets:
 
 | Model | Spikes caught, L2 / L1 loss | Error in spikes, L2 / L1 | Lows caught, L2 / L1 | Error in lows, L2 / L1 |
 |---|---|---|---|---|
-| hBoost `Super` | **66% / 66%** | **0.76 / 0.79** | **61% / 60%** | **0.65 / 0.66** |
+| hBoost `Ensembler` | **66% / 66%** | **0.76 / 0.79** | **61% / 60%** | **0.65 / 0.66** |
 | hBoost `step`, linear leaves | 59% / 61% | 0.86 / 0.90 | 58% / 59% | 0.73 / 0.67 |
 | hBoost `step`, constant leaves | 60% / 58% | 0.84 / 1.00 | 57% / 57% | 0.77 / 0.71 |
-| CatBoost, inputs and average of `Super` | 64% / 65% | 0.78 / 0.80 | 60% / 59% | 0.69 / 0.71 |
+| CatBoost, inputs and average of `Ensembler` | 64% / 65% | 0.78 / 0.80 | 60% / 59% | 0.69 / 0.71 |
 | CatBoost | 61% / 60% | 0.84 / 0.96 | 57% / 59% | 0.79 / 0.69 |
 | XGBoost | 59% / 60% | 0.88 / 0.96 | 56% / 56% | 0.75 / 0.74 |
 | LightGBM | 58% / 58% | 0.87 / 1.00 | 55% / 57% | 0.90 / 0.74 |
@@ -283,7 +361,7 @@ which is the fairer basis for choosing a setting:
 | + `linear_leaves`, `normalize="median"` | 0.646 / 0.609 | 0.733 / 0.682 | -2.1% / -6.4% |
 | + `linear_leaves`, `normalize="mean"`, `Thief` | 0.632 / 0.644 | **0.664** / 0.692 | -5.9% / -6.6% |
 | + `linear_leaves`, `normalize="median"`, `Thief` | 0.626 / **0.595** | 0.708 / 0.669 | -4.3% / -8.4% |
-| `Super` | **0.607** / 0.597 | 0.683 / **0.657** | **-8.3% / -9.8%** |
+| `Ensembler` | **0.607** / 0.597 | 0.683 / **0.657** | **-8.3% / -9.8%** |
 | Fourier weights, normalised by the mean (trial) | 0.712 / 0.663 | 0.743 / 0.690 | -4.1% / -4.6% |
 | + `extrapolate` | 0.784 / 0.760 | 0.845 / 0.765 | +1.8% / +2.4% |
 | + `neighbors=3` | 0.782 / 0.733 | 0.861 / 0.767 | +3.4% / +2.3% |
@@ -293,15 +371,16 @@ which is the fairer basis for choosing a setting:
 | `trajectory` | 0.841 / 0.790 | 0.824 / 0.779 | +5.9% / +3.5% |
 | `trajectory`, `linear_leaves` | 0.810 / 0.720 | 0.791 / 0.727 | +2.3% / +1.5% |
 
-- **`Super`** has the lowest error in the tuning year with both losses. In the test year it lowers the MAE with L2 by 4%
+- **`Ensembler`** has the lowest error in the tuning year with both losses. In the test year it lowers the MAE with L2 by 4%
   against the best `Thief` (95% interval 1 to 6%), but only ties with it on L1: gains in Germany and Nord Pool
   are offset by France, where the half that is normalised by the mean suffers from the November 2016 spike. The same inputs and average for
-  CatBoost give an MAE of 0.637 / 0.604 and an RMSE of 0.713 / 0.693. `Super` is ahead of that in MAE by 0.029 (interval 0.016 to
+  CatBoost give an MAE of 0.637 / 0.604 and an RMSE of 0.713 / 0.693. `Ensembler` is ahead of that in MAE by 0.029 (interval 0.016 to
   0.044) with L2, and within the noise with L1. Left out, since they added nothing or too little in the tuning year:
-  `extrapolate`, and twice as many models.
-- **Signed logarithm** as `transform`, tried in the tuning year only: outside Germany it lowers the error of `Super` by 3% with
-  L2 and 1% with L1. In Germany, where prices fall far below zero, it raises it by 98% and 5%. On plain `step` it raises the error by
-  3% and 1% on average. It is therefore not part of `Super`.
+  `extrapolate`, and twice as many models. `combine` with a median instead of the average makes no difference in the tuning year
+  (0.0 and -0.3%, L1 and L2). In the test year it lowers the MAE by 1% to 0.592 and 0.600, since it halves the damage in France.
+- **Signed logarithm** as `transform`, tried in the tuning year only: outside Germany it lowers the error of `Ensembler` by 3% with
+  L2 and 1% with L1. In Germany, where prices fall far below zero, it raises it to nine times as much and by 4%. On plain `step` it raises the error by
+  3% and 1% on average. It is therefore not part of `Ensembler`.
 - **Normalising** lowers the MAE of `step` by 9 to 12%. Nord Pool gains most (26 to 30%). It is not an
   advantage over other libraries: with inputs normalised by the mean, CatBoost improves as much (MAE 0.671 /
   0.628, RMSE 0.712 / 0.694).

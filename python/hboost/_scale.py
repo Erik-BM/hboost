@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import warnings
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
 
 # How an error's scale enters the loss, so that training still minimises it in the original units.
-_POWER = {"l2": 2, "l1": 1, "quantile": 1}
+# Classes have no units.
+_POWER = {"l2": 2, "l1": 1, "quantile": 1, "classes": 0}
 
 
 KINDS = ("none", "mean", "median")
@@ -28,6 +29,7 @@ class Scaler:
     future: list[list[int]]  # Pairs of a future feature and the past feature that scales it.
     n_future: int
     power: int
+    fixed: list[int] = field(default_factory=list)  # Past features that keep their values.
 
     @classmethod
     def fit(
@@ -38,6 +40,7 @@ class Scaler:
         targets: Sequence[int],
         future: Mapping[int, int] | None,
         objective: str,
+        fixed: Sequence[int] = (),
     ) -> Scaler:
         if objective not in _POWER:
             raise ValueError(
@@ -60,6 +63,7 @@ class Scaler:
             [[int(a), int(b)] for a, b in future.items()],
             n_future,
             _POWER[objective],
+            list(fixed),
         )
 
     def levels(self, X: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -68,6 +72,7 @@ class Scaler:
             raise ValueError(f"X has {X.shape[2]} features, expected {len(self.spread)}")
         center, spread = _summary(X, self.kind)
         typical = np.array(self.spread)
+        center[:, self.fixed], spread[:, self.fixed] = 0, typical[self.fixed]
         center = np.where(np.isnan(center), self.center, center)
         spread = np.where(np.isnan(spread), typical, spread)
         # A quiet past must not blow up what follows it.

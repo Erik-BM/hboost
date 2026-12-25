@@ -1,11 +1,13 @@
+from ._classifier import HBoostClassifier
+from ._ensembler import Ensembler
 from ._model import HBoost
-from ._super import Super
 from ._thief import Thief
 from ._windows import WindowSet, make_windows, rolling_origin_splits
 
 __all__ = [
+    "Ensembler",
     "HBoost",
-    "Super",
+    "HBoostClassifier",
     "Thief",
     "WindowSet",
     "make_windows",

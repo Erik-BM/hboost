@@ -1,11 +1,79 @@
-use crate::params::Objective;
+use crate::params::{ClassLoss, Objective};
+
+/// Logarithm of the sum of the exponentials.
+fn normaliser(scores: &[f32]) -> f32 {
+    let top = scores.iter().copied().fold(f32::MIN, f32::max);
+    top + scores.iter().map(|s| (s - top).exp()).sum::<f32>().ln()
+}
+
+/// Scores of the classes into probabilities.
+pub(crate) fn softmax(scores: &mut [f32]) {
+    let total = normaliser(scores);
+    scores.iter_mut().for_each(|s| *s = (*s - total).exp());
+}
 
 impl Objective {
     pub(crate) fn n_quantiles(&self) -> usize {
         match self {
             Objective::Quantile(q) => q.len(),
+            Objective::Classes { weights, .. } => weights.len(),
             _ => 1,
         }
+    }
+
+    pub(crate) fn is_classes(&self) -> bool {
+        matches!(self, Objective::Classes { .. })
+    }
+
+    /// First and second derivative of the loss with respect to the score of every class. The
+    /// second one is an upper bound where the exact one could turn negative.
+    pub(crate) fn class_terms(&self, scores: &[f32], y: f32, out: &mut [(f32, f32)]) {
+        let Objective::Classes { loss, weights } = self else {
+            unreachable!("only classes have terms");
+        };
+        let (y, total) = (y as usize, normaliser(scores));
+        let p = |c: usize| (scores[c] - total).exp();
+        let weight = weights[y];
+        // How far the loss is from the log loss, whose derivative is `p - 1` for the true class.
+        let (pull, extra) = match *loss {
+            ClassLoss::LogLoss => (1.0, None),
+            ClassLoss::Focal(gamma) => {
+                let (p, rest) = (p(y), (1.0 - p(y)).max(1e-6));
+                let ln = scores[y] - total;
+                (
+                    rest.powf(gamma) - gamma * p * rest.powf(gamma - 1.0) * ln,
+                    None,
+                )
+            }
+            ClassLoss::Direction(mu) => (1.0, (y != 1).then(|| (mu, 2 - y))),
+        };
+        for (c, out) in out.iter_mut().enumerate() {
+            let own = p(c);
+            let mut g = pull * (own - f32::from(c == y));
+            let mut h = pull * own * (1.0 - own);
+            if let Some((mu, wrong)) = extra {
+                g += mu * p(wrong) * (f32::from(c == wrong) - own);
+                h *= 1.0 + mu;
+            }
+            *out = (weight * g, weight * h.max(1e-6));
+        }
+    }
+
+    /// Loss of the scores of one target and the weight of its class.
+    pub(crate) fn class_loss(&self, scores: &[f32], y: f32) -> (f64, f64) {
+        let Objective::Classes { loss, weights } = self else {
+            unreachable!("only classes have a class loss");
+        };
+        let (y, total) = (y as usize, normaliser(scores));
+        let ln = (scores[y] - total) as f64;
+        let value = match *loss {
+            ClassLoss::LogLoss => -ln,
+            ClassLoss::Focal(gamma) => -(1.0 - ln.exp()).max(0.0).powf(gamma as f64) * ln,
+            ClassLoss::Direction(_) if y == 1 => -ln,
+            ClassLoss::Direction(mu) => mu as f64 * ((scores[2 - y] - total) as f64).exp() - ln,
+        };
+        let weight = weights[y] as f64;
+        (weight * value, weight)
     }
 
     /// The quantile targeted by output `d`, for losses whose optimum is a quantile.
@@ -48,6 +116,7 @@ impl Objective {
                 let q = q[d % q.len()] as f64;
                 (-q * r).max((1.0 - q) * r)
             }
+            Objective::Classes { .. } => unreachable!("see class_loss"),
         }
     }
 
@@ -125,5 +194,40 @@ impl Objective {
                 / total,
             total,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn class_derivatives_match_small_steps() {
+        for loss in [
+            ClassLoss::LogLoss,
+            ClassLoss::Focal(2.0),
+            ClassLoss::Focal(0.5),
+            ClassLoss::Direction(2.5),
+        ] {
+            let weights = vec![0.5, 1.0, 2.0];
+            let objective = Objective::Classes { loss, weights };
+            for scores in [[0.3, -0.5, 0.9], [2.0, 0.0, -1.0]] {
+                for y in 0..3 {
+                    let mut terms = [(0.0, 0.0); 3];
+                    objective.class_terms(&scores, y as f32, &mut terms);
+                    for c in 0..3 {
+                        let at = |step: f32| {
+                            let mut moved = scores;
+                            moved[c] += step;
+                            objective.class_loss(&moved, y as f32).0
+                        };
+                        let want = (at(0.01) - at(-0.01)) / 0.02;
+                        let got = terms[c].0 as f64;
+                        assert!((got - want).abs() < 2e-3, "{loss:?} {y} {c}: {got} {want}");
+                        assert!(terms[c].1 > 0.0);
+                    }
+                }
+            }
+        }
     }
 }

@@ -3,7 +3,6 @@ import pickle
 
 import numpy as np
 import pytest
-
 from hboost import HBoost, make_windows
 
 

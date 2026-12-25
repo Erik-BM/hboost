@@ -6,7 +6,6 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-
 import spikes
 
 TITLE = "Normalising prices improves forecasts more than switching library"
@@ -24,10 +23,10 @@ SETUP_TEXT = (
     "gaining most. It is not an advantage of one library, since CatBoost gains 10%. Scaling by the mean is "
     "fragile: after a French price spike in November 2016, Thief trained on absolute error forecast far too high for a week. "
     "The median avoids that. In the tuning year, the median was the better choice for "
-    "absolute-error loss and the mean for squared error. Super averages both and had the lowest tuning-year error "
+    "absolute-error loss and the mean for squared error. Ensembler averages both and had the lowest tuning-year error "
     "with either loss. In the test year it improves the mean absolute error by 4% with squared error, but only ties "
     "with Thief, median, on absolute error, because France still suffers from that spike. CatBoost with the same inputs "
-    "and average is level with Super on absolute error and 5% behind on squared error. Predicting Fourier weights does worse than "
+    "and average is level with Ensembler on absolute error and 5% behind on squared error. Predicting Fourier weights does worse than "
     "predicting normalised hours."
 )
 
@@ -70,12 +69,12 @@ models = pd.concat(
         acc.loc[~acc.model.isin(["naive", "hboost"]), columns],
         chosen(variants, "hboost", "long", both("step-linear")),
         chosen(variants, "hboost", "wide", both("trajectory-linear")),
-        chosen(variants, "hboost best", "long", both("super")),
-        chosen(trial, "catboost best", "long", both("super-catboost")),
+        chosen(variants, "hboost best", "long", both("ensembler")),
+        chosen(trial, "catboost best", "long", both("ensembler-catboost")),
     ]
 ).round(4)
 speed = pd.read_json(here / "speed.jsonl", lines=True).query("variant != 'thief-normalize'").copy()
-speed["model"] += np.where(speed.variant == "super", " best", "")
+speed["model"] += np.where(speed.variant == "ensembler", " best", "")
 speed = speed.groupby(["layout", "threads", "rounds", "model"], as_index=False).agg(
     fit=("fit_s", "min"), cpu=("fit_cpu_s", "min"), pred=("predict_ms", "min")
 )
@@ -120,11 +119,11 @@ SETUPS = [
     ("hBoost, normalised by median", "variants", dict(variant="step-linear-median")),
     ("hBoost, Thief, normalised by mean", "variants", dict(variant="thief-normalize")),
     ("hBoost, Thief, normalised by median", "variants", dict(variant="thief-median")),
-    ("hBoost, Super", "variants", dict(variant="super")),
+    ("hBoost, Ensembler", "variants", dict(variant="ensembler")),
     ("hBoost, Fourier weights (trial)", "trial", dict(variant="fourier")),
     ("CatBoost", "accuracy", dict(model="catboost", layout="long")),
     ("CatBoost, normalised by mean (trial)", "trial", dict(variant="norm-catboost")),
-    ("CatBoost, inputs of Super (trial)", "trial", dict(variant="super-catboost")),
+    ("CatBoost, inputs of Ensembler (trial)", "trial", dict(variant="ensembler-catboost")),
 ]
 setups = []
 for name, file, keys in SETUPS:

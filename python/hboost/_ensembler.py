@@ -1,9 +1,9 @@
-"""Everything that improved the forecasts in one model."""
+"""Four forecasts from two scalings, combined by a function of choice."""
 
 from __future__ import annotations
 
 import json
-from collections.abc import Hashable, Mapping, Sequence
+from collections.abc import Callable, Hashable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -16,10 +16,11 @@ from ._transform import Transform
 _KINDS = ("mean", "median")
 
 
-class Super:
-    """The average of two ``Thief`` models, one normalised by the mean and one by the median.
+class Ensembler:
+    """Four forecasts in one: two ``Thief`` models, one normalised by the mean and one by the median,
+    give the forecast of their cascade and of their direct model each.
 
-    Both also see a combination of the known series, such as load minus a share of the wind: the one
+    All of them also see a combination of the known series, such as load minus a share of the wind: the one
     that follows the target best in a linear fit to the training windows. It trains eight models, so
     it takes about eight times as long as a single ``HBoost``.
 
@@ -29,7 +30,13 @@ class Super:
         Its ``normalize_future`` maps future inputs to their own past in ``X``; with two or more of
         them, they are what the combination is made of. The limits of ``Thief`` and of ``normalize``
         apply.
-    blocks, period, direct : as in ``Thief``.
+    blocks : as in ``Thief``.
+    combine : function that turns the four forecasts into one. It gets an array of shape
+        ``(4, N, T_out, K)`` in the units of the target, in the order cascade and direct model
+        normalised by the mean, then both normalised by the median, and returns ``(N, T_out, K)``,
+        such as ``lambda f: np.median(f, axis=0)``. Default: the average. It only acts in
+        ``predict``, so ``model.combine = ...`` changes a fitted model without training again.
+    period : as in ``Thief``.
     rounds : boosting rounds of every model, as in ``rounds_`` of an earlier fit, to train again on
         all windows without early stopping.
 
@@ -42,20 +49,20 @@ class Super:
         model: HBoost,
         blocks: Sequence[Hashable],
         *,
+        combine: Callable[[np.ndarray], Any] | None = None,
         period: int = 24,
-        direct: float = 0.5,
         rounds: Mapping[str, Mapping[str, int]] | None = None,
     ) -> None:
         self.model = model
         self.blocks = blocks
+        self.combine = combine
         self.period = period
-        self.direct = direct
         self.rounds = rounds
 
     def __repr__(self) -> str:
         return (
-            f"Super({self.model!r}, blocks={list(self.blocks)!r}, period={self.period}, "
-            f"direct={self.direct}, rounds={self.rounds!r})"
+            f"Ensembler({self.model!r}, blocks={list(self.blocks)!r}, combine={self.combine!r}, "
+            f"period={self.period}, rounds={self.rounds!r})"
         )
 
     def fit(
@@ -66,14 +73,18 @@ class Super:
         X_future: np.ndarray | None = None,
         sample_weight: np.ndarray | None = None,
         eval_set: tuple[np.ndarray, ...] | None = None,
-    ) -> Super:
+    ) -> Ensembler:
         """Train both models. The arguments are those of ``HBoost.fit``."""
+        if self.model._labels:
+            raise ValueError("Ensembler averages forecasts, which must be numbers, not classes")
         if self.model.normalize != "none":
-            raise ValueError("Super normalises by the mean and by the median; leave normalize at 'none'")
+            raise ValueError("Ensembler normalises by the mean and by the median; leave normalize at 'none'")
         X, y = _windows(X, "X"), np.asarray(y)
         X_future = None if X_future is None else _windows(X_future, "X_future")
         weight = None if sample_weight is None else np.asarray(sample_weight)
         _same_length(X=X, y=y, X_future=X_future, sample_weight=weight)
+        # Rather now than after training eight models.
+        self._combined(np.random.default_rng(0).normal(size=(4, 2, *_targets(y).shape[1:])))
         if self.rounds is None and eval_set is None and self.model.early_stopping_rounds:
             # Here, since the windows no longer reveal their spacing once they are extended.
             train, held = self.model._ordered_holdout(X, y.shape[1])
@@ -106,10 +117,11 @@ class Super:
             if self.rounds is not None:
                 params["early_stopping_rounds"] = 0
                 levels = {level: {"n_estimators": n} for level, n in self.rounds[kind].items()}
-            models[kind] = Thief(
-                HBoost(**params), self.blocks, period=self.period, direct=self.direct, levels=levels
-            ).fit(X, y, X_future=X_future, sample_weight=weight, eval_set=eval_set)
+            models[kind] = Thief(HBoost(**params), self.blocks, period=self.period, levels=levels).fit(
+                X, y, X_future=X_future, sample_weight=weight, eval_set=eval_set
+            )
         self.models_ = models
+        self._squeeze = y.ndim == 2
         self.rounds_ = {
             kind: {level: m.n_rounds_ for level, m in thief.models_.items()} for kind, thief in models.items()
         }
@@ -118,24 +130,41 @@ class Super:
     def predict(self, X: np.ndarray, *, X_future: np.ndarray | None = None) -> np.ndarray:
         """Forecasts laid out like the training ``y``."""
         if not hasattr(self, "models_"):
-            raise ValueError("this Super is not fitted yet")
+            raise ValueError("this Ensembler is not fitted yet")
         X, X_future = self._extended(X, X_future)
-        return sum(m.predict(X, X_future=X_future) for m in self.models_.values()) / len(self.models_)
+        forecasts = []
+        for thief in self.models_.values():
+            both, levels = thief._forecasts(X, X_future)
+            forecasts += [thief._restored(f, levels) for f in both]
+        out = self._combined(np.stack(forecasts))
+        return (out[:, :, 0] if self._squeeze else out).astype(np.float32)
 
     def save(self, path: str | Path) -> None:
-        """Write the parameters and all models to a JSON file, except the functions of ``transform``."""
+        """Write the parameters and all models to a JSON file. It cannot hold ``combine`` nor the
+        functions of ``transform``, which ``load`` therefore needs again."""
         if not hasattr(self, "models_"):
-            raise ValueError("this Super is not fitted yet")
+            raise ValueError("this Ensembler is not fitted yet")
         state = self.__dict__ | {
             "blocks": list(self.blocks),
+            "combine": None if self.combine is None else True,
             "model": self.model._state(),
             "models_": {kind: m._state() for kind, m in self.models_.items()},
         }
         Path(path).write_text(json.dumps(state, default=_plain))
 
     @classmethod
-    def load(cls, path: str | Path, *, transform: Transform | None = None) -> Super:
+    def load(
+        cls,
+        path: str | Path,
+        *,
+        combine: Callable[[np.ndarray], Any] | None = None,
+        transform: Transform | None = None,
+    ) -> Ensembler:
+        """Read a saved model. ``combine`` may also be another function than before."""
         state = json.loads(Path(path).read_text())
+        if state["combine"] and combine is None:
+            raise ValueError("this model was saved with a function to combine forecasts; pass combine= again")
+        state["combine"] = combine
         state["model"] = HBoost._from_state(state["model"], transform)
         state["models_"] = {kind: Thief._from_state(m, transform) for kind, m in state["models_"].items()}
         if state["weights_"] is not None:
@@ -143,6 +172,20 @@ class Super:
         model = cls.__new__(cls)
         model.__dict__.update(state)
         return model
+
+    def _combined(self, forecasts: np.ndarray) -> np.ndarray:
+        if self.combine is None:
+            return forecasts.mean(axis=0)
+        if not callable(self.combine):
+            raise ValueError(f"combine must be a function, got {self.combine!r}")
+        out = np.asarray(self.combine(forecasts))
+        if out.shape != forecasts.shape[1:]:
+            raise ValueError(
+                f"combine turned forecasts of shape {forecasts.shape} into {out.shape} instead of "
+                f"{forecasts.shape[1:]}; combine them along the first axis, as in "
+                "lambda f: np.median(f, axis=0)"
+            )
+        return out
 
     def _pairs(self) -> list[tuple[int, int]]:
         return sorted((int(f), int(p)) for f, p in (self.model.normalize_future or {}).items())

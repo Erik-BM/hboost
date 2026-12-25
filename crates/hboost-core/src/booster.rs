@@ -5,7 +5,8 @@ use crate::grower::{
     seasonal_lag, split_inputs, step_bins, Column, Grower, Layout, Line, Node, Reach, Table, Tree,
 };
 use crate::monotone::enforce;
-use crate::params::{Baseline, Params, Strategy};
+use crate::objective::softmax;
+use crate::params::{Baseline, Objective, Params, Strategy};
 use crate::rng::Rng;
 use crate::{ensure, Error, Result};
 use rayon::prelude::*;
@@ -326,9 +327,31 @@ impl Model {
         let (nq, dims) = (self.n_quantiles(), self.row_outputs());
         let (y_dims, steps) = (dims / nq, self.rows_per_window());
         let base = self.baseline(d.x);
+        // For classes, the logarithm of their shares; none may be so rare that it cannot recover.
+        let share = |o: usize| {
+            let Objective::Classes { weights, .. } = &self.params.objective else {
+                unreachable!();
+            };
+            let (mut own, mut total) = (0.0, 0.0);
+            for r in 0..d.x.n_samples * steps {
+                let y = d.y[r * y_dims + o / nq];
+                if !y.is_nan() {
+                    let w = weights[y as usize] * d.weight.map_or(1.0, |w| w[r / steps]);
+                    total += w as f64;
+                    own += f64::from(y as usize == o % nq) * w as f64;
+                }
+            }
+            match total > 0.0 {
+                true => ((own / total).max(1e-3).ln(), total),
+                false => (0.0, 0.0),
+            }
+        };
         let fitted: Vec<(f64, f64)> = (0..dims)
             .into_par_iter()
             .map(|o| {
+                if self.params.objective.is_classes() {
+                    return share(o);
+                }
                 let mut res: Vec<(f32, f32)> = (0..d.x.n_samples * steps)
                     .map(|r| (r, r * y_dims + o / nq))
                     .filter(|&(_, at)| !d.y[at].is_nan())
@@ -641,6 +664,7 @@ impl Model {
         };
         let hess: Vec<Vec<f32>> = (0..stages).map(hess).collect();
 
+        let classes = params.objective.is_classes();
         let mut pred = self.start(train.x);
         let mut held_out = eval.map(|e| (e, self.table(e.x, e.future, None), self.start(e.x)));
         let mut best = (0, held_out.as_ref().map(|(e, _, p)| self.loss(e, p)));
@@ -695,6 +719,17 @@ impl Model {
                             &pred[pred_at(r, stage)..][..dims],
                             &train.y[y_at(r, stage)..][..y_dims],
                         );
+                        if classes {
+                            let mut terms = vec![(0.0, 0.0); nq];
+                            for (t, y) in y.iter().enumerate().filter(|(_, y)| !y.is_nan()) {
+                                let at = t * nq..(t + 1) * nq;
+                                params.objective.class_terms(&p[at.clone()], *y, &mut terms);
+                                for ((g, _), axis) in terms.iter().zip(&projection[at]) {
+                                    (0..W).for_each(|k| out[k] += w * g * axis[k]);
+                                }
+                            }
+                            return out;
+                        }
                         for (d, (p, axis)) in p.iter().zip(&projection).enumerate() {
                             if !y[d / nq].is_nan() {
                                 let g = w * params.objective.gradient(*p, y[d / nq], d);
@@ -733,8 +768,43 @@ impl Model {
                 let grown = rayon::scope(|_| grower.grow(rows, &mut pool));
                 grew |= !grown.nodes.is_empty();
 
-                let residual = |pred: &[f32], r: usize, d: usize| {
-                    train.y[y_at(r, stage) + d / nq] - pred[pred_at(r, stage) + d]
+                // What output `d` of row `r` still lacks, and its weight. For classes that is a Newton
+                // step: the loss is close to a squared error with the second derivative as weight.
+                let class_step = |pred: &[f32], r: usize, t: usize, terms: &mut [(f32, f32)]| {
+                    let y = train.y[y_at(r, stage) + t];
+                    if y.is_nan() {
+                        return terms.fill((f32::NAN, 0.0));
+                    }
+                    let scores = &pred[pred_at(r, stage) + t * nq..][..nq];
+                    params.objective.class_terms(scores, y, terms);
+                    let w = weight(r);
+                    terms.iter_mut().for_each(|t| *t = (-t.0 / t.1, w * t.1));
+                };
+                let mut steps_left = vec![];
+                if classes {
+                    steps_left = vec![(0.0, 0.0); table.n_rows() * dims];
+                    steps_left
+                        .par_chunks_mut(nq)
+                        .with_min_len(256)
+                        .enumerate()
+                        .for_each(|(i, terms)| {
+                            class_step(&pred, i / y_dims, i % y_dims, terms);
+                        });
+                }
+                let point = |left_out: Option<usize>, r: usize, d: usize| -> (f32, f32) {
+                    match (classes, left_out) {
+                        (true, None) => steps_left[r * dims + d],
+                        (true, Some(k)) => {
+                            let mut terms = vec![(0.0, 0.0); nq];
+                            class_step(&without[k], r, d / nq, &mut terms);
+                            terms[d % nq]
+                        }
+                        (false, _) => {
+                            let pred = left_out.map_or(&pred, |k| &without[k]);
+                            let y = train.y[y_at(r, stage) + d / nq];
+                            (y - pred[pred_at(r, stage) + d], weight(r))
+                        }
+                    }
                 };
                 let shrink = |h: f64| {
                     if h > 0.0 {
@@ -754,12 +824,11 @@ impl Model {
                     .zip(inputs)
                     .map(|(rows, inputs)| {
                         let constant = |d: usize, left_out: Option<usize>| {
-                            let pred = left_out.map_or(&pred, |k| &without[k]);
                             let mut res: Vec<(f32, f32)> = rows
                                 .iter()
                                 .map(|&r| r as usize)
                                 .filter(|&r| left_out.is_none_or(|k| fold(r) != k))
-                                .map(|r| (residual(pred, r, d), weight(r)))
+                                .map(|r| point(left_out, r, d))
                                 .filter(|(v, _)| !v.is_nan())
                                 .collect();
                             let (v, h) = params.objective.best_constant(d, &mut res);
@@ -773,11 +842,8 @@ impl Model {
                             let points: Vec<(f32, f32, f32)> = z
                                 .iter()
                                 .map(|&(r, z)| {
-                                    (
-                                        residual(&pred, r as usize, d) - values[d],
-                                        z,
-                                        weight(r as usize),
-                                    )
+                                    let (v, w) = point(None, r as usize, d);
+                                    (v - values[d], z, w)
                                 })
                                 .filter(|p| !p.0.is_nan())
                                 .collect();
@@ -841,7 +907,8 @@ impl Model {
                                     .zip(&along)
                                     .map(|(&r, &v)| {
                                         let tilt = slopes[d] * line.along(v).unwrap_or(0.0);
-                                        (residual(&pred, r as usize, d) - tilt, weight(r as usize))
+                                        let (v, w) = point(None, r as usize, d);
+                                        (v - tilt, w)
                                     })
                                     .filter(|(v, _)| !v.is_nan())
                                     .collect();
@@ -937,6 +1004,13 @@ impl Model {
             .map(|(i, p)| {
                 let y = &d.y[i * y_dims..][..y_dims];
                 let w = d.weight.map_or(1.0, |w| w[i]) as f64;
+                if self.params.objective.is_classes() {
+                    let seen = p.chunks(nq).zip(y).filter(|(_, y)| !y.is_nan());
+                    return seen.fold((0.0, 0.0), |(sum, n), (p, y)| {
+                        let (loss, own) = self.params.objective.class_loss(p, *y);
+                        (sum + w * loss, n + w * own)
+                    });
+                }
                 let seen = p.iter().enumerate().filter(|(o, _)| !y[o / nq].is_nan());
                 seen.fold((0.0, 0.0), |(sum, n), (o, p)| {
                     (
@@ -1019,7 +1093,11 @@ impl Model {
             }
             self.add_stage(&table, &trees[done..], stage, &mut pred);
         }
-        if self.n_quantiles() > 1 {
+        if self.params.objective.is_classes() {
+            pred.par_chunks_mut(self.n_quantiles())
+                .with_min_len(1024)
+                .for_each(softmax);
+        } else if self.n_quantiles() > 1 {
             // Quantiles are fitted independently; sorting removes crossings.
             pred.par_chunks_mut(self.n_quantiles())
                 .with_min_len(1024)

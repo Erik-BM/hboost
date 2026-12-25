@@ -7,9 +7,9 @@
                  the forecast is turned back into prices. One step model with linear leaves.
   norm-catboost  the same inputs and targets for CatBoost, one row per hour
   mean-mix-catboost, median-mix-catboost
-                 the inputs of Super for CatBoost: normalised by the mean or by the median, with the
+                 the inputs of Ensembler for CatBoost: normalised by the mean or by the median, with the
                  combination of the known series that fits the price best
-  super-catboost the average of those two, which must have run before
+  ensembler-catboost the average of those two, which must have run before
   fourier        normalised, then one model for each of the 24 Fourier weights of the day
   raw-fourier    Fourier weights without normalising
 
@@ -131,7 +131,7 @@ def level_fit(target, extra, steps):
     return best[1], m.predict(X32[out], X_future=extra[out]), best[2]
 
 
-if kind == "super-catboost":
+if kind == "ensembler-catboost":
     parts = [
         np.load(here / "trial" / f"{market}-{objective}-{k}-mix-catboost.npy") for k in ("mean", "median")
     ]

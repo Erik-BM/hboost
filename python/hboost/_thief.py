@@ -11,6 +11,7 @@ from typing import Any
 import numpy as np
 
 from . import _transform
+from ._encode import Encoders
 from ._model import HBoost, _plain, _same_length, _targets, _windows
 from ._scale import Scaler
 
@@ -29,7 +30,7 @@ class Thief:
     ----------
     model : an unfitted ``HBoost`` whose parameters every level uses. The levels above the
         steps always use ``strategy="trajectory"``. Baselines, quantiles and monotonic constraints
-        do not survive the split and are refused. ``transform`` and ``normalize`` apply once,
+        do not survive the split and are refused. ``transform``, ``normalize`` and encodings apply once,
         before the split.
     blocks : one label per step of a period; steps with the same label form a block.
     period : steps per period. The horizon must be a multiple of it, and every window's forecast
@@ -77,6 +78,10 @@ class Thief:
         """
         models = self._new_models()
         X, y = _windows(X, "X"), np.asarray(y)
+        X_future = None if X_future is None else _windows(X_future, "X_future")
+        self._encoders = Encoders.fit(self.model, X, X_future)
+        if self._encoders is not None:
+            X, X_future = self._encoders.apply(X, X_future)
         squeeze, y = y.ndim == 2, _targets(y)
         self._check_shapes(X, y.shape[1])
         history = models["steps"].target_features
@@ -87,7 +92,7 @@ class Thief:
             X = _transform.history(transform, X, self._history)
         self._scaler = None
         if self.model.normalize != "none":
-            n_future = 0 if X_future is None else _windows(X_future, "X_future").shape[2]
+            n_future = 0 if X_future is None else X_future.shape[2]
             self._scaler = Scaler.fit(
                 self.model.normalize,
                 X,
@@ -95,6 +100,7 @@ class Thief:
                 self._history,
                 self.model.normalize_future,
                 self.model.objective,
+                [] if self._encoders is None else self._encoders.encoded(False),
             )
 
         def prepare(X, y, X_future=None, weight=None):
@@ -112,6 +118,10 @@ class Thief:
             ex, ey = _windows(ex, "eval X"), _targets(np.asarray(ey))
             if ey.shape[1:] != y.shape[1:]:
                 raise ValueError(f"eval y has shape {ey.shape}, expected (N, {y.shape[1]}, {y.shape[2]})")
+            if self._encoders is not None:
+                ahead = _windows(rest[0], "eval X_future") if rest and rest[0] is not None else None
+                ex, ahead = self._encoders.apply(ex, ahead)
+                rest = [ahead, *rest[1:]]
             if transform is not None:
                 ey = _transform.apply(transform[0], ey, "transform")
                 ex = _transform.history(transform, ex, self._history)
@@ -129,11 +139,24 @@ class Thief:
 
     def predict(self, X: np.ndarray, *, X_future: np.ndarray | None = None) -> np.ndarray:
         """Forecasts laid out like the training ``y``."""
+        both, levels = self._forecasts(X, X_future)
+        out = both[0]
+        if len(both) > 1:
+            out = (1 - self.direct) * both[0] + self.direct * both[1]
+        out = self._restored(out, levels)
+        return (out[:, :, 0] if self._squeeze else out).astype(np.float32)
+
+    def _forecasts(self, X: np.ndarray, X_future: np.ndarray | None) -> tuple[list[np.ndarray], Any]:
+        """The forecast of the cascade and, if there is one, of the direct model, both on the scale of
+        training, and what ``_restored`` needs to turn them back."""
         if not hasattr(self, "models_"):
             raise ValueError("this Thief is not fitted yet")
         X = _windows(X, "X")
         horizon, n_targets = self._shape
         self._check_shapes(X, horizon)
+        if getattr(self, "_encoders", None) is not None:
+            X_future = None if X_future is None else _windows(X_future, "X_future")
+            X, X_future = self._encoders.apply(X, X_future)
         if self.model.transform is not None:
             X = _transform.history(self.model.transform, X, self._history)
         X, X_future, levels = self._scaled_inputs(X, X_future, horizon)
@@ -146,14 +169,18 @@ class Thief:
         steps = steps - (member.T @ steps)[:, :, self._codes()]
         blocks = blocks - (share[:, None] * blocks).sum(axis=2, keepdims=True)
         out = part["period"][:, :, None] + blocks[:, :, self._codes()] + steps
-        out = out.reshape(len(X), horizon, n_targets)
+        both = [out.reshape(len(X), horizon, n_targets)]
         if "direct" in part:
-            out = (1 - self.direct) * out + self.direct * part["direct"]
+            both.append(part["direct"])
+        return both, levels
+
+    def _restored(self, out: np.ndarray, levels: Any) -> np.ndarray:
+        """A forecast in the units of the target."""
         if levels is not None:
             out = self._scaler.restore(out, levels)
         if self.model.transform is not None:
             out = _transform.restore(self.model.transform, out)
-        return (out[:, :, 0] if self._squeeze else out).astype(np.float32)
+        return out
 
     def save(self, path: str | Path) -> None:
         """Write the parameters and all models to a JSON file, except the functions of ``transform``."""
@@ -168,6 +195,7 @@ class Thief:
     def _state(self) -> dict[str, Any]:
         return self.__dict__ | {
             "blocks": list(self.blocks),
+            "_encoders": None if self._encoders is None else asdict(self._encoders),
             "_scaler": None if self._scaler is None else asdict(self._scaler),
             "model": self.model._state(),
             "models_": {level: m._state() for level, m in self.models_.items()},
@@ -179,11 +207,15 @@ class Thief:
         state["models_"] = {k: HBoost._from_state(m) for k, m in state["models_"].items()}
         scaler = state.get("_scaler")  # Older files have none.
         state["_scaler"] = None if scaler is None else Scaler(**scaler)
+        encoders = state.get("_encoders")
+        state["_encoders"] = None if encoders is None else Encoders(**encoders)
         thief = cls.__new__(cls)
         thief.__dict__.update(state)
         return thief
 
     def _new_models(self) -> dict[str, HBoost]:
+        if self.model._labels:
+            raise ValueError("Thief adds up forecasts, which must be numbers, not classes")
         if len(self.blocks) != self.period or len(set(self.blocks)) < 2:
             raise ValueError(f"blocks needs a label for each of {self.period} steps, and at least two labels")
         if not 0 <= self.direct < 1:
@@ -203,11 +235,14 @@ class Thief:
                 raise ValueError("Thief does not support a baseline")
             if params["monotone"] is not None or params["monotone_future"] is not None:
                 raise ValueError("monotone constraints on the levels do not carry over to their sum")
-            for k in ("transform", "normalize", "normalize_future"):
+            whole = {"normalize": "none"} | dict.fromkeys(
+                ("transform", "normalize_future", "categorical", "categorical_future")
+            )
+            for k in whole:
                 if params[k] != getattr(self.model, k):
                     raise ValueError(f"{k} applies to all levels; set it on the model")
             self.model._check_scaling([])
-            params |= {"transform": None, "normalize": "none", "normalize_future": None}
+            params |= whole
             models[level] = HBoost(**params)
         return models
 

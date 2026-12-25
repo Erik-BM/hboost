@@ -13,12 +13,12 @@ import pandas as pd
 
 MARKETS = ["DE", "BE", "FR", "NP", "PJM"]
 # Where the forecasts are saved. The best setup is the one with the lowest error in the tuning year:
-# Super for hBoost, and the same inputs and average for CatBoost.
+# Ensembler for hBoost, and the same inputs and average for CatBoost.
 MODELS = {
     "hboost": "forecasts/{market}-hboost-{objective}-step-linear.npy",
-    "hboost best": "forecasts/{market}-hboost-{objective}-super.npy",
+    "hboost best": "forecasts/{market}-hboost-{objective}-ensembler.npy",
     "catboost": "forecasts/{market}-catboost-{objective}.npy",
-    "catboost best": "trial/{market}-{objective}-super-catboost.npy",
+    "catboost best": "trial/{market}-{objective}-ensembler-catboost.npy",
     "xgboost": "forecasts/{market}-xgboost-{objective}.npy",
     "lightgbm": "forecasts/{market}-lightgbm-{objective}.npy",
 }

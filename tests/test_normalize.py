@@ -4,7 +4,6 @@ import warnings
 
 import numpy as np
 import pytest
-
 from hboost import HBoost, Thief
 
 PEAK = [0] * 8 + [1] * 12 + [0] * 4

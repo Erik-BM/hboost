@@ -69,7 +69,7 @@ VARIANTS = {
     "step-linear-median": dict(strategy="step", linear_leaves=True, normalize="median"),
     "thief-median": dict(strategy="step", linear_leaves=True, normalize="median", thief=0.5),
     # The average of both, which also see the combination of the known series that fits the price best.
-    "super": dict(strategy="step", linear_leaves=True, normalize="both"),
+    "ensembler": dict(strategy="step", linear_leaves=True, normalize="both"),
     "linear-tree": dict(linear_tree=True),
 }
 
@@ -89,8 +89,7 @@ os.environ["RAYON_NUM_THREADS"] = os.environ["OMP_NUM_THREADS"] = str(args.threa
 
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
-
-from hboost import HBoost, Super, Thief, make_windows  # noqa: E402
+from hboost import Ensembler, HBoost, Thief, make_windows  # noqa: E402
 
 # Directions of the future inputs: two series, which differ between the markets, and the weekday.
 DIRECTIONS = {
@@ -225,7 +224,7 @@ def fit_setup(setup, train, rounds, size, colsample, val):
     if every:
         kinds = ["mean", "median"]
         split = np.reshape(rounds, (2, 4)).tolist() if several else []
-        m = Super(m, blocks, rounds={k: dict(zip(names, r)) for k, r in zip(kinds, split)} or None)
+        m = Ensembler(m, blocks, rounds={k: dict(zip(names, r)) for k, r in zip(kinds, split)} or None)
         m.fit(X, y, X_future=F, eval_set=val)
         best = [r for k in kinds for r in m.rounds_[k].values()]
         return (lambda d: m.predict(d[0], X_future=d[2])[:, :, 0]), best

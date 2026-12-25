@@ -1,6 +1,5 @@
 import numpy as np
 import pytest
-
 from hboost import make_windows, rolling_origin_splits
 
 

@@ -2,8 +2,7 @@ import pickle
 
 import numpy as np
 import pytest
-
-from hboost import HBoost, Super, Thief, make_windows
+from hboost import Ensembler, HBoost, Thief, make_windows
 from hboost._windows import compact
 
 PEAK = [0] * 8 + [1] * 12 + [0] * 4
@@ -97,7 +96,7 @@ def test_gaps_stay_gaps_and_quantiles_stay_in_order():
     assert np.isfinite(pred).all() and (np.diff(pred, axis=-1) >= 0).all()
 
 
-def test_thief_transforms_once_and_super_passes_it_on():
+def test_thief_transforms_once_and_ensembler_passes_it_on():
     data = prices()
     made = data.copy()
     made[:, 0] = slog(made[:, 0])
@@ -112,17 +111,20 @@ def test_thief_transforms_once_and_super_passes_it_on():
     want = fit(t).predict(t.X, X_future=t.X_future)
     np.testing.assert_allclose(got, sexp(want), rtol=2e-3, atol=2e-3)
 
-    both = Super(small(transform=SLOG), PEAK).fit(w.X, w.y, X_future=w.X_future)
+    both = Ensembler(small(transform=SLOG), PEAK).fit(w.X, w.y, X_future=w.X_future)
+    # Every forecast is turned back before the four are averaged.
     parts = [
-        Thief(small(transform=SLOG, normalize=by), PEAK)
-        .fit(w.X, w.y, X_future=w.X_future)
-        .predict(w.X, X_future=w.X_future)
+        model.fit(w.X, w.y, X_future=w.X_future).predict(w.X, X_future=w.X_future)
         for by in ("mean", "median")
+        for model in (
+            Thief(small(transform=SLOG, normalize=by), PEAK, direct=0),
+            small(transform=SLOG, normalize=by),
+        )
     ]
-    np.testing.assert_allclose(both.predict(w.X, X_future=w.X_future), sum(parts) / 2, rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(both.predict(w.X, X_future=w.X_future), sum(parts) / 4, rtol=1e-3, atol=1e-3)
 
 
-@pytest.mark.parametrize("wrap", [lambda m: m, lambda m: Thief(m, PEAK), lambda m: Super(m, PEAK)])
+@pytest.mark.parametrize("wrap", [lambda m: m, lambda m: Thief(m, PEAK), lambda m: Ensembler(m, PEAK)])
 def test_functions_are_given_again_when_loading(wrap, tmp_path):
     w = windows()
     model = wrap(small(transform=SLOG)).fit(w.X, w.y, X_future=w.X_future)

@@ -12,6 +12,7 @@ from typing import Any
 import numpy as np
 
 from . import _core, _transform
+from ._encode import Categorical, Encoders
 from ._scale import KINDS, Scaler
 from ._windows import compact, purge_gap
 
@@ -64,6 +65,12 @@ class HBoost:
         are no longer stored once.
     normalize_future : ``{feature of X_future: feature of X}``, future inputs to put on the scale of
         a past feature, such as a load forecast on that of the load. Needs ``normalize``.
+    categorical, categorical_future : features of ``X`` and ``X_future`` that hold category codes, as a
+        list or as ``{feature: encoding}``. ``"fourier"``, the default, gives every category
+        ``fourier_dim`` random Fourier features, ``"onehot"`` a column of its own, ``"ordinal"`` its rank
+        and ``"count"`` its share of the training data. A function gets the sorted codes and returns
+        a row of numbers for each. Categories that training did not see count as missing.
+    fourier_dim : random Fourier features per categorical feature.
     target_features : input feature holding the history of each target, needed by ``baseline``,
         ``normalize`` and ``transform``. Defaults to ``0..K``.
     subsample, subsample_block : fraction of windows per tree, drawn in blocks of consecutive
@@ -77,6 +84,8 @@ class HBoost:
     After fitting, ``n_rounds_`` is the number of boosting rounds kept and ``n_trees_`` the number
     of trees. They differ for ``strategy="causal"``.
     """
+
+    _labels = False  # Whether the targets are classes.
 
     def __init__(
         self,
@@ -110,18 +119,27 @@ class HBoost:
         transform: _transform.Transform | None = None,
         normalize: str = "none",
         normalize_future: Mapping[int, int] | None = None,
+        categorical: Categorical | None = None,
+        categorical_future: Categorical | None = None,
+        fourier_dim: int = 8,
         target_features: Sequence[int] | None = None,
         early_stopping_rounds: int = 0,
         validation_fraction: float = 0.1,
         seed: int = 0,
     ) -> None:
         values = locals()
-        for name in self._param_names():
+        for name in HBoost._defaults():
             setattr(self, name, values[name])
 
     @classmethod
+    def _defaults(cls) -> dict[str, Any]:
+        """Every parameter with its default."""
+        signature = inspect.signature(HBoost.__init__).parameters
+        return {name: p.default for name, p in signature.items() if name != "self"}
+
+    @classmethod
     def _param_names(cls) -> list[str]:
-        return [p for p in inspect.signature(HBoost.__init__).parameters if p != "self"]
+        return list(cls._defaults())
 
     def get_params(self, deep: bool = True) -> dict[str, Any]:
         return {name: getattr(self, name) for name in self._param_names()}
@@ -135,9 +153,9 @@ class HBoost:
         return self
 
     def __repr__(self) -> str:
-        defaults = inspect.signature(HBoost.__init__).parameters
-        changed = {k: v for k, v in self.get_params().items() if v != defaults[k].default}
-        return f"HBoost({', '.join(f'{k}={v!r}' for k, v in changed.items())})"
+        defaults = self._defaults()
+        changed = {k: v for k, v in self.get_params().items() if v is not defaults[k] and v != defaults[k]}
+        return f"{type(self).__name__}({', '.join(f'{k}={v!r}' for k, v in changed.items())})"
 
     def fit(
         self,
@@ -168,6 +186,13 @@ class HBoost:
         n_future = 0 if X_future is None else X_future.shape[2]
         params["monotone"] = _directions(self.monotone, X.shape[2], "monotone")
         params["monotone_future"] = _directions(self.monotone_future, n_future, "monotone_future")
+        encoders = Encoders.fit(self, X, X_future)
+        if encoders is not None:
+            X, X_future = encoders.apply(X, X_future)
+            for signs, a in (("monotone", X), ("monotone_future", X_future)):
+                if params[signs]:
+                    params[signs] += [0] * (a.shape[2] - len(params[signs]))
+            n_future = 0 if X_future is None else X_future.shape[2]
         self._check_scaling(params["monotone"])
         if self.transform is not None:
             y = _transform.target(self.transform, y)
@@ -183,6 +208,8 @@ class HBoost:
             _same_length(X=ex, y=ey, X_future=ef, sample_weight=ew)
             if ey.shape[1:] != y.shape[1:]:
                 raise ValueError(f"eval y has shape {ey.shape}, expected (N, {horizon}, {n_targets})")
+            if encoders is not None:
+                ex, ef = encoders.apply(ex, ef)
             if self.transform is not None:
                 ey = _transform.apply(self.transform[0], ey, "transform")
                 ex = self._forward(ex, n_targets)
@@ -196,7 +223,13 @@ class HBoost:
         if self.normalize != "none":
             targets = params["target_features"]
             scaler = Scaler.fit(
-                self.normalize, fitted[0], n_future, targets, self.normalize_future, self.objective
+                self.normalize,
+                fitted[0],
+                n_future,
+                [] if self._labels else targets,
+                self.normalize_future,
+                "classes" if self._labels else self.objective,
+                [] if encoders is None else encoders.encoded(False),
             )
             fitted, units[0] = self._scaled(scaler, *fitted)
             if held_out is not None:
@@ -228,6 +261,7 @@ class HBoost:
             n_targets,
             on_round,
         )
+        self._encoders = encoders
         self._scaler = scaler
         self._squeeze = squeeze
         self._shape = (horizon, n_targets)
@@ -244,6 +278,8 @@ class HBoost:
         X = _windows(X, "X")
         X_future = None if X_future is None else _windows(X_future, "X_future")
         _same_length(X=X, X_future=X_future)
+        if getattr(self, "_encoders", None) is not None:
+            X, X_future = self._encoders.apply(X, X_future)
         if self.transform is not None:
             X = self._forward(X, self._shape[1])
         scaler = getattr(self, "_scaler", None)
@@ -251,10 +287,8 @@ class HBoost:
             levels = scaler.levels(X)
             X, X_future = self._scaled_inputs(scaler, levels, X, X_future, self._shape[0])
         flat = model.predict(compact(X), None if X_future is None else compact(X_future))
-        out = flat.reshape(
-            len(X), *self._shape, *([len(self.quantiles)] if self.objective == "quantile" else [])
-        )
-        if scaler is not None:
+        out = flat.reshape(len(X), *self._shape, *self._last_axis())
+        if scaler is not None and not self._labels:
             out = scaler.restore(out, levels)
         if self.transform is not None:
             out = _transform.restore(self.transform, out)
@@ -263,6 +297,7 @@ class HBoost:
     def feature_importances(self) -> list[dict[str, Any]]:
         """Total gain and number of splits per split feature, largest gain first."""
         found = json.loads(self._fitted().importance_json())
+        encoders = getattr(self, "_encoders", None)
         scaler = getattr(self, "_scaler", None)
         for i, item in enumerate(found if scaler is not None else []):
             level = item["feature"] - scaler.n_future if item["kind"].startswith("future") else -1
@@ -270,6 +305,12 @@ class HBoost:
                 stat, feature = divmod(level, len(scaler.spread))
                 own = dict(kind="level", feature=feature, stat=("center", "spread")[stat])
                 found[i] = own | {k: item[k] for k in ("gain", "splits")}
+        for item in found if encoders is not None else []:
+            if "feature" in item:
+                ahead = item["kind"].startswith("future")
+                item["feature"], number = encoders.source(item["feature"], ahead)
+                if number is not None:
+                    item["encoding"] = number
         return found
 
     def save(self, path: str | Path) -> None:
@@ -283,8 +324,12 @@ class HBoost:
         return cls._from_state(json.loads(Path(path).read_text()), transform)
 
     def _state(self) -> dict[str, Any]:
-        """What a JSON file holds; of ``transform`` only that there is one."""
-        return self.__getstate__() | {"transform": None if self.transform is None else True}
+        """What a JSON file holds; of functions only that there is one."""
+        return self.__getstate__() | {
+            "transform": None if self.transform is None else True,
+            "categorical": _named(self.categorical),
+            "categorical_future": _named(self.categorical_future),
+        }
 
     @classmethod
     def _from_state(cls, state: dict[str, Any], transform: _transform.Transform | None = None) -> HBoost:
@@ -311,6 +356,8 @@ class HBoost:
             state["_model"] = state["_model"].to_json()
         if state.get("_scaler") is not None:
             state["_scaler"] = asdict(state["_scaler"])
+        if state.get("_encoders") is not None:
+            state["_encoders"] = asdict(state["_encoders"])
         return state
 
     def __setstate__(self, state: dict[str, Any]) -> None:
@@ -319,6 +366,8 @@ class HBoost:
             state["_model"] = _core.Model.from_json(state["_model"])
         if state.get("_scaler") is not None:
             state["_scaler"] = Scaler(**state["_scaler"])
+        if state.get("_encoders") is not None:
+            state["_encoders"] = Encoders(**state["_encoders"])
         self.__dict__.update(state)
 
     def _forward(self, X: np.ndarray, n_targets: int = 1) -> np.ndarray:
@@ -339,8 +388,10 @@ class HBoost:
 
     def _scaled(self, scaler, X, y, X_future, weight):
         levels = scaler.levels(X)
-        weight, unit = scaler.weigh(weight, levels)
         X, X_future = self._scaled_inputs(scaler, levels, X, X_future, y.shape[1])
+        if self._labels:
+            return (X, y, X_future, weight), 1.0
+        weight, unit = scaler.weigh(weight, levels)
         return (X, scaler.shrink(y, levels), X_future, weight), unit
 
     def _fitted(self) -> _core.Model:
@@ -362,7 +413,11 @@ class HBoost:
             )
         return slice(0, start - gap), slice(start, n)
 
-    def _core_params(self, n_targets: int) -> dict[str, Any]:
+    def _last_axis(self) -> list[int]:
+        """What a forecast has beyond ``(N, T_out, K)``."""
+        return [len(self.quantiles)] if self.objective == "quantile" else []
+
+    def _core_objective(self) -> Any:
         if self.objective not in _OBJECTIVES:
             raise ValueError(f"objective must be one of {_OBJECTIVES}, got {self.objective!r}")
         objective: Any = self.objective
@@ -372,7 +427,10 @@ class HBoost:
             objective = {"quantile": [float(q) for q in self.quantiles]}
         elif objective == "huber":
             objective = {"huber": float(self.huber_delta)}
+        return objective
 
+    def _core_params(self, n_targets: int) -> dict[str, Any]:
+        objective = self._core_objective()
         baseline: Any = self.baseline
         if isinstance(baseline, (tuple, list)) and len(baseline) == 2 and baseline[0] == "seasonal":
             baseline = {"seasonal": int(baseline[1])}
@@ -413,6 +471,13 @@ def _directions(given: Any, n_features: int, name: str) -> list[int]:
     if len(given) != n_features or not set(given) <= {-1, 0, 1}:
         raise ValueError(f"{name} needs -1, 0 or 1 for each of {n_features} features, got {given}")
     return given
+
+
+def _named(categorical: Categorical | None) -> Any:
+    """Without functions, whose results the fitted tables hold."""
+    if not isinstance(categorical, Mapping):
+        return categorical
+    return {f: "custom" if callable(how) else how for f, how in categorical.items()}
 
 
 def _plain(v: Any) -> Any:

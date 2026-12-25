@@ -1,0 +1,148 @@
+"""Boosted trees that forecast classes."""
+
+from __future__ import annotations
+
+import inspect
+from collections.abc import Mapping
+from typing import Any
+
+import numpy as np
+
+from ._model import HBoost
+
+_LOSSES = ("log_loss", "focal", "direction")
+# What only makes sense for a target that is a number.
+_NUMBERS = (
+    "objective quantiles huber_delta monotone monotone_future baseline transform target_features"
+).split()
+
+
+class HBoostClassifier(HBoost):
+    """Gradient boosted trees that forecast a class for every step and target.
+
+    ``y`` holds labels of any type; NaN and None are ignored. All targets share the same classes.
+
+    Parameters
+    ----------
+    objective : ``"log_loss"``; ``"focal"``, which cares less about windows that are already right; or
+        ``"direction"`` for the labels -1, 0 and 1. That one is the log loss plus ``mu`` times the
+        probability of the opposite direction, so that calling a rise a fall costs more than
+        calling it flat.
+    mu : extra cost of the opposite direction. 0 leaves the plain log loss.
+    gamma : how strongly ``"focal"`` turns away from easy windows. 0 leaves the plain log loss.
+    class_weight : ``{label: weight}``, with 1 for labels it leaves out, or ``"balanced"``, which
+        makes all classes count the same.
+    **params : those of ``HBoost`` that do not need a numeric target. ``normalize`` scales the inputs.
+
+    After fitting, ``classes_`` holds the labels in the order of ``predict_proba``.
+    """
+
+    _labels = True
+
+    def __init__(
+        self,
+        *,
+        objective: str = "log_loss",
+        mu: float = 1.0,
+        gamma: float = 2.0,
+        class_weight: Mapping[Any, float] | str | None = None,
+        **params: Any,
+    ) -> None:
+        unknown = params.keys() - (HBoost._defaults().keys() - set(_NUMBERS))
+        if unknown:
+            raise TypeError(f"HBoostClassifier does not take {', '.join(sorted(unknown))}")
+        super().__init__(**params)
+        self.objective = objective
+        self.mu = mu
+        self.gamma = gamma
+        self.class_weight = class_weight
+
+    @classmethod
+    def _defaults(cls) -> dict[str, Any]:
+        signature = inspect.signature(cls.__init__).parameters
+        own = {n: p.default for n, p in signature.items() if p.kind is p.KEYWORD_ONLY}
+        return own | {n: v for n, v in HBoost._defaults().items() if n not in _NUMBERS}
+
+    def fit(self, X, y, *, eval_set=None, **kwargs) -> HBoostClassifier:
+        """Train on windows in time order. The arguments are those of ``HBoost.fit``, with labels in
+        ``y`` and in ``eval_set``."""
+        if self.objective not in _LOSSES:
+            raise ValueError(f"objective must be one of {_LOSSES}, got {self.objective!r}")
+        y = np.asarray(y)
+        seen = np.unique(y[~_missing(y)])
+        if self.objective == "direction":
+            if not np.isin(seen, [-1, 0, 1]).all():
+                raise ValueError(f"the direction loss needs the labels -1, 0 and 1, got {seen[:5]}")
+            seen = np.array([-1, 0, 1])
+        elif len(seen) < 2:
+            raise ValueError(f"classification needs at least two classes, got {list(seen)}")
+        elif seen.dtype.kind == "f" and (seen == np.round(seen)).all():
+            seen = seen.astype(int)  # Whole numbers that shared an array with NaN.
+        self.classes_ = seen
+        codes = self._codes(y)
+        self._weights = self._class_weights(codes)
+        if eval_set is not None:
+            eval_set = (eval_set[0], self._codes(np.asarray(eval_set[1])), *eval_set[2:])
+        super().fit(X, codes, eval_set=eval_set, **kwargs)
+        return self
+
+    def predict_proba(self, X: np.ndarray, *, X_future: np.ndarray | None = None) -> np.ndarray:
+        """Probabilities laid out like the training ``y``, plus a last axis for ``classes_``."""
+        return super().predict(X, X_future=X_future)
+
+    def predict(self, X: np.ndarray, *, X_future: np.ndarray | None = None) -> np.ndarray:
+        """The most likely label, laid out like the training ``y``."""
+        return self.classes_[self.predict_proba(X, X_future=X_future).argmax(axis=-1)]
+
+    def _codes(self, y: np.ndarray) -> np.ndarray:
+        """Position of every label in ``classes_``; NaN where it is missing."""
+        missing = _missing(y)
+        labels = y[~missing]
+        if not np.isin(labels, self.classes_).all():
+            new = np.setdiff1d(labels, self.classes_)
+            raise ValueError(f"labels {list(new[:5])} are not in training")
+        out = np.full(y.shape, np.nan, np.float32)
+        out[~missing] = np.searchsorted(self.classes_, labels)
+        return out
+
+    def _class_weights(self, codes: np.ndarray) -> list[float]:
+        given, n = self.class_weight, len(self.classes_)
+        if given is None:
+            return [1.0] * n
+        if isinstance(given, str) and given == "balanced":
+            count = np.bincount(codes[~np.isnan(codes)].astype(int), minlength=n)
+            return (count.sum() / (n * np.maximum(count, 1))).tolist()
+        if not isinstance(given, Mapping) or any(k not in self.classes_ for k in given):
+            raise ValueError(
+                f"class_weight must be 'balanced' or map labels among {list(self.classes_)}, got {given!r}"
+            )
+        return [float(given.get(c, 1.0)) for c in self.classes_.tolist()]
+
+    def _core_objective(self) -> Any:
+        loss = {"log_loss": "logloss", "focal": {"focal": self.gamma}, "direction": {"direction": self.mu}}
+        return {"classes": {"loss": loss[self.objective], "weights": self._weights}}
+
+    def _last_axis(self) -> list[int]:
+        return [len(self.classes_)]
+
+    def _state(self) -> dict[str, Any]:
+        state = super()._state()
+        if isinstance(self.class_weight, Mapping):  # JSON only has text as keys.
+            state["class_weight"] = [[k, v] for k, v in self.class_weight.items()]
+        return state
+
+    @classmethod
+    def _from_state(cls, state: dict[str, Any], transform: Any = None) -> HBoostClassifier:
+        if isinstance(state.get("class_weight"), list):
+            state["class_weight"] = {}, state["class_weight"]
+        model = super()._from_state(state, transform)
+        if isinstance(model.class_weight, tuple):
+            model.class_weight = dict(model.class_weight[1])
+        if hasattr(model, "classes_"):
+            model.classes_ = np.array(model.classes_)
+        return model
+
+
+def _missing(y: np.ndarray) -> np.ndarray:
+    # Only NaN differs from itself.
+    return (y != y) | (y == None) if y.dtype.kind == "O" else y != y  # noqa: E711

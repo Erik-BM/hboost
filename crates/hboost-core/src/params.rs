@@ -23,6 +23,23 @@ pub enum Objective {
     L1,
     Huber(f32),
     Quantile(Vec<f32>),
+    /// Targets are class numbers from 0; the trees add up to one score per class, and a softmax
+    /// turns those into probabilities. One weight per class.
+    Classes {
+        loss: ClassLoss,
+        weights: Vec<f32>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ClassLoss {
+    /// `-ln p`, with `p` the probability of the true class.
+    LogLoss,
+    /// `-(1 - p)^gamma ln p`, which cares less about windows that are already right.
+    Focal(f32),
+    /// Down, flat and up. `-ln p`, plus `mu` times the probability of the opposite direction.
+    Direction(f32),
 }
 
 /// Forecast computed from the window itself; the trees learn the deviation from it.
@@ -199,6 +216,44 @@ impl Params {
                     && q.windows(2).all(|w| w[0] < w[1]),
                 "quantiles must be increasing and strictly between 0 and 1"
             ),
+            Objective::Classes { loss, weights } => {
+                ensure!(
+                    weights.len() >= 2,
+                    "classification needs at least two classes"
+                );
+                ensure!(
+                    weights.iter().all(|w| *w > 0.0 && w.is_finite()),
+                    "class weights must be positive"
+                );
+                match loss {
+                    ClassLoss::LogLoss => {}
+                    ClassLoss::Focal(gamma) => ensure!(
+                        *gamma >= 0.0 && gamma.is_finite(),
+                        "gamma must be non-negative"
+                    ),
+                    ClassLoss::Direction(mu) => {
+                        ensure!(
+                            weights.len() == 3,
+                            "the direction loss needs three classes: down, flat and up"
+                        );
+                        ensure!(*mu >= 0.0 && mu.is_finite(), "mu must be non-negative");
+                    }
+                }
+                let n = weights.len() as f32;
+                ensure!(
+                    (d.y.iter()).all(|y| y.is_nan() || (*y >= 0.0 && *y < n && y.fract() == 0.0)),
+                    "targets must be class numbers from 0 to {}",
+                    n - 1.0
+                );
+                ensure!(
+                    self.baseline == Baseline::None,
+                    "classification does not support a baseline"
+                );
+                ensure!(
+                    !self.constrained(),
+                    "monotone constraints hold for scores, not for the probabilities of classes"
+                );
+            }
             _ => {}
         }
         if self.baseline != Baseline::None {
