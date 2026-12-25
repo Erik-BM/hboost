@@ -25,64 +25,85 @@ class HBoost:
 
     Parameters
     ----------
-    objective : ``"l2"``, ``"l1"``, ``"huber"`` or ``"quantile"``.
-    quantiles : increasing levels in (0, 1); required by ``"quantile"``.
-    huber_delta : residual size at which the Huber loss turns linear.
-    strategy : ``"trajectory"`` grows one tree per round for the whole horizon, each leaf holding
-        a ``(T_out, K)`` trajectory. ``"step"`` treats every (window, step) pair as a row, which
-        lets splits use the forecast step, step-aligned ``X_future`` and ``seasonal_lags``.
-        ``"causal"`` grows one tree per step and round. Each step starts from the forecast of the
-        step before and boosts what is left, so no step depends on a later one or its inputs.
-    lags : raw lags available to splits, 0 being the last observed step. Default: all.
-    rolling_windows, rolling_stats : trailing summaries offered next to raw lags. Statistics are
-        ``"mean"``, ``"std"``, ``"min"``, ``"max"`` and ``"diff"`` (last minus first).
-    seasonal_lags : seasons ``s`` for which a step sees the latest observation at its own phase
-        (``strategy="step"`` only).
-    neighbors : steps on either side whose forecast from the previous round a step may look at, as
-        ``n`` or ``(before, after)`` (``strategy="step"`` only). ``(n, 0)`` only looks back.
-    extrapolate : let a leaf that reaches the outermost bin of an input continue as a straight line,
-        up to twice as far beyond the bin's edge as the training data.
-    linear_leaves : give every leaf a slope in the past or future input, among those it was split on,
-        that fits best. Without ``extrapolate`` the line ends where the leaf's training data does.
-        ``False`` keeps leaves constant.
-    monotone, monotone_future : inputs of ``X`` and ``X_future`` with which forecasts may only rise
-        (1) or only fall (-1), as one entry per feature or ``{feature: direction}``. Every step and
-        quantile obeys. In ``X`` this covers all lags of the feature and rules out its rolling
-        ``"std"`` and ``"diff"``.
-    baseline : ``"none"``, ``"last"``, ``"mean"`` or ``("seasonal", s)``. Trees learn the deviation
-        from this forecast, which lets the model follow levels it was not trained on.
-    transform : ``(function, inverse)``, for instance ``(np.arcsinh, np.sinh)``. The model learns the
-        function of the target and of its own past in ``X``, and the inverse turns the forecast back.
-        It comes before ``baseline`` and ``normalize``. Both functions take an array and return one of
-        the same shape, and the first must rise with its input. The loss is that of the transformed
-        target: with ``"l2"`` the forecast is no longer the mean, which matters for skewed targets,
-        while a median or quantile stays one.
-    normalize : ``"none"``, or put every window on a common scale: subtract the center of each past
-        feature, divide by its spread, and turn the forecast back. ``"mean"`` takes the mean and
-        standard deviation, ``"median"`` the median and interquartile range, which a single spike
-        does not move. Both numbers become inputs as well. Helps when level and spread drift. The
-        loss keeps its original units. Not for ``"huber"`` or ``monotone``, and windows that overlap
-        are no longer stored once.
-    normalize_future : ``{feature of X_future: feature of X}``, future inputs to put on the scale of
-        a past feature, such as a load forecast on that of the load. Needs ``normalize``.
-    categorical, categorical_future : features of ``X`` and ``X_future`` that hold category codes, as a
-        list or as ``{feature: encoding}``. ``"fourier"``, the default, gives every category
-        ``fourier_dim`` random Fourier features, ``"onehot"`` a column of its own, ``"ordinal"`` its rank
-        and ``"count"`` its share of the training data. A function gets the sorted codes and returns
-        a row of numbers for each. Categories that training did not see count as missing.
-    fourier_dim : random Fourier features per categorical feature.
-    target_features : input feature holding the history of each target, needed by ``baseline``,
-        ``normalize`` and ``transform``. Defaults to ``0..K``.
-    subsample, subsample_block : fraction of windows per tree, drawn in blocks of consecutive
-        windows. The default block covers one horizon.
-    sketch_dim : gradient dimensions used to search splits (1, 2, 4, 8 or 16). Leaf values always
-        use every output.
-    early_stopping_rounds : 0 disables it. Without an ``eval_set``, the latest
-        ``validation_fraction`` of the windows is held out and training windows whose targets
-        overlap it are dropped.
+    objective
+        ``"l2"``, ``"l1"``, ``"huber"`` or ``"quantile"``.
+    quantiles
+        Increasing levels in (0, 1); required by ``"quantile"``.
+    huber_delta
+        Residual size at which the Huber loss turns linear.
+    strategy
+        ``"trajectory"`` grows one tree per round for the whole horizon, each leaf holding a ``(T_out, K)``
+        trajectory. ``"step"`` treats every (window, step) pair as a row, which lets splits use the forecast
+        step, step-aligned ``X_future`` and ``seasonal_lags``. ``"causal"`` grows one tree per step and
+        round. Each step starts from the forecast of the step before and boosts what is left, so no step
+        depends on a later one or its inputs.
+    lags
+        Raw lags available to splits, 0 being the last observed step. Default: all.
+    rolling_windows, rolling_stats
+        Trailing summaries offered next to raw lags. Statistics are ``"mean"``, ``"std"``, ``"min"``,
+        ``"max"`` and ``"diff"`` (last minus first).
+    seasonal_lags
+        Seasons ``s`` for which a step sees the latest observation at its own phase (``strategy="step"``
+        only).
+    neighbors
+        Steps on either side whose forecast from the previous round a step may look at, as ``n`` or
+        ``(before, after)`` (``strategy="step"`` only). ``(n, 0)`` only looks back.
+    extrapolate
+        Let a leaf that reaches the outermost bin of an input continue as a straight line, up to twice as
+        far beyond the bin's edge as the training data.
+    linear_leaves
+        Give every leaf a slope in the past or future input, among those it was split on, that fits best.
+        Without ``extrapolate`` the line ends where the leaf's training data does. ``False`` keeps leaves
+        constant.
+    monotone, monotone_future
+        Inputs of ``X`` and ``X_future`` with which forecasts may only rise (1) or only fall (-1), as one
+        entry per feature or ``{feature: direction}``. Every step and quantile obeys. In ``X`` this covers
+        all lags of the feature and rules out its rolling ``"std"`` and ``"diff"``.
+    baseline
+        ``"none"``, ``"last"``, ``"mean"`` or ``("seasonal", s)``. Trees learn the deviation from this
+        forecast, which lets the model follow levels it was not trained on.
+    transform
+        ``(function, inverse)``, for instance ``(np.arcsinh, np.sinh)``. The model learns the function of
+        the target and of its own past in ``X``, and the inverse turns the forecast back. It comes before
+        ``baseline`` and ``normalize``. Both functions take an array and return one of the same shape, and
+        the first must rise with its input. The loss is that of the transformed target: with ``"l2"`` the
+        forecast is no longer the mean, which matters for skewed targets, while a median or quantile stays
+        one.
+    normalize
+        ``"none"``, or put every window on a common scale: subtract the center of each past feature, divide
+        by its spread, and turn the forecast back. ``"mean"`` takes the mean and standard deviation,
+        ``"median"`` the median and interquartile range, which a single spike does not move. Both numbers
+        become inputs as well. Helps when level and spread drift. The loss keeps its original units. Not for
+        ``"huber"`` or ``monotone``, and windows that overlap are no longer stored once.
+    normalize_future
+        ``{feature of X_future: feature of X}``, future inputs to put on the scale of a past feature, such
+        as a load forecast on that of the load. Needs ``normalize``.
+    categorical, categorical_future
+        Features of ``X`` and ``X_future`` that hold category codes, as a list or as ``{feature:
+        encoding}``. ``"fourier"``, the default, gives every category ``fourier_dim`` random Fourier
+        features, ``"onehot"`` a column of its own, ``"ordinal"`` its rank and ``"count"`` its share of the
+        training data. A function gets the sorted codes and returns a row of numbers for each. Categories
+        that training did not see count as missing.
+    fourier_dim
+        Random Fourier features per categorical feature.
+    target_features
+        Input feature holding the history of each target, needed by ``baseline``, ``normalize`` and
+        ``transform``. Defaults to ``0..K``.
+    subsample, subsample_block
+        Fraction of windows per tree, drawn in blocks of consecutive windows. The default block covers one
+        horizon.
+    sketch_dim
+        Gradient dimensions used to search splits (1, 2, 4, 8 or 16). Leaf values always use every output.
+    early_stopping_rounds
+        0 disables it. Without an ``eval_set``, the latest ``validation_fraction`` of the windows is held
+        out and training windows whose targets overlap it are dropped.
 
-    After fitting, ``n_rounds_`` is the number of boosting rounds kept and ``n_trees_`` the number
-    of trees. They differ for ``strategy="causal"``.
+    Attributes
+    ----------
+    n_rounds_
+        Number of boosting rounds kept.
+    n_trees_
+        Number of trees, which differs from ``n_rounds_`` for ``strategy="causal"``.
     """
 
     _labels = False  # Whether the targets are classes.
@@ -321,6 +342,7 @@ class HBoost:
 
     @classmethod
     def load(cls, path: str | Path, *, transform: _transform.Transform | None = None) -> HBoost:
+        """Read a saved model. ``transform`` is needed again if the model had one."""
         return cls._from_state(json.loads(Path(path).read_text()), transform)
 
     def _state(self) -> dict[str, Any]:

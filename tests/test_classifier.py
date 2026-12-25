@@ -23,7 +23,7 @@ def small(**params):
 
 
 @pytest.mark.parametrize("strategy", ["step", "trajectory", "causal"])
-@pytest.mark.parametrize("objective", ["log_loss", "focal", "direction"])
+@pytest.mark.parametrize("objective", ["log_loss", "focal", "opposite_penalty"])
 def test_every_loss_and_strategy_learns_the_classes(strategy, objective):
     X, y, F = moves()
     model = small(strategy=strategy, objective=objective, n_estimators=80)
@@ -45,7 +45,7 @@ def test_the_penalty_trades_wrong_directions_for_flat_calls():
     y = np.where(rng.random((6000, 1)) < 0.25, 0, np.where(up, 1, -1))
 
     def wrong(mu):
-        model = small(objective="direction", mu=mu, n_estimators=60).fit(X[:4000], y[:4000])
+        model = small(objective="opposite_penalty", mu=mu, n_estimators=60).fit(X[:4000], y[:4000])
         p = model.predict(X[4000:])
         return (p * y[4000:] == -1).mean(), (p == 0).mean()
 
@@ -96,7 +96,7 @@ def test_normalising_scales_the_inputs_only():
     "params, message",
     [
         (dict(objective="l2"), "objective"),
-        (dict(objective="direction", mu=-1), "mu"),
+        (dict(objective="opposite_penalty", mu=-1), "mu"),
         (dict(objective="focal", gamma=-1), "gamma"),
         (dict(class_weight={7: 1}), "class_weight"),
         (dict(class_weight="even"), "class_weight"),
@@ -113,7 +113,7 @@ def test_labels_and_wrappers_that_do_not_fit_are_rejected():
     with pytest.raises(TypeError, match="quantiles"):
         HBoostClassifier(quantiles=[0.5])
     with pytest.raises(ValueError, match="-1, 0 and 1"):
-        small(objective="direction").fit(X, y + 1, X_future=F)
+        small(objective="opposite_penalty").fit(X, y + 1, X_future=F)
     with pytest.raises(ValueError, match="two classes"):
         small().fit(X, np.ones_like(y), X_future=F)
     with pytest.raises(ValueError, match="not in training"):
@@ -124,10 +124,10 @@ def test_labels_and_wrappers_that_do_not_fit_are_rejected():
             wrap(small(), PEAK).fit(np.zeros((40, 48, 1)), days)
 
 
-def test_the_direction_loss_works_with_only_two_directions_seen():
+def test_the_opposite_penalty_works_with_only_two_directions_seen():
     X, y, F = moves(400)
     y = np.where(y == 0, 1, y)
-    model = small(objective="direction").fit(X, y, X_future=F)
+    model = small(objective="opposite_penalty").fit(X, y, X_future=F)
     np.testing.assert_array_equal(model.classes_, [-1, 0, 1])
     assert model.predict_proba(X, X_future=F)[..., 1].max() < 0.1
 
@@ -136,4 +136,4 @@ def test_readme_case_from_a_series():
     price = np.cumsum(np.random.default_rng(0).normal(size=3000))
     move = np.sign(np.diff(price, prepend=0)).astype(int)
     w = make_windows(np.column_stack([price, move]), 24, 6, stride=6, targets=[1])
-    assert small(objective="direction").fit(w.X, w.y).predict(w.X).shape == w.y.shape
+    assert small(objective="opposite_penalty").fit(w.X, w.y).predict(w.X).shape == w.y.shape

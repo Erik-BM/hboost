@@ -26,22 +26,32 @@ class Ensembler:
 
     Parameters
     ----------
-    model : an unfitted ``HBoost`` whose parameters every model uses. Leave its ``normalize`` alone.
-        Its ``normalize_future`` maps future inputs to their own past in ``X``; with two or more of
-        them, they are what the combination is made of. The limits of ``Thief`` and of ``normalize``
-        apply.
-    blocks : as in ``Thief``.
-    combine : function that turns the four forecasts into one. It gets an array of shape
-        ``(4, N, T_out, K)`` in the units of the target, in the order cascade and direct model
-        normalised by the mean, then both normalised by the median, and returns ``(N, T_out, K)``,
-        such as ``lambda f: np.median(f, axis=0)``. Default: the average. It only acts in
-        ``predict``, so ``model.combine = ...`` changes a fitted model without training again.
-    period : as in ``Thief``.
-    rounds : boosting rounds of every model, as in ``rounds_`` of an earlier fit, to train again on
-        all windows without early stopping.
+    model
+        An unfitted ``HBoost`` whose parameters every model uses. Leave its ``normalize`` alone. Its
+        ``normalize_future`` maps future inputs to their own past in ``X``; with two or more of them, they
+        are what the combination is made of. The limits of ``Thief`` and of ``normalize`` apply.
+    blocks
+        As in ``Thief``.
+    combine
+        Function that turns the four forecasts into one. It gets an array of shape ``(4, N, T_out, K)`` in
+        the units of the target, in the order cascade and direct model normalised by the mean, then both
+        normalised by the median, and returns ``(N, T_out, K)``, such as ``lambda f: np.median(f, axis=0)``.
+        Default: the average. It only acts in ``predict``, so ``model.combine = ...`` changes a fitted model
+        without training again.
+    period
+        As in ``Thief``.
+    rounds
+        Boosting rounds of every model, as in ``rounds_`` of an earlier fit, to train again on all windows
+        without early stopping.
 
-    After fitting, ``models_`` holds both ``Thief`` models, ``rounds_`` their boosting rounds and
-    ``weights_`` the weights of the combination, one row per target, or None without one.
+    Attributes
+    ----------
+    models_
+        Both ``Thief`` models.
+    rounds_
+        Their boosting rounds.
+    weights_
+        The weights of the combination, one row per target, or None without one.
     """
 
     def __init__(

@@ -92,7 +92,7 @@ fn every_loss_falls_and_beats_the_class_shares() {
     for loss in [
         ClassLoss::LogLoss,
         ClassLoss::Focal(2.0),
-        ClassLoss::Direction(3.0),
+        ClassLoss::OppositePenalty(3.0),
     ] {
         for strategy in [Strategy::Trajectory, Strategy::Step, Strategy::Causal] {
             let (horizon, n) = (3, N / 3);
@@ -129,14 +129,14 @@ fn every_loss_falls_and_beats_the_class_shares() {
 }
 
 #[test]
-fn the_direction_penalty_moves_doubt_to_the_middle() {
+fn the_opposite_penalty_moves_doubt_to_the_middle() {
     // Up and down are equally likely wherever the middle is not.
     let (x, y, raw) = data(|a| match a < 0.5 {
         true => [0.42, 0.16, 0.42],
         false => [0.05, 0.05, 0.9],
     });
     let share = |mu: f32, from: f32| {
-        let p = train(&even(ClassLoss::Direction(mu)), &x, &y).unwrap();
+        let p = train(&even(ClassLoss::OppositePenalty(mu)), &x, &y).unwrap();
         let p = p.predict(&x, None).unwrap();
         let rows: Vec<&[f32]> = p
             .chunks(3)
@@ -160,7 +160,7 @@ fn the_direction_penalty_moves_doubt_to_the_middle() {
 }
 
 #[test]
-fn without_a_penalty_the_direction_loss_is_the_log_loss() {
+fn a_penalty_of_zero_leaves_the_log_loss() {
     let (x, y, _) = data(|a| [a, 0.0, 1.0 - a]);
     let run = |loss| {
         train(&even(loss), &x, &y)
@@ -168,7 +168,10 @@ fn without_a_penalty_the_direction_loss_is_the_log_loss() {
             .predict(&x, None)
             .unwrap()
     };
-    assert_eq!(run(ClassLoss::Direction(0.0)), run(ClassLoss::LogLoss));
+    assert_eq!(
+        run(ClassLoss::OppositePenalty(0.0)),
+        run(ClassLoss::LogLoss)
+    );
     let focal = run(ClassLoss::Focal(0.0));
     for (a, b) in focal.iter().zip(run(ClassLoss::LogLoss)) {
         assert!((a - b).abs() < 1e-4);
@@ -198,8 +201,8 @@ fn settings_and_labels_that_do_not_fit_are_rejected() {
     wrong[3] = 0.5;
     assert!(error(&good, &wrong).contains("class numbers"));
     assert!(error(&params(ClassLoss::LogLoss, vec![1.0]), &y).contains("two classes"));
-    assert!(error(&params(ClassLoss::Direction(1.0), vec![1.0; 4]), &y).contains("three"));
-    assert!(error(&even(ClassLoss::Direction(-1.0)), &y).contains("mu"));
+    assert!(error(&params(ClassLoss::OppositePenalty(1.0), vec![1.0; 4]), &y).contains("three"));
+    assert!(error(&even(ClassLoss::OppositePenalty(-1.0)), &y).contains("mu"));
     assert!(error(&even(ClassLoss::Focal(f32::NAN)), &y).contains("gamma"));
     let monotone = Params {
         monotone: vec![1, 0],

@@ -10,7 +10,7 @@ import numpy as np
 
 from ._model import HBoost
 
-_LOSSES = ("log_loss", "focal", "direction")
+_LOSSES = ("log_loss", "focal", "opposite_penalty")
 # What only makes sense for a target that is a number.
 _NUMBERS = (
     "objective quantiles huber_delta monotone monotone_future baseline transform target_features"
@@ -24,17 +24,25 @@ class HBoostClassifier(HBoost):
 
     Parameters
     ----------
-    objective : ``"log_loss"``; ``"focal"``, which cares less about windows that are already right; or
-        ``"direction"`` for the labels -1, 0 and 1. That one is the log loss plus ``mu`` times the
-        probability of the opposite direction, so that calling a rise a fall costs more than
-        calling it flat.
-    mu : extra cost of the opposite direction. 0 leaves the plain log loss.
-    gamma : how strongly ``"focal"`` turns away from easy windows. 0 leaves the plain log loss.
-    class_weight : ``{label: weight}``, with 1 for labels it leaves out, or ``"balanced"``, which
-        makes all classes count the same.
-    **params : those of ``HBoost`` that do not need a numeric target. ``normalize`` scales the inputs.
+    objective
+        ``"log_loss"``; ``"focal"``, which cares less about windows that are already right; or
+        ``"opposite_penalty"`` for the labels -1, 0 and 1. That one is the log loss plus ``mu`` times the
+        probability of the opposite direction, so that calling a rise a fall costs more than calling it
+        flat.
+    mu
+        Extra cost of the opposite direction. 0 leaves the plain log loss.
+    gamma
+        How strongly ``"focal"`` turns away from easy windows. 0 leaves the plain log loss.
+    class_weight
+        ``{label: weight}``, with 1 for labels it leaves out, or ``"balanced"``, which makes all classes
+        count the same.
+    **params
+        Those of ``HBoost`` that do not need a numeric target. ``normalize`` scales the inputs.
 
-    After fitting, ``classes_`` holds the labels in the order of ``predict_proba``.
+    Attributes
+    ----------
+    classes_
+        The labels, in the order of ``predict_proba``.
     """
 
     _labels = True
@@ -70,9 +78,9 @@ class HBoostClassifier(HBoost):
             raise ValueError(f"objective must be one of {_LOSSES}, got {self.objective!r}")
         y = np.asarray(y)
         seen = np.unique(y[~_missing(y)])
-        if self.objective == "direction":
+        if self.objective == "opposite_penalty":
             if not np.isin(seen, [-1, 0, 1]).all():
-                raise ValueError(f"the direction loss needs the labels -1, 0 and 1, got {seen[:5]}")
+                raise ValueError(f"the opposite_penalty loss needs the labels -1, 0 and 1, got {seen[:5]}")
             seen = np.array([-1, 0, 1])
         elif len(seen) < 2:
             raise ValueError(f"classification needs at least two classes, got {list(seen)}")
@@ -119,7 +127,11 @@ class HBoostClassifier(HBoost):
         return [float(given.get(c, 1.0)) for c in self.classes_.tolist()]
 
     def _core_objective(self) -> Any:
-        loss = {"log_loss": "logloss", "focal": {"focal": self.gamma}, "direction": {"direction": self.mu}}
+        loss = {
+            "log_loss": "logloss",
+            "focal": {"focal": self.gamma},
+            "opposite_penalty": {"opposite_penalty": self.mu},
+        }
         return {"classes": {"loss": loss[self.objective], "weights": self._weights}}
 
     def _last_axis(self) -> list[int]:

@@ -1,5 +1,6 @@
 # hBoost
 
+<!-- --8<-- [start:intro] -->
 Gradient boosting for forecasting, with a Rust core and a Python interface. The time axis is part
 of the data model: a lookback window `(N, T_in, F)` goes in and a horizon `(N, T_out, K)` comes out.
 
@@ -21,17 +22,21 @@ model = HBoost(strategy="step", seasonal_lags=[24, 168], early_stopping_rounds=3
 model.fit(w.X[:-30], w.y[:-30], X_future=w.X_future[:-30])
 forecast = model.predict(w.X[-30:], X_future=w.X_future[-30:])   # (30, 24, 1)
 ```
+<!-- --8<-- [end:intro] -->
 
 ## Install
 
+<!-- --8<-- [start:install] -->
 Needs a Rust toolchain and Python 3.10 or newer.
 
 ```bash
 pip install .
 ```
+<!-- --8<-- [end:install] -->
 
 ## How it uses the time axis
 
+<!-- --8<-- [start:time] -->
 - **Splits know about time.** A split reads a feature at a lag, a rolling statistic at a lag, a
   known future input, the forecast step, or the latest value at the same phase of a season.
 - **One tree covers the horizon.** With `strategy="trajectory"` each leaf stores a whole
@@ -47,39 +52,51 @@ pip install .
   deviation from a simple forecast, since trees alone cannot extrapolate.
 - **Targets can be transformed.** `transform=(function, inverse)` trains on any rising function of the
   target and turns the forecast back.
+<!-- --8<-- [end:time] -->
 
 ## Choosing a strategy
 
+<!-- --8<-- [start:strategy] -->
 | | `"trajectory"` (default) | `"step"` | `"causal"` |
 |---|---|---|---|
 | Tree row | one window | one (window, step) pair | one window, with a tree per step |
 | Leaf | `(T_out, K)` trajectory | `K` values | `K` values, added to this step and all later ones |
 | Future inputs | any step can split the whole trajectory | each step sees its own value | each step sees values up to its own |
 | Use it when | the horizon moves together, or training speed matters | known future inputs drive the target | a step must not depend on later ones |
+<!-- --8<-- [end:strategy] -->
 
 ### Dependence between steps
 
+<!-- --8<-- [start:steps] -->
 - **One-way:** `strategy="causal"` starts the forecast of step `t+1` from that of step `t` and boosts
   the remaining error, so corrections add up along the horizon.
 - **Two-way:** `strategy="step", neighbors=(n, m)` lets step `t` split on the forecasts of steps
   `t-n` to `t+m` from the previous boosting round. Every step reads forecasts that already exist, so
   nothing is circular. `neighbors=(n, 0)` only looks back. This suits horizons that are settled
-  together, such as the 24 prices of a day-ahead auction.
+  together, such as the 24 prices of a day-ahead auction. Training takes several times as long: a
+  forecast that was fitted to a window knows too much about its other steps, so every round grows five
+  more trees, each without a fifth of the windows, whose forecasts the neighbours read instead.
+<!-- --8<-- [end:steps] -->
 
 ### Beyond the training range
 
+<!-- --8<-- [start:extrapolate] -->
 With `extrapolate=True`, a leaf that reaches the outermost bin of an input it was split on follows a
 straight line there instead of a constant. The line ends at twice the distance from the bin's edge
 that the training rows covered, so extreme inputs cannot send the forecast to infinity.
+<!-- --8<-- [end:extrapolate] -->
 
 ### Lines instead of constants
 
+<!-- --8<-- [start:lines] -->
 By default (`linear_leaves=True`), every leaf gets a slope in one past or future input: the one, among
 those the leaf was split on, that fits best. The line ends where the leaf's training data does, unless
 `extrapolate` is on as well. `linear_leaves=False` keeps leaves constant.
+<!-- --8<-- [end:lines] -->
 
 ### Monotonic constraints
 
+<!-- --8<-- [start:monotone] -->
 `monotone_future={0: 1, 1: -1}` makes every forecast rise, or at least not fall, with the first future
 input and never rise with the second, for instance a price with the load and the wind forecast of its
 hour. `monotone` does the same for inputs in `X`, for all lags of a feature. The constraints hold
@@ -90,9 +107,11 @@ linear leaves. Two limits:
   with a feature that must lower the forecast.
 - They fit `strategy="step"` best. One leaf of a `trajectory` settles all hours at once, so a
   constraint also holds back hours that the input does not affect, which costs accuracy.
+<!-- --8<-- [end:monotone] -->
 
 ### Temporal hierarchy (THieF)
 
+<!-- --8<-- [start:thief] -->
 `Thief` forecasts a day from the top down: its mean, then how each block of hours differs from that
 mean, then how each hour differs from its block. The sum is averaged with a model that forecasts the
 hours directly.
@@ -111,9 +130,11 @@ model.fit(w.X[:-30], w.y[:-30], X_future=w.X_future[:-30])
 `levels` parameters for single levels. Every window must start at the beginning of a period.
 Quantiles, baselines and monotonic constraints do not carry over from the levels to their sum, so
 `Thief` refuses them.
+<!-- --8<-- [end:thief] -->
 
 ### Transforming the target
 
+<!-- --8<-- [start:transform] -->
 Pass any function that rises with its input, and its inverse:
 
 ```python
@@ -136,9 +157,11 @@ instead of lambdas.
 Try it on your own data first. An exponential inverse blows up small errors: on German prices, which can be
 negative, the signed logarithm with normalising and the L2 loss forecast -1,212 euros per MWh for an hour that
 cost -30.
+<!-- --8<-- [end:transform] -->
 
 ### Normalising windows
 
+<!-- --8<-- [start:normalize] -->
 When the level and spread of a series drift, put every window on a common scale:
 
 ```python
@@ -154,9 +177,11 @@ original units. `Thief` normalises once, before it splits the day.
 
 It does not work with the Huber loss or with `monotone` (`monotone_future` is fine), and overlapping
 windows are no longer stored once, so many of them need more memory.
+<!-- --8<-- [end:normalize] -->
 
 ### Categorical inputs
 
+<!-- --8<-- [start:categorical] -->
 Name the features that hold category codes, such as a weekday, a plant or a bidding zone:
 
 ```python
@@ -180,10 +205,12 @@ one-hot columns when there are many categories.
 For the weekday in the price benchmark the encoding makes no real difference: on the tuning year, Fourier features
 with 4, 8 and 16 waves and one-hot columns all came within 1.3% of the plain number, and another seed alone moved
 the error by 0.6%. Expect more from features with many categories in no useful order.
+<!-- --8<-- [end:categorical] -->
 
 ### Everything at once
 
-`Ensembler` combines the settings that lowered the error in the benchmark below: linear leaves, two `Thief` models,
+<!-- --8<-- [start:ensembler] -->
+`Ensembler` combines the settings that lowered the error in the price benchmark: linear leaves, two `Thief` models,
 one normalised by the mean and one by the median, and an extra input, the combination of the known series that
 follows the target best in a linear fit, such as load minus a share of the wind.
 
@@ -212,9 +239,11 @@ The order is cascade and direct model normalised by the mean, then both normalis
 
 `normalize_future` names the known series and their own past; the combination needs at least two. It trains eight
 models, so it takes about ten times as long as one `HBoost`. The limits of `Thief` and `normalize` apply.
+<!-- --8<-- [end:ensembler] -->
 
 ## Forecasting classes
 
+<!-- --8<-- [start:classes] -->
 `HBoostClassifier` forecasts a label for every step. It takes the parameters of `HBoost`, except those that need a
 numeric target, and adds `predict_proba`:
 
@@ -223,7 +252,7 @@ from hboost import HBoostClassifier
 
 move = np.sign(np.round(np.diff(load, prepend=load[0])))     # -1, 0 or 1
 w = make_windows(np.column_stack([load, move]), 168, 24, stride=24, targets=[1], future=temperature[:, None])
-model = HBoostClassifier(objective="direction", mu=3, strategy="step", seasonal_lags=[24, 168])
+model = HBoostClassifier(objective="opposite_penalty", mu=3, strategy="step", seasonal_lags=[24, 168])
 model.fit(w.X[:-30], w.y[:-30], X_future=w.X_future[:-30])
 model.predict(w.X[-30:], X_future=w.X_future[-30:])          # (30, 24, 1) labels
 model.predict_proba(w.X[-30:], X_future=w.X_future[-30:])    # (30, 24, 1, 3), in the order of model.classes_
@@ -233,37 +262,41 @@ model.predict_proba(w.X[-30:], X_future=w.X_future[-30:])    # (30, 24, 1, 3), i
 |---|---|
 | `"log_loss"` | `-ln p`, for two or more classes |
 | `"focal"` | `-(1 - p)^gamma ln p`, which cares less about windows that are already right |
-| `"direction"` | `-ln p + mu * p_opposite` for the labels -1, 0 and 1. The last term only counts when the truth is -1 or 1 |
+| `"opposite_penalty"` | `-ln p + mu * p_opposite` for the labels -1, 0 and 1. The last term only counts when the truth is -1 or 1 |
 
-With `"direction"`, calling a rise a fall costs up to `mu` more than calling it flat. The probabilities then lean towards 0 on
+With `"opposite_penalty"`, calling a rise a fall costs up to `mu` more than calling it flat. The probabilities then lean towards 0 on
 purpose, so do not read them as frequencies. `class_weight` takes weights per label or `"balanced"`. `Thief` and
 `Ensembler` add up forecasts and do not take classes.
 
-On the five price markets below, with the move against the same hour of the day before as the label (a third of the
+On the five markets of the price benchmark, with the move against the same hour of the day before as the label (a third of the
 training hours count as flat), scored on the tuning year and averaged over the markets:
 
 | `objective` | Accuracy | Hours called up or down | Called in the wrong direction |
 |---|---|---|---|
 | `"log_loss"` | 66.1% | 63.7% | 4.3% |
 | `"focal"` | 65.1% | 60.9% | 4.2% |
-| `"direction"`, `mu=1` | 66.6% | 61.2% | 3.6% |
-| `"direction"`, `mu=3` | 66.3% | 56.0% | 2.9% |
-| `"direction"`, `mu=10` | 62.7% | 43.9% | 1.4% |
+| `"opposite_penalty"`, `mu=1` | 66.6% | 61.2% | 3.6% |
+| `"opposite_penalty"`, `mu=3` | 66.3% | 56.0% | 2.9% |
+| `"opposite_penalty"`, `mu=10` | 62.7% | 43.9% | 1.4% |
 
 The last two columns are shares of all hours. `mu=3` removes a third of the wrong directions at no cost in accuracy;
 `mu=10` removes two thirds, mostly by answering 0 more often.
+<!-- --8<-- [end:classes] -->
 
 ## Also supported
 
+<!-- --8<-- [start:more] -->
 L2, L1, Huber and multi-quantile losses (`objective="quantile", quantiles=[0.1, 0.5, 0.9]`, sorted
 so they never cross), NaN in inputs and targets, sample weights, column sampling, callbacks,
 `feature_importances()`, `save`/`load` as JSON, and pickling.
 
 Windows from several series can be concatenated. The model then cannot infer their time order, so
 pass `eval_set` instead of relying on the automatic hold-out.
+<!-- --8<-- [end:more] -->
 
 ## Benchmark: day-ahead electricity prices
 
+<!-- --8<-- [start:benchmark] -->
 Five markets from the [open-access EPF dataset](https://zenodo.org/records/4624805), 24 hourly
 prices per day. Every model gets the same inputs: 168 hours of price and two exogenous series,
 day-ahead forecasts of those two series, and the weekday. The last 364 days are the test set. The
@@ -364,8 +397,8 @@ which is the fairer basis for choosing a setting:
 | `Ensembler` | **0.607** / 0.597 | 0.683 / **0.657** | **-8.3% / -9.8%** |
 | Fourier weights, normalised by the mean (trial) | 0.712 / 0.663 | 0.743 / 0.690 | -4.1% / -4.6% |
 | + `extrapolate` | 0.784 / 0.760 | 0.845 / 0.765 | +1.8% / +2.4% |
-| + `neighbors=3` | 0.782 / 0.733 | 0.861 / 0.767 | +3.4% / +2.3% |
-| + `neighbors=(3, 0)` | 0.760 / 0.773 | 0.816 / 0.833 | +0.8% / +0.9% |
+| + `neighbors=3` | 0.766 / 0.736 | 0.829 / 0.806 | +1.0% / +1.6% |
+| + `neighbors=(3, 0)` | 0.757 / 0.734 | 0.822 / 0.810 | +1.0% / +0.1% |
 | two models, the second reads the first's forecasts 3 hours either side | 0.757 / 0.735 | 0.825 / 0.781 | +1.8% / -0.7% |
 | `causal` | 0.981 / 0.905 | 0.895 / 0.824 | +18.4% / +17.0% |
 | `trajectory` | 0.841 / 0.790 | 0.824 / 0.779 | +5.9% / +3.5% |
@@ -399,10 +432,9 @@ which is the fairer basis for choosing a setting:
   them, the German model moves the wrong way in 2 to 4% of small changes, by up to 3 euros per MWh.
 - **One-way** (`causal`) loses: errors carry over from step to step, and the 24 prices come out of
   one auction, so no hour comes before another.
-- **Neighbours** do not pay off. In training, a neighbour's forecast has been fitted to the same day,
-  so it gives away more than it can on new days. Training on forecasts that leave out the day's own
-  block reduces this but does not remove it, and the version with two models, which does, is no
-  better than plain `step`.
+- **Neighbours** do not pay off: the error in the tuning year rises by 0 to 2%. The inputs probably already tell every
+  step what the forecasts of its neighbours could add. The version with two models is no better than plain
+  `step` either.
 
 **Residual load.** The German dataset holds the load forecast of one grid zone, Amprion, but national wind and
 solar, so load minus renewables mixes two scopes. Before the tuning year the price correlates 0.65 with the
@@ -421,13 +453,17 @@ hourly test-year forecasts, `benchmarks/spikes.py` prints the spike and low resu
 `benchmarks/joint.sh` runs the multi-market test and `benchmarks/variants.sh` the setups above, `benchmarks/residual.sh` the residual-load cases,
 `benchmarks/fourier.py` one case of the CatBoost and Fourier trials, and
 `benchmarks/report.py` turns everything into a page of charts, `benchmarks/report.html`.
+<!-- --8<-- [end:benchmark] -->
 
 ## Development
 
 ```bash
 cargo test --release -p hboost-core
 maturin develop --release && pytest
+pip install -r docs/requirements.txt && mkdocs serve
 ```
 
 `crates/hboost-core` is plain Rust without Python dependencies, `crates/hboost-py` holds
-the bindings, and `python/hboost` the user-facing API.
+the bindings, and `python/hboost` the user-facing API. `docs/` builds the
+documentation for Read the Docs. Its pages take their text from this file, between the `--8<--` comments, and
+the API reference from the docstrings.

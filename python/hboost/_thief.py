@@ -28,18 +28,25 @@ class Thief:
 
     Parameters
     ----------
-    model : an unfitted ``HBoost`` whose parameters every level uses. The levels above the
-        steps always use ``strategy="trajectory"``. Baselines, quantiles and monotonic constraints
-        do not survive the split and are refused. ``transform``, ``normalize`` and encodings apply once,
-        before the split.
-    blocks : one label per step of a period; steps with the same label form a block.
-    period : steps per period. The horizon must be a multiple of it, and every window's forecast
-        should start at the beginning of a period.
-    direct : weight in [0, 1) of the direct model; 0 leaves it out.
-    levels : parameters that differ for some levels, e.g. ``{"period": {"max_leaves": 8}}``. The
-        levels are ``"period"``, ``"blocks"``, ``"steps"`` and ``"direct"``.
+    model
+        An unfitted ``HBoost`` whose parameters every level uses. The levels above the steps always use
+        ``strategy="trajectory"``. Baselines, quantiles and monotonic constraints do not survive the split
+        and are refused. ``transform``, ``normalize`` and encodings apply once, before the split.
+    blocks
+        One label per step of a period; steps with the same label form a block.
+    period
+        Steps per period. The horizon must be a multiple of it, and every window's forecast should start at
+        the beginning of a period.
+    direct
+        Weight in [0, 1) of the direct model; 0 leaves it out.
+    levels
+        Parameters that differ for some levels, e.g. ``{"period": {"max_leaves": 8}}``. The levels are
+        ``"period"``, ``"blocks"``, ``"steps"`` and ``"direct"``.
 
-    After fitting, ``models_`` holds the model of each level.
+    Attributes
+    ----------
+    models_
+        The model of each level.
     """
 
     def __init__(
@@ -190,6 +197,7 @@ class Thief:
 
     @classmethod
     def load(cls, path: str | Path, *, transform: _transform.Transform | None = None) -> Thief:
+        """Read a saved model. ``transform`` is needed again if the model had one."""
         return cls._from_state(json.loads(Path(path).read_text()), transform)
 
     def _state(self) -> dict[str, Any]:

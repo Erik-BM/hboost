@@ -68,8 +68,8 @@ pub struct Importance {
     pub splits: usize,
 }
 
-/// The values of a leaf, those fitted without each fold (see `FOLDS`), and its line with slopes.
-type LeafFit = (Vec<f32>, Vec<f32>, Option<(Line, Vec<f32>)>);
+/// The values of a leaf, and its line with slopes.
+type LeafFit = (Vec<f32>, Option<(Line, Vec<f32>)>);
 
 /// Blocks of consecutive training windows. The forecasts that `neighbors` read in training leave
 /// out the reader's own block: a forecast fitted to a window gives away part of what the window's
@@ -682,7 +682,8 @@ impl Model {
 
         let folds = if params.neighbors == (0, 0) { 0 } else { FOLDS };
         let fold = |r: usize| r / steps * FOLDS / train.x.n_samples;
-        // Forecasts for all rows by a model of the same trees that never saw one fold's targets.
+        // Forecasts for all rows by a model that never saw one fold's targets. It needs its own trees:
+        // splits chosen with a window's targets give them away as much as leaf values do.
         let mut without = vec![pred.clone(); folds];
         let honest = |without: &[Vec<f32>]| -> Vec<f32> {
             (0..without[0].len())
@@ -710,36 +711,6 @@ impl Model {
                     projection.iter_mut().for_each(|p| p[0] = p[0].abs());
                     average = std::array::from_fn(|k| f64::from(k == 0));
                 }
-                let grad: Vec<[f32; W]> = (0..table.n_rows())
-                    .into_par_iter()
-                    .with_min_len(256)
-                    .map(|r| {
-                        let (w, mut out) = (weight(r), [0.0; W]);
-                        let (p, y) = (
-                            &pred[pred_at(r, stage)..][..dims],
-                            &train.y[y_at(r, stage)..][..y_dims],
-                        );
-                        if classes {
-                            let mut terms = vec![(0.0, 0.0); nq];
-                            for (t, y) in y.iter().enumerate().filter(|(_, y)| !y.is_nan()) {
-                                let at = t * nq..(t + 1) * nq;
-                                params.objective.class_terms(&p[at.clone()], *y, &mut terms);
-                                for ((g, _), axis) in terms.iter().zip(&projection[at]) {
-                                    (0..W).for_each(|k| out[k] += w * g * axis[k]);
-                                }
-                            }
-                            return out;
-                        }
-                        for (d, (p, axis)) in p.iter().zip(&projection).enumerate() {
-                            if !y[d / nq].is_nan() {
-                                let g = w * params.objective.gradient(*p, y[d / nq], d);
-                                (0..W).for_each(|k| out[k] += g * axis[k]);
-                            }
-                        }
-                        out
-                    })
-                    .collect();
-
                 let rows = sample_rows(&params, train.x, self.horizon, steps, hess, rng);
                 let k = ((params.colsample * columns.len() as f64).ceil() as usize).max(1);
                 let (cols, n_bins): (Vec<Column>, Vec<usize>) = rng
@@ -753,214 +724,228 @@ impl Model {
                     })
                     .unzip();
                 let signs: Vec<i8> = cols.iter().map(|&c| self.sign(c)).collect();
-                let grower = Grower {
-                    signs: &signs,
-                    average,
-                    table: &table,
-                    cols: &cols,
-                    n_bins: &n_bins,
-                    grad: &grad,
-                    hess,
-                    params: &params,
-                };
-                // Growing makes many short parallel calls. Entering the pool once spares each of them
-                // a hand-over to a sleeping worker thread.
-                let grown = rayon::scope(|_| grower.grow(rows, &mut pool));
-                grew |= !grown.nodes.is_empty();
-
-                // What output `d` of row `r` still lacks, and its weight. For classes that is a Newton
-                // step: the loss is close to a squared error with the second derivative as weight.
-                let class_step = |pred: &[f32], r: usize, t: usize, terms: &mut [(f32, f32)]| {
-                    let y = train.y[y_at(r, stage) + t];
-                    if y.is_nan() {
-                        return terms.fill((f32::NAN, 0.0));
-                    }
-                    let scores = &pred[pred_at(r, stage) + t * nq..][..nq];
-                    params.objective.class_terms(scores, y, terms);
-                    let w = weight(r);
-                    terms.iter_mut().for_each(|t| *t = (-t.0 / t.1, w * t.1));
-                };
-                let mut steps_left = vec![];
-                if classes {
-                    steps_left = vec![(0.0, 0.0); table.n_rows() * dims];
-                    steps_left
-                        .par_chunks_mut(nq)
+                // The tree that corrects `pred`, fitted to `rows`.
+                let fit_tree = |rows: Vec<u32>, pred: &[f32], pool: &mut Vec<_>| -> Tree {
+                    let grad: Vec<[f32; W]> = (0..table.n_rows())
+                        .into_par_iter()
                         .with_min_len(256)
-                        .enumerate()
-                        .for_each(|(i, terms)| {
-                            class_step(&pred, i / y_dims, i % y_dims, terms);
-                        });
-                }
-                let point = |left_out: Option<usize>, r: usize, d: usize| -> (f32, f32) {
-                    match (classes, left_out) {
-                        (true, None) => steps_left[r * dims + d],
-                        (true, Some(k)) => {
-                            let mut terms = vec![(0.0, 0.0); nq];
-                            class_step(&without[k], r, d / nq, &mut terms);
-                            terms[d % nq]
-                        }
-                        (false, _) => {
-                            let pred = left_out.map_or(&pred, |k| &without[k]);
-                            let y = train.y[y_at(r, stage) + d / nq];
-                            (y - pred[pred_at(r, stage) + d], weight(r))
-                        }
-                    }
-                };
-                let shrink = |h: f64| {
-                    if h > 0.0 {
-                        h / (h + params.lambda_l2)
-                    } else {
-                        0.0
-                    }
-                };
-                let lines = params.extrapolate || params.linear_leaves;
-                let inputs = match lines {
-                    true => split_inputs(&grown.nodes),
-                    false => vec![vec![]; grown.leaves.len()],
-                };
-                let leaves: Vec<LeafFit> = grown
-                    .leaves
-                    .par_iter()
-                    .zip(inputs)
-                    .map(|(rows, inputs)| {
-                        let constant = |d: usize, left_out: Option<usize>| {
-                            let mut res: Vec<(f32, f32)> = rows
-                                .iter()
-                                .map(|&r| r as usize)
-                                .filter(|&r| left_out.is_none_or(|k| fold(r) != k))
-                                .map(|r| point(left_out, r, d))
-                                .filter(|(v, _)| !v.is_nan())
-                                .collect();
-                            let (v, h) = params.objective.best_constant(d, &mut res);
-                            (v * shrink(h)) as f32
-                        };
-                        let mut values: Vec<f32> = (0..dims).map(|d| constant(d, None)).collect();
-                        let of_folds: Vec<f32> = (0..folds * dims)
-                            .map(|i| constant(i % dims, Some(i / dims)))
-                            .collect();
-                        let slope = |z: &[(u32, f32)], d: usize| {
-                            let points: Vec<(f32, f32, f32)> = z
-                                .iter()
-                                .map(|&(r, z)| {
-                                    let (v, w) = point(None, r as usize, d);
-                                    (v - values[d], z, w)
-                                })
-                                .filter(|p| !p.0.is_nan())
-                                .collect();
-                            let (b, gain, h) = params.objective.slope(d, &points);
-                            (b * shrink(h), gain)
-                        };
-                        // Every input once, or each of its open ends.
-                        let ends = |i: Reach| match params.linear_leaves {
-                            true => vec![(i, None)],
-                            false => [(false, i.open_below), (true, i.open_above)]
-                                .into_iter()
-                                .filter(|end| end.1)
-                                .map(|end| (i, Some(end.0)))
-                                .collect(),
-                        };
-                        let line = inputs
-                            .into_iter()
-                            .filter(|i| !matches!(i.col, Column::Step | Column::Forecast { .. }))
-                            .flat_map(ends)
-                            .filter_map(|(input, edge)| {
-                                let values = table.values(input.col, rows);
-                                let mut line = self.place_line(input, edge, &values)?;
-                                let z: Vec<(u32, f32)> = rows
-                                    .iter()
-                                    .copied()
-                                    .zip(values)
-                                    .filter(|&(_, v)| line.applies(v))
-                                    .collect();
-                                let (mut sum, mut total) = (0.0, 0.0);
-                                for &(r, v) in &z {
-                                    let w = weight(r as usize) as f64;
-                                    sum += w * v as f64;
-                                    total += w;
+                        .map(|r| {
+                            let (w, mut out) = (weight(r), [0.0; W]);
+                            let (p, y) = (
+                                &pred[pred_at(r, stage)..][..dims],
+                                &train.y[y_at(r, stage)..][..y_dims],
+                            );
+                            if classes {
+                                let mut terms = vec![(0.0, 0.0); nq];
+                                for (t, y) in y.iter().enumerate().filter(|(_, y)| !y.is_nan()) {
+                                    let at = t * nq..(t + 1) * nq;
+                                    params.objective.class_terms(&p[at.clone()], *y, &mut terms);
+                                    for ((g, _), axis) in terms.iter().zip(&projection[at]) {
+                                        (0..W).for_each(|k| out[k] += w * g * axis[k]);
+                                    }
                                 }
-                                line.middle = (sum / total) as f32;
-                                let sign = self.sign(input.col) as f64;
-                                // The rest of the leaf stays constant, so a line that starts at
-                                // the bin's edge must not step back there.
-                                match edge {
-                                    Some(true) if sign != 0.0 => line.range.0 = line.middle,
-                                    Some(false) if sign != 0.0 => line.range.1 = line.middle,
-                                    _ => {}
+                                return out;
+                            }
+                            for (d, (p, axis)) in p.iter().zip(&projection).enumerate() {
+                                if !y[d / nq].is_nan() {
+                                    let g = w * params.objective.gradient(*p, y[d / nq], d);
+                                    (0..W).for_each(|k| out[k] += g * axis[k]);
                                 }
-                                let allowed = |(b, gain)| match sign * b < 0.0 {
-                                    true => (0.0, 0.0),
-                                    false => (b, gain),
-                                };
-                                let fitted: Vec<(f64, f64)> =
-                                    (0..dims).map(|d| allowed(slope(&z, d))).collect();
-                                let gain: f64 = fitted.iter().map(|f| f.1).sum();
-                                let slopes: Vec<f32> = fitted.iter().map(|f| f.0 as f32).collect();
-                                (gain > 0.0).then_some((gain, line, slopes))
-                            })
-                            .reduce(|a, b| if b.0 > a.0 { b } else { a });
-                        // A median or quantile moves once the leaf is tilted.
-                        if let (true, Some((_, line, slopes))) = (params.linear_leaves, &line) {
-                            let along = table.values(line.col, rows);
-                            for (d, value) in values.iter_mut().enumerate() {
+                            }
+                            out
+                        })
+                        .collect();
+
+                    let grower = Grower {
+                        signs: &signs,
+                        average,
+                        table: &table,
+                        cols: &cols,
+                        n_bins: &n_bins,
+                        grad: &grad,
+                        hess,
+                        params: &params,
+                    };
+                    // Growing makes many short parallel calls. Entering the pool once spares each of them
+                    // a hand-over to a sleeping worker thread.
+                    let grown = rayon::scope(|_| grower.grow(rows, pool));
+
+                    // What output `d` of row `r` still lacks, and its weight. For classes that is a Newton
+                    // step: the loss is close to a squared error with the second derivative as weight.
+                    let class_step = |r: usize, t: usize, terms: &mut [(f32, f32)]| {
+                        let y = train.y[y_at(r, stage) + t];
+                        if y.is_nan() {
+                            return terms.fill((f32::NAN, 0.0));
+                        }
+                        let scores = &pred[pred_at(r, stage) + t * nq..][..nq];
+                        params.objective.class_terms(scores, y, terms);
+                        let w = weight(r);
+                        terms.iter_mut().for_each(|t| *t = (-t.0 / t.1, w * t.1));
+                    };
+                    let mut steps_left = vec![];
+                    if classes {
+                        steps_left = vec![(0.0, 0.0); table.n_rows() * dims];
+                        steps_left
+                            .par_chunks_mut(nq)
+                            .with_min_len(256)
+                            .enumerate()
+                            .for_each(|(i, terms)| {
+                                class_step(i / y_dims, i % y_dims, terms);
+                            });
+                    }
+                    let point = |r: usize, d: usize| -> (f32, f32) {
+                        if classes {
+                            return steps_left[r * dims + d];
+                        }
+                        let y = train.y[y_at(r, stage) + d / nq];
+                        (y - pred[pred_at(r, stage) + d], weight(r))
+                    };
+                    let shrink = |h: f64| {
+                        if h > 0.0 {
+                            h / (h + params.lambda_l2)
+                        } else {
+                            0.0
+                        }
+                    };
+                    let lines = params.extrapolate || params.linear_leaves;
+                    let inputs = match lines {
+                        true => split_inputs(&grown.nodes),
+                        false => vec![vec![]; grown.leaves.len()],
+                    };
+                    let leaves: Vec<LeafFit> = grown
+                        .leaves
+                        .par_iter()
+                        .zip(inputs)
+                        .map(|(rows, inputs)| {
+                            let constant = |d: usize| {
                                 let mut res: Vec<(f32, f32)> = rows
                                     .iter()
-                                    .zip(&along)
-                                    .map(|(&r, &v)| {
-                                        let tilt = slopes[d] * line.along(v).unwrap_or(0.0);
-                                        let (v, w) = point(None, r as usize, d);
-                                        (v - tilt, w)
-                                    })
+                                    .map(|&r| point(r as usize, d))
                                     .filter(|(v, _)| !v.is_nan())
                                     .collect();
                                 let (v, h) = params.objective.best_constant(d, &mut res);
-                                *value = (v * shrink(h)) as f32;
+                                (v * shrink(h)) as f32
+                            };
+                            let mut values: Vec<f32> = (0..dims).map(constant).collect();
+                            let slope = |z: &[(u32, f32)], d: usize| {
+                                let points: Vec<(f32, f32, f32)> = z
+                                    .iter()
+                                    .map(|&(r, z)| {
+                                        let (v, w) = point(r as usize, d);
+                                        (v - values[d], z, w)
+                                    })
+                                    .filter(|p| !p.0.is_nan())
+                                    .collect();
+                                let (b, gain, h) = params.objective.slope(d, &points);
+                                (b * shrink(h), gain)
+                            };
+                            // Every input once, or each of its open ends.
+                            let ends = |i: Reach| match params.linear_leaves {
+                                true => vec![(i, None)],
+                                false => [(false, i.open_below), (true, i.open_above)]
+                                    .into_iter()
+                                    .filter(|end| end.1)
+                                    .map(|end| (i, Some(end.0)))
+                                    .collect(),
+                            };
+                            let line = inputs
+                                .into_iter()
+                                .filter(|i| {
+                                    !matches!(i.col, Column::Step | Column::Forecast { .. })
+                                })
+                                .flat_map(ends)
+                                .filter_map(|(input, edge)| {
+                                    let values = table.values(input.col, rows);
+                                    let mut line = self.place_line(input, edge, &values)?;
+                                    let z: Vec<(u32, f32)> = rows
+                                        .iter()
+                                        .copied()
+                                        .zip(values)
+                                        .filter(|&(_, v)| line.applies(v))
+                                        .collect();
+                                    let (mut sum, mut total) = (0.0, 0.0);
+                                    for &(r, v) in &z {
+                                        let w = weight(r as usize) as f64;
+                                        sum += w * v as f64;
+                                        total += w;
+                                    }
+                                    line.middle = (sum / total) as f32;
+                                    let sign = self.sign(input.col) as f64;
+                                    // The rest of the leaf stays constant, so a line that starts at
+                                    // the bin's edge must not step back there.
+                                    match edge {
+                                        Some(true) if sign != 0.0 => line.range.0 = line.middle,
+                                        Some(false) if sign != 0.0 => line.range.1 = line.middle,
+                                        _ => {}
+                                    }
+                                    let allowed = |(b, gain)| match sign * b < 0.0 {
+                                        true => (0.0, 0.0),
+                                        false => (b, gain),
+                                    };
+                                    let fitted: Vec<(f64, f64)> =
+                                        (0..dims).map(|d| allowed(slope(&z, d))).collect();
+                                    let gain: f64 = fitted.iter().map(|f| f.1).sum();
+                                    let slopes: Vec<f32> =
+                                        fitted.iter().map(|f| f.0 as f32).collect();
+                                    (gain > 0.0).then_some((gain, line, slopes))
+                                })
+                                .reduce(|a, b| if b.0 > a.0 { b } else { a });
+                            // A median or quantile moves once the leaf is tilted.
+                            if let (true, Some((_, line, slopes))) = (params.linear_leaves, &line) {
+                                let along = table.values(line.col, rows);
+                                for (d, value) in values.iter_mut().enumerate() {
+                                    let mut res: Vec<(f32, f32)> = rows
+                                        .iter()
+                                        .zip(&along)
+                                        .map(|(&r, &v)| {
+                                            let tilt = slopes[d] * line.along(v).unwrap_or(0.0);
+                                            let (v, w) = point(r as usize, d);
+                                            (v - tilt, w)
+                                        })
+                                        .filter(|(v, _)| !v.is_nan())
+                                        .collect();
+                                    let (v, h) = params.objective.best_constant(d, &mut res);
+                                    *value = (v * shrink(h)) as f32;
+                                }
                             }
-                        }
-                        (
-                            values,
-                            of_folds,
-                            line.map(|(_, line, slopes)| (line, slopes)),
-                        )
-                    })
-                    .collect();
-                let mut tree = Tree {
-                    nodes: grown.nodes,
-                    values: vec![],
-                    lines: vec![],
-                    slopes: vec![],
-                };
-                let lines = leaves.iter().any(|l| l.2.is_some());
-                let mut fold_values = vec![vec![]; folds];
-                for (values, of_folds, line) in leaves {
-                    let shrunk = |v: Vec<f32>| v.into_iter().map(|v| v * params.learning_rate);
-                    tree.values.extend(shrunk(values));
-                    for (all, own) in fold_values.iter_mut().zip(of_folds.chunks(dims)) {
-                        all.extend(shrunk(own.to_vec()));
-                    }
-                    if lines {
-                        let (line, slopes) =
-                            line.map_or((None, vec![0.0; dims]), |(e, s)| (Some(e), s));
-                        tree.lines.push(line);
-                        tree.slopes.extend(shrunk(slopes));
-                    }
-                }
-                if params.constrained() {
-                    let weight =
-                        |rows: &Vec<u32>| rows.iter().map(|&r| hess[r as usize] as f64).sum();
-                    let weights: Vec<f64> = grown.leaves.iter().map(weight).collect();
-                    enforce(&mut tree, dims, &weights, &|col| self.sign(col));
-                }
-                self.trees.push(tree);
-
-                let tree = [self.trees.last().unwrap()];
-                self.add_stage(&table, &tree, stage, &mut pred);
-                for (values, pred) in fold_values.into_iter().zip(&mut without) {
-                    let tree = Tree {
-                        values,
-                        ..tree[0].clone()
+                            (values, line.map(|(_, line, slopes)| (line, slopes)))
+                        })
+                        .collect();
+                    let mut tree = Tree {
+                        nodes: grown.nodes,
+                        values: vec![],
+                        lines: vec![],
+                        slopes: vec![],
                     };
+                    let lines = leaves.iter().any(|l| l.1.is_some());
+                    for (values, line) in leaves {
+                        let shrunk = |v: Vec<f32>| v.into_iter().map(|v| v * params.learning_rate);
+                        tree.values.extend(shrunk(values));
+                        if lines {
+                            let (line, slopes) =
+                                line.map_or((None, vec![0.0; dims]), |(e, s)| (Some(e), s));
+                            tree.lines.push(line);
+                            tree.slopes.extend(shrunk(slopes));
+                        }
+                    }
+                    if params.constrained() {
+                        let weight =
+                            |rows: &Vec<u32>| rows.iter().map(|&r| hess[r as usize] as f64).sum();
+                        let weights: Vec<f64> = grown.leaves.iter().map(weight).collect();
+                        enforce(&mut tree, dims, &weights, &|col| self.sign(col));
+                    }
+                    tree
+                };
+                for (k, pred) in without.iter_mut().enumerate() {
+                    let seen = rows.iter().copied().filter(|&r| fold(r as usize) != k);
+                    let tree = fit_tree(seen.collect(), pred, &mut pool);
                     self.add_stage(&table, &[&tree], stage, pred);
                 }
+                let tree = fit_tree(rows, &pred, &mut pool);
+                grew |= !tree.nodes.is_empty();
+                self.trees.push(tree);
+                let tree = [self.trees.last().unwrap()];
+                self.add_stage(&table, &tree, stage, &mut pred);
                 if let Some((_, table, p)) = &mut held_out {
                     self.add_stage(table, &tree, stage, p);
                 }

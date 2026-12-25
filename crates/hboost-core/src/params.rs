@@ -39,7 +39,8 @@ pub enum ClassLoss {
     /// `-(1 - p)^gamma ln p`, which cares less about windows that are already right.
     Focal(f32),
     /// Down, flat and up. `-ln p`, plus `mu` times the probability of the opposite direction.
-    Direction(f32),
+    #[serde(rename = "opposite_penalty")]
+    OppositePenalty(f32),
 }
 
 /// Forecast computed from the window itself; the trees learn the deviation from it.
@@ -231,10 +232,10 @@ impl Params {
                         *gamma >= 0.0 && gamma.is_finite(),
                         "gamma must be non-negative"
                     ),
-                    ClassLoss::Direction(mu) => {
+                    ClassLoss::OppositePenalty(mu) => {
                         ensure!(
                             weights.len() == 3,
-                            "the direction loss needs three classes: down, flat and up"
+                            "the opposite_penalty loss needs three classes: down, flat and up"
                         );
                         ensure!(*mu >= 0.0 && mu.is_finite(), "mu must be non-negative");
                     }

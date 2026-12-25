@@ -45,7 +45,7 @@ impl Objective {
                     None,
                 )
             }
-            ClassLoss::Direction(mu) => (1.0, (y != 1).then(|| (mu, 2 - y))),
+            ClassLoss::OppositePenalty(mu) => (1.0, (y != 1).then(|| (mu, 2 - y))),
         };
         for (c, out) in out.iter_mut().enumerate() {
             let own = p(c);
@@ -69,8 +69,10 @@ impl Objective {
         let value = match *loss {
             ClassLoss::LogLoss => -ln,
             ClassLoss::Focal(gamma) => -(1.0 - ln.exp()).max(0.0).powf(gamma as f64) * ln,
-            ClassLoss::Direction(_) if y == 1 => -ln,
-            ClassLoss::Direction(mu) => mu as f64 * ((scores[2 - y] - total) as f64).exp() - ln,
+            ClassLoss::OppositePenalty(_) if y == 1 => -ln,
+            ClassLoss::OppositePenalty(mu) => {
+                mu as f64 * ((scores[2 - y] - total) as f64).exp() - ln
+            }
         };
         let weight = weights[y] as f64;
         (weight * value, weight)
@@ -207,7 +209,7 @@ mod tests {
             ClassLoss::LogLoss,
             ClassLoss::Focal(2.0),
             ClassLoss::Focal(0.5),
-            ClassLoss::Direction(2.5),
+            ClassLoss::OppositePenalty(2.5),
         ] {
             let weights = vec![0.5, 1.0, 2.0];
             let objective = Objective::Classes { loss, weights };

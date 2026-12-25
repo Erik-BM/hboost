@@ -988,12 +988,18 @@ fn offsets(m: &Model) -> Vec<i32> {
 
 #[test]
 fn steps_can_learn_from_the_forecasts_of_their_neighbors() {
-    let ((x, y), (ex, ey)) = (sum_then_threshold(61), sum_then_threshold(62));
     let error = |p: &Params| {
-        let m = fit(p, &data(&x, &y, 2), None, &mut quiet()).unwrap();
-        let pred = m.predict(&ex, None).unwrap();
-        let late = pred.iter().zip(&ey).skip(1).step_by(2);
-        (late.map(|(p, y)| (p - y).powi(2)).sum::<f32>(), offsets(&m))
+        let mut sum = 0.0;
+        let mut read = vec![];
+        for seed in (61..).step_by(100).take(6) {
+            let ((x, y), (ex, ey)) = (sum_then_threshold(seed), sum_then_threshold(seed + 1));
+            let m = fit(p, &data(&x, &y, 2), None, &mut quiet()).unwrap();
+            let pred = m.predict(&ex, None).unwrap();
+            let late = pred.iter().zip(&ey).skip(1).step_by(2);
+            sum += late.map(|(p, y)| (p - y).powi(2)).sum::<f32>();
+            read = offsets(&m);
+        }
+        (sum, read)
     };
     let (alone, none) = error(&with_neighbors(0, 0));
     let (helped, before) = error(&with_neighbors(1, 0));
@@ -1225,8 +1231,9 @@ fn neighbor_forecasts_do_not_leak_the_targets_of_their_own_window() {
         (Windows::new(noise(n * t, seed + 2), 1, n, t, t).unwrap(), y)
     };
     let ((x, y), (ex, ey)) = (sample(81), sample(91));
-    let error = |neighbors: usize| {
+    let error = |neighbors: usize, linear_leaves: bool| {
         let p = Params {
+            linear_leaves,
             lambda_l2: 1.0,
             max_leaves: 16,
             ..with_neighbors(neighbors, neighbors)
@@ -1239,9 +1246,28 @@ fn neighbor_forecasts_do_not_leak_the_targets_of_their_own_window() {
             .sum::<f32>()
             / ey.len() as f32
     };
-    let (without, with) = (error(0), error(3));
-    println!("LEAK {without} {with}");
-    assert!(with < 1.05 * without, "{with} vs {without}");
+    for linear_leaves in [false, true] {
+        let (without, with) = (error(0, linear_leaves), error(3, linear_leaves));
+        assert!(
+            with < 1.05 * without,
+            "{linear_leaves}: {with} vs {without}"
+        );
+    }
+}
+
+#[test]
+fn neighbors_work_with_fewer_windows_than_folds() {
+    for n in 1..7 {
+        let x = Windows::new(noise(n * 4, 95), 1, n, 4, 4).unwrap();
+        let y = noise(n * 3, 96);
+        let p = Params {
+            min_samples_leaf: 1,
+            linear_leaves: true,
+            ..with_neighbors(1, 1)
+        };
+        let m = fit(&p, &data(&x, &y, 3), None, &mut quiet()).unwrap();
+        assert!(m.predict(&x, None).unwrap().iter().all(|p| p.is_finite()));
+    }
 }
 
 #[test]
