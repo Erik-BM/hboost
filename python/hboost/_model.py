@@ -197,15 +197,11 @@ class HBoost:
         signature = inspect.signature(HBoost.__init__).parameters
         return {name: p.default for name, p in signature.items() if name != "self"}
 
-    @classmethod
-    def _param_names(cls) -> list[str]:
-        return list(cls._defaults())
-
     def get_params(self, deep: bool = True) -> dict[str, Any]:
-        return {name: getattr(self, name) for name in self._param_names()}
+        return {name: getattr(self, name) for name in self._defaults()}
 
     def set_params(self, **params: Any) -> HBoost:
-        unknown = params.keys() - set(self._param_names())
+        unknown = params.keys() - self._defaults().keys()
         if unknown:
             raise ValueError(f"unknown parameters: {', '.join(sorted(unknown))}")
         for name, value in params.items():
@@ -307,7 +303,7 @@ class HBoost:
                 [] if self._labels else targets,
                 self.normalize_future,
                 "classes" if self._labels else self.objective,
-                [] if encoders is None else encoders.encoded(False),
+                [] if encoders is None else encoders.encoded(),
             )
             fitted, units[0] = self._scaled(scaler, *fitted)
             if held_out is not None:
@@ -471,7 +467,7 @@ class HBoost:
             raise ValueError("this model was saved without a transform")
         model = cls()
         state["transform"] = transform
-        for name in cls._param_names():
+        for name in cls._defaults():
             value = state.get(name)  # Older files lack newer parameters.
             if isinstance(value, list):  # JSON has no tuples,
                 state[name] = tuple(value)

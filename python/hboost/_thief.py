@@ -107,7 +107,7 @@ class Thief:
                 self._history,
                 self.model.normalize_future,
                 self.model.objective,
-                [] if self._encoders is None else self._encoders.encoded(False),
+                [] if self._encoders is None else self._encoders.encoded(),
             )
 
         def prepare(X, y, X_future=None, weight=None):
@@ -125,9 +125,10 @@ class Thief:
             ex, ey = _windows(ex, "eval X"), _targets(np.asarray(ey))
             if ey.shape[1:] != y.shape[1:]:
                 raise ValueError(f"eval y has shape {ey.shape}, expected (N, {y.shape[1]}, {y.shape[2]})")
+            if rest and rest[0] is not None:
+                rest[0] = _windows(rest[0], "eval X_future")
             if self._encoders is not None:
-                ahead = _windows(rest[0], "eval X_future") if rest and rest[0] is not None else None
-                ex, ahead = self._encoders.apply(ex, ahead)
+                ex, ahead = self._encoders.apply(ex, rest[0] if rest else None)
                 rest = [ahead, *rest[1:]]
             if transform is not None:
                 ey = _transform.apply(transform[0], ey, "transform")
@@ -161,8 +162,9 @@ class Thief:
         X = _windows(X, "X")
         horizon, n_targets = self._shape
         self._check_shapes(X, horizon)
+        X_future = None if X_future is None else _windows(X_future, "X_future")
+        _same_length(X=X, X_future=X_future)
         if getattr(self, "_encoders", None) is not None:
-            X_future = None if X_future is None else _windows(X_future, "X_future")
             X, X_future = self._encoders.apply(X, X_future)
         if self.model.transform is not None:
             X = _transform.history(self.model.transform, X, self._history)
@@ -231,6 +233,7 @@ class Thief:
         levels = self.levels or {}
         if not set(levels) <= set(_LEVELS):
             raise ValueError(f"levels may only name {_LEVELS}, got {sorted(levels)}")
+        self.model._check_scaling([])
         models = {}
         for level in _LEVELS if self.direct else _LEVELS[:-1]:
             params = self.model.get_params()
@@ -251,7 +254,6 @@ class Thief:
             for k in whole:
                 if params[k] != getattr(self.model, k):
                     raise ValueError(f"{k} applies to all levels; set it on the model")
-            self.model._check_scaling([])
             params |= whole
             models[level] = HBoost(**params)
         return models
@@ -297,8 +299,6 @@ class Thief:
         if self._scaler is None:
             return X, X_future, None
         levels = self._scaler.levels(X)
-        X_future = None if X_future is None else _windows(X_future, "X_future")
-        _same_length(X=X, X_future=X_future)
         return (self._scaler.past(X, levels), self._scaler.ahead(X_future, levels, horizon), levels)
 
     def _inputs(
@@ -314,8 +314,6 @@ class Thief:
         within = [np.tile(own.transpose(0, 2, 1, 3).reshape(n, self.period, -1), (1, days, 1))]
         future = []
         if X_future is not None:
-            X_future = _windows(X_future, "X_future")
-            _same_length(X=X, X_future=X_future)
             if X_future.shape[1] != horizon:
                 raise ValueError(f"X_future must cover {horizon} steps, got {X_future.shape[1]}")
             f_period, f_blocks, f_steps = self._split(X_future)

@@ -142,8 +142,7 @@ def test_linear_leaves_need_fewer_trees_and_survive_saving(tmp_path):
 
 
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
-def test_overlapping_views_and_copies_train_the_same_model(windows, dtype):
-    y = windows.y
+def test_overlapping_views_and_copies_train_the_same_model(dtype):
     model = dict(n_estimators=5, rolling_windows=[12])
     view = np.lib.stride_tricks.sliding_window_view(np.arange(500, dtype=dtype) % 37, 48)[:, :, None]
     y = np.random.default_rng(0).normal(size=(len(view), 3))

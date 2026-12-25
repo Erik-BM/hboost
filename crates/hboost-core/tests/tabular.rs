@@ -1,19 +1,9 @@
 //! What plain tables, one row per sample, need from a model that replaces other libraries.
 
-use hboost_core::*;
+mod common;
 
-/// Deterministic noise in [0, 1).
-fn noise(n: usize, seed: u64) -> Vec<f32> {
-    let mut s = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
-    (0..n)
-        .map(|_| {
-            s ^= s << 13;
-            s ^= s >> 7;
-            s ^= s << 17;
-            (s >> 40) as f32 / (1u64 << 24) as f32
-        })
-        .collect()
-}
+use common::noise;
+use hboost_core::*;
 
 /// The same in steps of 0.05, so that bins separate all values.
 fn coarse(n: usize, seed: u64) -> Vec<f32> {

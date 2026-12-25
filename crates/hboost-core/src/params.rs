@@ -214,6 +214,7 @@ impl Params {
         }
         for (value, name) in [
             (self.lambda_l1, "lambda_l1"),
+            (self.lambda_l2, "lambda_l2"),
             (self.min_leaf_weight, "min_leaf_weight"),
             (self.random_strength, "random_strength"),
             (self.bagging_temperature, "bagging_temperature"),
@@ -226,10 +227,6 @@ impl Params {
         ensure!(
             (2..=254).contains(&self.max_bins),
             "max_bins must be between 2 and 254"
-        );
-        ensure!(
-            self.lambda_l2 >= 0.0 && self.lambda_l2.is_finite(),
-            "lambda_l2 must be non-negative"
         );
         ensure!(
             self.min_split_gain >= 0.0,

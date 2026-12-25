@@ -196,15 +196,8 @@ impl Objective {
         };
         // The penalty pulls towards zero from both sides, which moves the level of the quantile.
         // The residuals are sorted by now.
-        let at = |goal: f64| {
-            let mut seen = 0.0;
-            let reached = res.iter().find(|r| {
-                seen += r.1 as f64;
-                seen >= goal && r.1 > 0.0
-            });
-            reached.map(|r| r.0 as f64)
-        };
-        let goal = q as f64 * total * (1.0 - 1e-7);
+        let at = |goal| value_at(res, goal);
+        let goal = quantile_goal(q, total);
         let above = match goal > penalty {
             true => at(goal - penalty).unwrap_or(0.0),
             false => 0.0,
@@ -221,13 +214,8 @@ impl Objective {
         }
         if let Some(q) = self.quantile(d) {
             res.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-            let goal = q as f64 * total * (1.0 - 1e-7);
-            let mut seen = 0.0;
-            for &(v, w) in res.iter() {
-                seen += w as f64;
-                if seen >= goal && w > 0.0 {
-                    return (v as f64, total);
-                }
+            if let Some(v) = value_at(res, quantile_goal(q, total)) {
+                return (v, total);
             }
         }
         let clip = |v: f32| match self {
@@ -242,6 +230,21 @@ impl Objective {
             total,
         )
     }
+}
+
+/// Weight up to and including the quantile `q`, a little less to allow for rounding.
+fn quantile_goal(q: f32, total: f64) -> f64 {
+    q as f64 * total * (1.0 - 1e-7)
+}
+
+/// First of the sorted `(value, weight)` pairs at which the weights add up to `goal`.
+fn value_at(sorted: &[(f32, f32)], goal: f64) -> Option<f64> {
+    let mut seen = 0.0;
+    let reached = sorted.iter().find(|r| {
+        seen += r.1 as f64;
+        seen >= goal && r.1 > 0.0
+    });
+    reached.map(|r| r.0 as f64)
 }
 
 #[cfg(test)]

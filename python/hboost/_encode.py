@@ -50,10 +50,10 @@ class Encoders:
                 raise ValueError(f"{name} has {n} features, expected {want}")
         return _encoded(X, self.past), None if X_future is None else _encoded(X_future, self.future)
 
-    def encoded(self, ahead: bool) -> list[int]:
-        """Positions of the encoded columns."""
-        tables, n = (self.future if ahead else self.past), self.sizes[ahead]
-        return [t["feature"] for t in tables] + list(range(n, n + _extra(tables)))
+    def encoded(self) -> list[int]:
+        """Positions of the encoded columns of the past."""
+        n = self.sizes[0]
+        return [t["feature"] for t in self.past] + list(range(n, n + _extra(self.past)))
 
     def source(self, column: int, ahead: bool) -> tuple[int, int | None]:
         """The feature that a column came from, and the number of the encoding that it holds."""
