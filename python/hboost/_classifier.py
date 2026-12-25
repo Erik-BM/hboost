@@ -174,7 +174,7 @@ class HBoostClassifier(HBoost):
 
     @classmethod
     def _from_state(cls, state: dict[str, Any], transform: Any = None) -> HBoostClassifier:
-        if isinstance(state.get("class_weight"), list):
+        if isinstance(state["class_weight"], list):
             state["class_weight"] = {}, state["class_weight"]
         model = super()._from_state(state, transform)
         if isinstance(model.class_weight, tuple):

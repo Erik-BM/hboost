@@ -70,7 +70,7 @@ pub enum Baseline {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(deny_unknown_fields)]
 pub struct Params {
     pub objective: Objective,
     pub strategy: Strategy,

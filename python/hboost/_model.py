@@ -386,17 +386,16 @@ class HBoost:
         """Forecasts laid out like the training ``y``, plus a last axis for ``quantiles``. A model
         that was trained from an ``init_score`` needs one here too."""
         model = self._fitted()
-        table = getattr(self, "_table", False)
-        X = _samples(X, "X", table)
+        X = _samples(X, "X", self._table)
         full = (len(X), *self._shape)
         init = self._starts(init_score, self._outer(full), full)
         X_future = None if X_future is None else _windows(X_future, "X_future")
         _same_length(X=X, X_future=X_future)
-        if getattr(self, "_encoders", None) is not None:
+        if self._encoders is not None:
             X, X_future = self._encoders.apply(X, X_future)
         if self.transform is not None:
             X = self._forward(X, self._shape[1])
-        scaler = getattr(self, "_scaler", None)
+        scaler = self._scaler
         if scaler is not None:
             levels = scaler.levels(X)
             X, X_future = self._scaled_inputs(scaler, levels, X, X_future, self._shape[0])
@@ -414,7 +413,7 @@ class HBoost:
     def _outer(self, shape: tuple[int, ...]) -> tuple[int, ...]:
         """How ``(N, T_out, K)`` targets look to the user."""
         n, horizon, n_targets = shape
-        steps = () if getattr(self, "_table", False) else (horizon,)
+        steps = () if self._table else (horizon,)
         return (n, *steps) if self._squeeze else (n, *steps, n_targets)
 
     def _starts(self, given: Any, outer: tuple[int, ...], inner: tuple[int, ...]) -> np.ndarray | None:
@@ -438,7 +437,7 @@ class HBoost:
     @property
     def feature_importances_(self) -> np.ndarray:
         if not hasattr(self, "_sizes"):  # An AttributeError, as ``hasattr`` expects.
-            raise AttributeError("feature_importances_ needs a model fitted by this version of hBoost")
+            raise AttributeError("this HBoost is not fitted yet")
         gain = np.zeros(sum(self._sizes))
         for item in self.feature_importances():
             if "feature" in item:
@@ -449,8 +448,7 @@ class HBoost:
     def feature_importances(self) -> list[dict[str, Any]]:
         """Total gain and number of splits per split feature, largest gain first."""
         found = json.loads(self._fitted().importance_json())
-        encoders = getattr(self, "_encoders", None)
-        scaler = getattr(self, "_scaler", None)
+        encoders, scaler = self._encoders, self._scaler
         for i, item in enumerate(found if scaler is not None else []):
             level = item["feature"] - scaler.n_future if item["kind"].startswith("future") else -1
             if level >= 0:  # Added by ``normalize``.
@@ -490,20 +488,20 @@ class HBoost:
 
     @classmethod
     def _from_state(cls, state: dict[str, Any], transform: _transform.Transform | None = None) -> HBoost:
-        if state.get("transform") and transform is None:
+        if state["transform"] and transform is None:
             raise ValueError(
                 "this model was saved with a transform; pass transform=(function, inverse) again"
             )
-        if transform is not None and not state.get("transform"):
+        if transform is not None and not state["transform"]:
             raise ValueError("this model was saved without a transform")
-        model = cls()
         state["transform"] = transform
         for name in cls._defaults():
-            value = state.get(name)  # Older files lack newer parameters.
+            value = state[name]
             if isinstance(value, list):  # JSON has no tuples,
                 state[name] = tuple(value)
             elif isinstance(value, dict):  # nor integer keys.
                 state[name] = {int(k): v for k, v in value.items()}
+        model = cls.__new__(cls)
         model.__setstate__(state)
         return model
 

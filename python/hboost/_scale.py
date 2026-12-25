@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import warnings
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -29,7 +29,7 @@ class Scaler:
     future: list[list[int]]  # Pairs of a future feature and the past feature that scales it.
     n_future: int
     power: int
-    fixed: list[int] = field(default_factory=list)  # Past features that keep their values.
+    fixed: list[int]  # Past features that keep their values.
 
     @classmethod
     def fit(

@@ -1,4 +1,3 @@
-import json
 import pickle
 import warnings
 
@@ -219,17 +218,3 @@ def test_thief_levels_stop_on_the_original_loss():
     assert thief.models_["direct"].n_rounds_ == alone.n_rounds_
     with pytest.raises(ValueError, match="normalize"):
         Thief(model, PEAK, levels={"steps": {"normalize": "none"}}).fit(X, y, X_future=F)
-
-
-def test_thief_files_from_before_normalising_still_load(tmp_path):
-    X, y, F = moving(n=100)
-    thief = Thief(small(normalize="none", normalize_future=None, n_estimators=2), PEAK).fit(X, y, X_future=F)
-    thief.save(tmp_path / "thief.json")
-    state = json.loads((tmp_path / "thief.json").read_text())
-    state.pop("_scaler", None)
-    for model in (state["model"], *state["models_"].values()):
-        for name in ("normalize", "normalize_future", "_scaler"):
-            model.pop(name, None)
-    (tmp_path / "old.json").write_text(json.dumps(state))
-    loaded = Thief.load(tmp_path / "old.json")
-    np.testing.assert_array_equal(loaded.predict(X, X_future=F), thief.predict(X, X_future=F))

@@ -163,10 +163,8 @@ pub struct Model {
     /// Round by round, `trees_per_round` each.
     trees: Vec<Tree>,
     /// With `neighbors`, the bins of each output's forecast before every round.
-    #[serde(default)]
     forecast_bins: Vec<Vec<Binner>>,
     /// Whether every forecast needs starting values.
-    #[serde(default)]
     needs_init: bool,
 }
 

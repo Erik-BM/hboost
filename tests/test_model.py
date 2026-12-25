@@ -1,4 +1,3 @@
-import json
 import pickle
 
 import numpy as np
@@ -91,20 +90,6 @@ def test_extrapolation_follows_a_trend_past_the_training_range():
     )
     assert flat < 10
     assert line == pytest.approx(10.2, abs=0.1)
-
-
-def test_models_saved_before_a_setting_existed_still_load(windows, tmp_path):
-    X, y = windows.X, windows.y
-    model = HBoost(n_estimators=5, linear_leaves=False).fit(X, y)
-    model.save(tmp_path / "model.json")
-    state = json.loads((tmp_path / "model.json").read_text())
-    core = json.loads(state["_model"])
-    for name in ("neighbors", "extrapolate", "linear_leaves", "monotone", "monotone_future"):
-        state.pop(name, None)
-        core["params"].pop(name, None)
-    state["_model"] = json.dumps(core)
-    (tmp_path / "old.json").write_text(json.dumps(state))
-    np.testing.assert_array_equal(HBoost.load(tmp_path / "old.json").predict(X), model.predict(X))
 
 
 def test_monotone_inputs_only_move_the_forecast_one_way(windows, tmp_path):

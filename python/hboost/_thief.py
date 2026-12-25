@@ -178,7 +178,7 @@ class Thief:
         self._check_shapes(X, horizon)
         X_future = None if X_future is None else _windows(X_future, "X_future")
         _same_length(X=X, X_future=X_future)
-        if getattr(self, "_encoders", None) is not None:
+        if self._encoders is not None:
             X, X_future = self._encoders.apply(X, X_future)
         if self.model.transform is not None:
             X = _transform.history(self.model.transform, X, self._history)
@@ -229,10 +229,8 @@ class Thief:
     def _from_state(cls, state: dict[str, Any], transform: _transform.Transform | None = None) -> Thief:
         state["model"] = HBoost._from_state(state["model"], transform)
         state["models_"] = {k: HBoost._from_state(m) for k, m in state["models_"].items()}
-        scaler = state.get("_scaler")  # Older files have none.
-        state["_scaler"] = None if scaler is None else Scaler(**scaler)
-        encoders = state.get("_encoders")
-        state["_encoders"] = None if encoders is None else Encoders(**encoders)
+        for name, kind in (("_scaler", Scaler), ("_encoders", Encoders)):
+            state[name] = None if state[name] is None else kind(**state[name])
         thief = cls.__new__(cls)
         thief.__dict__.update(state)
         return thief
