@@ -108,6 +108,7 @@ def test_saving_and_pickling_keep_the_forecasts(tmp_path):
         (dict(blocks=[0] * 24), "blocks"),
         (dict(direct=1.0), "direct"),
         (dict(levels={"hour": {}}), "levels"),
+        (dict(direct=0, levels={"direct": {"max_leaves": 4}}), "direct=0"),
         (dict(period=7, blocks=[0] * 3 + [1] * 4), "horizon"),
         (dict(period=96, blocks=PEAK * 4), "horizon"),
         (dict(model=small(objective="quantile", quantiles=[0.1, 0.9])), "quantile"),
@@ -122,3 +123,21 @@ def test_settings_that_do_not_add_up_are_rejected(change, message):
         Thief(**{"model": small(), "blocks": PEAK} | change).fit(X, y, X_future=F)
     with pytest.raises(ValueError, match="fitted"):
         Thief(small(), PEAK).predict(X)
+
+
+def test_an_eval_set_may_have_all_five_entries_but_no_starting_values():
+    X, y, F = days(n=60)
+    model = Thief(small(n_estimators=2), PEAK)
+    want = model.fit(X, y, X_future=F, eval_set=(X, y, F)).predict(X, X_future=F)
+    got = model.fit(X, y, X_future=F, eval_set=(X, y, F, None, None)).predict(X, X_future=F)
+    np.testing.assert_array_equal(got, want)
+    with pytest.raises(ValueError, match="init_score"):
+        model.fit(X, y, X_future=F, eval_set=(X, y, F, None, y))
+
+
+def test_the_model_may_name_its_categories_in_an_array():
+    X, y, F = days(n=60)
+    F = np.round(F)
+    fit = lambda c: Thief(small(n_estimators=2, categorical_future=c), PEAK).fit(X, y, X_future=F)  # noqa: E731
+    want = fit([0, 1]).predict(X, X_future=F)
+    np.testing.assert_array_equal(fit(np.array([0, 1])).predict(X, X_future=F), want)

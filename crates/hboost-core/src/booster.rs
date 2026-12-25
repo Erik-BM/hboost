@@ -190,6 +190,11 @@ pub fn fit(
             e.init.is_some() == train.init.is_some(),
             "starting values are needed for both training and evaluation data, or for neither"
         );
+        // Without a score, no round would count as the best one.
+        ensure!(
+            params.early_stopping_rounds == 0 || !model.loss(e, &model.start(e.x, e.init)).is_nan(),
+            "every evaluation target is missing or has zero weight, but early stopping needs some"
+        );
     }
     ensure!(
         params.early_stopping_rounds == 0 || eval.is_some(),

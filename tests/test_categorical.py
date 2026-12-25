@@ -153,3 +153,14 @@ def test_settings_that_do_not_fit_are_rejected(params, message):
         small(**params).fit(X, y, X_future=F)
     with pytest.raises(ValueError, match="expected 2"):
         small(categorical=[1]).fit(X, y).predict(X[:, :, :1])
+
+
+def test_constraints_may_be_an_array():
+    X, y, F = shops()
+    given = [
+        small(**both("onehot"), n_estimators=5, monotone=kind([1, 0]), monotone_future=kind([1, 0]))
+        .fit(X, y, X_future=F)
+        .predict(X, X_future=F)
+        for kind in (list, np.array)
+    ]
+    np.testing.assert_array_equal(*given)

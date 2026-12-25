@@ -2,7 +2,7 @@ import pickle
 
 import numpy as np
 import pytest
-from hboost import Ensembler, HBoostClassifier, Thief, make_windows
+from hboost import Ensembler, HBoost, HBoostClassifier, Thief, make_windows
 
 PEAK = [0] * 8 + [1] * 12 + [0] * 4
 
@@ -135,3 +135,21 @@ def test_readme_case_from_a_series():
     move = np.sign(np.diff(price, prepend=0)).astype(int)
     w = make_windows(np.column_stack([price, move]), 24, 6, stride=6, targets=[1])
     assert small(objective="opposite_penalty").fit(w.X, w.y).predict(w.X).shape == w.y.shape
+
+
+def test_a_file_is_only_loaded_by_the_class_that_saved_it(tmp_path):
+    X, y, F = moves(200)
+    small(n_estimators=2).fit(X, y, X_future=F).save(tmp_path / "classes.json")
+    HBoost(n_estimators=2).fit(X, y, X_future=F).save(tmp_path / "numbers.json")
+    with pytest.raises(ValueError, match="HBoostClassifier.load"):
+        HBoost.load(tmp_path / "classes.json")
+    with pytest.raises(ValueError, match="HBoost.load"):
+        HBoostClassifier.load(tmp_path / "numbers.json")
+
+
+def test_the_opposite_penalty_refuses_other_classes():
+    X, y, F = moves(200)
+    with pytest.raises(ValueError, match="-1, 0 and 1"):
+        small(objective="opposite_penalty", classes=[-1, 0, 1, 2]).fit(X, y, X_future=F)
+    model = small(objective="opposite_penalty", classes=[-1, 0, 1], n_estimators=2).fit(X, y, X_future=F)
+    np.testing.assert_array_equal(model.classes_, [-1, 0, 1])

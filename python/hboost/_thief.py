@@ -122,6 +122,9 @@ class Thief:
         held_out = None
         if eval_set is not None:
             ex, ey, *rest = eval_set
+            if any(a is not None for a in rest[2:]):
+                raise ValueError("Thief does not take an init_score; leave it out of eval_set")
+            rest = rest[:2]
             ex, ey = _windows(ex, "eval X"), _targets(np.asarray(ey))
             if ey.shape[1:] != y.shape[1:]:
                 raise ValueError(f"eval y has shape {ey.shape}, expected (N, {y.shape[1]}, {y.shape[2]})")
@@ -233,6 +236,8 @@ class Thief:
         levels = self.levels or {}
         if not set(levels) <= set(_LEVELS):
             raise ValueError(f"levels may only name {_LEVELS}, got {sorted(levels)}")
+        if levels.get("direct") and not self.direct:
+            raise ValueError("levels sets parameters of the direct model, but direct=0 leaves it out")
         self.model._check_scaling([])
         models = {}
         for level in _LEVELS if self.direct else _LEVELS[:-1]:
@@ -252,7 +257,8 @@ class Thief:
                 ("transform", "normalize_future", "categorical", "categorical_future")
             )
             for k in whole:
-                if params[k] != getattr(self.model, k):
+                own = getattr(self.model, k)
+                if params[k] is not own and params[k] != own:
                     raise ValueError(f"{k} applies to all levels; set it on the model")
             params |= whole
             models[level] = HBoost(**params)

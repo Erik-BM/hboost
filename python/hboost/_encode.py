@@ -91,7 +91,7 @@ def _check(model: Any, past: Mapping[int, Any], future: Mapping[int, Any]) -> No
         raise ValueError("normalize_future names a categorical feature")
     for name, own in (("monotone", past), ("monotone_future", future)):
         signs = getattr(model, name)
-        signs = signs if isinstance(signs, Mapping) else dict(enumerate(signs or ()))
+        signs = signs if isinstance(signs, Mapping) else dict(enumerate(() if signs is None else signs))
         if any(sign and int(f) in own for f, sign in signs.items()):
             raise ValueError(f"{name} names a categorical feature")
     needs = model.baseline != "none" or model.transform is not None or model.normalize != "none"

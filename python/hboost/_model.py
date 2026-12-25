@@ -210,7 +210,7 @@ class HBoost:
 
     def __repr__(self) -> str:
         defaults = self._defaults()
-        changed = {k: v for k, v in self.get_params().items() if v is not defaults[k] and v != defaults[k]}
+        changed = {k: v for k, v in self.get_params().items() if _plain(v) != defaults[k]}
         return f"{type(self).__name__}({', '.join(f'{k}={v!r}' for k, v in changed.items())})"
 
     def fit(
@@ -447,7 +447,11 @@ class HBoost:
     @classmethod
     def load(cls, path: str | Path, *, transform: _transform.Transform | None = None) -> HBoost:
         """Read a saved model. ``transform`` is needed again if the model had one."""
-        return cls._from_state(json.loads(Path(path).read_text()), transform)
+        state = json.loads(Path(path).read_text())
+        if ("classes_" in state) != cls._labels:
+            other = "HBoost" if cls._labels else "HBoostClassifier"
+            raise ValueError(f"this file holds another kind of model; read it with {other}.load")
+        return cls._from_state(state, transform)
 
     def _state(self) -> dict[str, Any]:
         """What a JSON file holds; of functions only that there is one."""

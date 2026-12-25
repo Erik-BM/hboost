@@ -96,7 +96,12 @@ class HBoostClassifier(HBoost):
             declared = np.unique(np.asarray(self.classes))
             if not np.isin(seen, declared).all():
                 raise ValueError(f"classes lacks the labels {list(np.setdiff1d(seen, declared)[:5])}")
-            seen = declared if self.objective != "opposite_penalty" else seen
+            if self.objective != "opposite_penalty":
+                seen = declared
+            elif len(declared) > len(seen):
+                raise ValueError(
+                    f"the opposite_penalty loss needs the classes -1, 0 and 1, got {declared[:5]}"
+                )
         self.classes_ = seen
         codes = self._codes(y)
         self._weights = self._class_weights(codes)
