@@ -237,3 +237,18 @@ def test_interrupting_a_callback_stops_training(windows):
 
     with pytest.raises(KeyboardInterrupt):
         HBoost(n_estimators=1000).fit(windows.X, windows.y, callback=stop)
+
+
+def test_numpy_arrays_are_fine_as_parameters():
+    model = HBoost(rolling_windows=np.array([2, 3]), monotone=np.array([1, 0]))
+    assert repr(model) == "HBoost(rolling_windows=array([2, 3]), monotone=array([1, 0]))"
+
+
+def test_early_stopping_needs_targets_to_score(windows):
+    X, y = windows.X, windows.y
+    gaps, zeros = np.full_like(y[:50], np.nan), np.zeros(50)
+    for held_out in ((X[:50], gaps), (X[:50], y[:50], None, zeros)):
+        with pytest.raises(ValueError, match="evaluation target"):
+            HBoost(n_estimators=5, early_stopping_rounds=2).fit(X, y, eval_set=held_out)
+    # Without early stopping nothing depends on the score.
+    assert HBoost(n_estimators=5).fit(X, y, eval_set=(X[:50], gaps)).n_trees_ == 5
