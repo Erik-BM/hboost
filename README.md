@@ -27,13 +27,18 @@ forecast = model.predict(w.X[-30:], X_future=w.X_future[-30:])   # (30, 24, 1)
 ## Install
 
 <!-- --8<-- [start:install] -->
-Needs Python 3.10 or newer.
+Needs Python 3.10 or newer, and the [GitHub CLI](https://cli.github.com) signed in to an account that can see this
+private repository.
 
 ```bash
-pip install hboost
+gh release download --repo Erik-BM/hboost --dir hboost-dist
+pip install numpy
+pip install --no-index --find-links hboost-dist hboost
 ```
 
-`pip install --pre hboost` installs the latest nightly build of `main` instead. To build from source, install a Rust toolchain and run `pip install .` in a clone of the repository.
+`--no-index` keeps pip from looking for `hboost` on PyPI, where it is not published. For a nightly build of `main`,
+name its release, as in `gh release download nightly-20270131`. To build from source, install a Rust toolchain and run
+`pip install .` in a clone of the repository.
 <!-- --8<-- [end:install] -->
 
 ## How it uses the time axis
@@ -619,8 +624,7 @@ documentation for Read the Docs. Its pages take their text from this file, betwe
 the API reference from the docstrings.
 
 To release, set the version in `Cargo.toml`, describe the changes in `CHANGELOG.md` and push a tag such as `v0.1.0`.
-Running the Release workflow by hand uploads to TestPyPI instead. The Nightly workflow uploads `main` after every
-day with new commits.
+That makes a GitHub release. The Nightly workflow makes a prerelease of `main` after every day with new commits.
 
 ## License
 
