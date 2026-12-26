@@ -768,12 +768,13 @@ impl Model {
             }
         } else {
             for &season in &self.params.seasonal_lags {
-                for c in self.seasonal_from..self.seasonal_from + self.n_features {
+                let past = self.past.iter().enumerate();
+                for (c, b) in past.skip(self.seasonal_from).take(self.n_features) {
                     let col = Column::Seasonal {
                         channel: c as u32,
                         season: season as u32,
                     };
-                    cols.push((col, self.past[c].n_bins(0)));
+                    cols.push((col, b.n_bins(0)));
                 }
             }
             cols.extend(
