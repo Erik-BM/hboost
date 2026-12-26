@@ -36,7 +36,7 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - uses: Swatinem/rust-cache@v2
-      - run: pip install . pytest "${{ matrix.numpy }}"
+      - run: pip install ".[tune]" pytest "${{ matrix.numpy }}"
       - run: pytest -m "not timing"
 
   docs:

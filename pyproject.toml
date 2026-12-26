@@ -26,12 +26,15 @@ classifiers = [
 requires-python = ">=3.10"
 dependencies = ["numpy>=1.24"]
 
+[project.optional-dependencies]
+tune = ["scikit-learn>=1.2", "optuna>=3"]
+
 [project.urls]
 Repository = "https://github.com/Erik-BM/hboost"
 Changelog = "https://github.com/Erik-BM/hboost/blob/main/CHANGELOG.md"
 
 [dependency-groups]
-dev = ["pytest"]
+dev = ["pytest", "scikit-learn>=1.2", "optuna>=3"]
 bench = ["catboost", "lightgbm", "xgboost", "pandas"]
 
 [tool.maturin]

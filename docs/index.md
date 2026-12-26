@@ -14,6 +14,10 @@
 
 --8<-- "README.md:budget"
 
+## Tuning the parameters
+
+--8<-- "README.md:tune"
+
 ## Also supported
 
 --8<-- "README.md:more"

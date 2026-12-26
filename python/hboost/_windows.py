@@ -84,6 +84,13 @@ def purge_gap(horizon: int, stride: int) -> int:
     return -(-horizon // stride) - 1
 
 
+def overlap(X: np.ndarray, horizon: int) -> int:
+    """The ``purge_gap`` of windows. Copies do not reveal their spacing, so it assumes the worst case of one
+    step."""
+    stride = compact(X[:2])[4]
+    return purge_gap(horizon, stride if stride < X.shape[1] else 1)
+
+
 def compact(X: np.ndarray) -> tuple[np.ndarray, int, int, int, int]:
     """Describe ``(N, T, F)`` windows as one buffer plus a stride.
 

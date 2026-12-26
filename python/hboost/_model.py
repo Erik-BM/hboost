@@ -15,7 +15,7 @@ import numpy as np
 from . import _budget, _core, _transform
 from ._encode import Categorical, Encoders
 from ._scale import KINDS, Scaler
-from ._windows import compact, purge_gap, without
+from ._windows import compact, overlap, without
 
 _OBJECTIVES = ("l2", "l1", "huber", "mape", "quantile")
 _GROW_POLICIES = ("leafwise", "symmetric")
@@ -620,9 +620,7 @@ class HBoost:
     def _ordered_holdout(self, X: np.ndarray, horizon: int) -> tuple[slice, slice]:
         if not 0 < self.validation_fraction < 1:
             raise ValueError("validation_fraction must be between 0 and 1")
-        n, stride = len(X), compact(X[:2])[4]
-        # Copied windows do not reveal their spacing, so assume the worst case of one step.
-        gap = purge_gap(horizon, stride if stride < X.shape[1] else 1)
+        n, gap = len(X), overlap(X, horizon)
         start = n - max(1, round(n * self.validation_fraction))
         if start - gap < 1:
             raise ValueError(

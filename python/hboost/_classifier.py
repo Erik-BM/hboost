@@ -87,15 +87,13 @@ class HBoostClassifier(HBoost):
         if self.objective not in _LOSSES:
             raise ValueError(f"objective must be one of {_LOSSES}, got {self.objective!r}")
         y = np.asarray(y)
-        seen = np.unique(y[~self._absent(y)])
+        seen = self._seen(y)
         if self.objective in _DIRECTED:
             if not np.isin(seen, [-1, 0, 1]).all():
                 raise ValueError(f"the {self.objective} loss needs the labels -1, 0 and 1, got {seen[:5]}")
             seen = np.array([-1, 0, 1])
         elif not len(seen):
             raise ValueError("y holds no label")
-        elif seen.dtype.kind == "f" and (seen == np.round(seen)).all():
-            seen = seen.astype(int)  # Whole numbers that shared an array with NaN.
         if self.classes is not None:
             declared = np.unique(np.asarray(self.classes))
             if not np.isin(seen, declared).all():
@@ -134,6 +132,19 @@ class HBoostClassifier(HBoost):
         """The most likely label, laid out like the training ``y``."""
         scores = self.predict_proba(X, X_future=X_future, init_score=init_score)
         return self.classes_[scores.argmax(axis=-1)]
+
+    def _seen(self, y: np.ndarray) -> np.ndarray:
+        """The labels in ``y``."""
+        seen = np.unique(y[~self._absent(y)])
+        if seen.dtype.kind == "f" and (seen == np.round(seen)).all():
+            seen = seen.astype(int)  # Whole numbers that shared an array with NaN.
+        return seen
+
+    def _declared(self, y: np.ndarray) -> dict[str, Any]:
+        """The parameter ``classes`` with which training on a part of ``y`` knows all of its labels."""
+        if self.classes is not None or self.objective in _DIRECTED:
+            return {}
+        return {"classes": self._seen(y)}
 
     def _absent(self, y: np.ndarray) -> np.ndarray:
         """Which labels are missing: NaN, None, infinities and the parameter ``missing``."""
