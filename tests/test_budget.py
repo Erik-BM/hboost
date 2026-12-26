@@ -21,6 +21,7 @@ def seconds(fit):
     return time.perf_counter() - start
 
 
+@pytest.mark.timing
 @pytest.mark.parametrize(
     "n, params",
     [
@@ -49,6 +50,7 @@ def test_the_chosen_parameters_give_the_same_model_without_a_budget():
     np.testing.assert_array_equal(again.predict(X, X_future=future), model.predict(X, X_future=future))
 
 
+@pytest.mark.timing
 def test_early_stopping_ends_before_the_budget():
     X, y, future = windows(300)
     y = np.random.default_rng(1).normal(size=y.shape)
@@ -101,12 +103,14 @@ def test_a_budget_is_a_positive_number_of_seconds(budget):
             model.fit(X, y, budget=budget)
 
 
+@pytest.mark.timing
 def test_classifier():
     X, y, future = windows()
     model = HBoostClassifier()
     assert seconds(lambda: model.fit(X, np.sign(y), X_future=future, budget=3)) == pytest.approx(3, rel=0.2)
 
 
+@pytest.mark.timing
 def test_thief_and_ensembler_share_the_budget_among_their_models():
     X, y, future = windows()
     thief = Thief(HBoost(), [0] * 6 + [1] * 6, period=12)

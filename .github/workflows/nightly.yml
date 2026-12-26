@@ -1,0 +1,66 @@
+# Uploads main to PyPI every night as a development version such as 0.1.1.dev20270131, which pip only
+# installs with --pre. Skips nights without new commits, and all nights before the first release.
+name: Nightly
+
+on:
+  schedule:
+    - cron: "17 1 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0  # With the tags.
+      - id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ -z "$(git tag --list 'v*')" ]; then
+            echo "Nothing has been released yet." >> "$GITHUB_STEP_SUMMARY"
+            exit
+          fi
+          # A night that was skipped counts as a success too, but then main had not moved.
+          last=$(gh run list --workflow nightly.yml --branch main --status success --limit 1 --json headSha --jq '.[].headSha')
+          if [ "$last" = "$GITHUB_SHA" ]; then
+            echo "No new commits since the last nightly." >> "$GITHUB_STEP_SUMMARY"
+            exit
+          fi
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "hboost-py").version')
+          # A development version sorts before its release, so count up once that release is out.
+          if [ -n "$(git tag --list "v$version")" ]; then
+            version="${version%.*}.$((${version##*.} + 1))"
+          fi
+          echo "version=$version-dev$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: version
+    if: needs.version.outputs.version
+    uses: ./.github/workflows/build.yml
+    with:
+      version: ${{ needs.version.outputs.version }}
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: nightly
+    permissions:
+      id-token: write  # PyPI trusts this workflow, so there is no token to store.
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+      - uses: pypa/gh-action-pypi-publish@release/v1

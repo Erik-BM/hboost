@@ -1,14 +1,33 @@
 [build-system]
-requires = ["maturin>=1.7,<2"]
+requires = ["maturin>=1.9.4,<2"]
 build-backend = "maturin"
 
 [project]
 name = "hboost"
-version = "0.1.0"
+dynamic = ["version"]  # Read from Cargo.toml.
 description = "Gradient boosting that maps a lookback window to a whole forecast horizon"
 readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [{ name = "Erik B. Myklebust" }]
+keywords = ["forecasting", "time series", "gradient boosting", "decision trees", "machine learning"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Rust",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
 requires-python = ">=3.10"
 dependencies = ["numpy>=1.24"]
+
+[project.urls]
+Repository = "https://github.com/Erik-BM/hboost"
+Changelog = "https://github.com/Erik-BM/hboost/blob/main/CHANGELOG.md"
 
 [dependency-groups]
 dev = ["pytest"]
@@ -21,3 +40,4 @@ manifest-path = "crates/hboost-py/Cargo.toml"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = ["timing: measures how long training takes, so it needs an idle machine"]

@@ -27,11 +27,13 @@ forecast = model.predict(w.X[-30:], X_future=w.X_future[-30:])   # (30, 24, 1)
 ## Install
 
 <!-- --8<-- [start:install] -->
-Needs a Rust toolchain and Python 3.10 or newer.
+Needs Python 3.10 or newer.
 
 ```bash
-pip install .
+pip install hboost
 ```
+
+`pip install --pre hboost` installs the latest nightly build of `main` instead. To build from source, install a Rust toolchain and run `pip install .` in a clone of the repository.
 <!-- --8<-- [end:install] -->
 
 ## How it uses the time axis
@@ -615,3 +617,11 @@ pip install -r docs/requirements.txt && mkdocs serve
 the bindings, and `python/hboost` the user-facing API. `docs/` builds the
 documentation for Read the Docs. Its pages take their text from this file, between the `--8<--` comments, and
 the API reference from the docstrings.
+
+To release, set the version in `Cargo.toml`, describe the changes in `CHANGELOG.md` and push a tag such as `v0.1.0`.
+Running the Release workflow by hand uploads to TestPyPI instead. The Nightly workflow uploads `main` after every
+day with new commits.
+
+## License
+
+[Apache-2.0](https://github.com/Erik-BM/hboost/blob/main/LICENSE)

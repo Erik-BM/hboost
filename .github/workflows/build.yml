@@ -1,0 +1,73 @@
+# Builds and tests the wheels and the source distribution for the Release and Nightly workflows.
+name: Build
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: Replaces the version in Cargo.toml
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  wheels:
+    name: wheel ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+          - {name: linux-x86_64, os: ubuntu-latest, manylinux: auto}
+          - {name: linux-aarch64, os: ubuntu-24.04-arm, manylinux: auto}
+          - {name: musllinux-x86_64, os: ubuntu-latest, manylinux: musllinux_1_2}
+          - {name: musllinux-aarch64, os: ubuntu-24.04-arm, manylinux: musllinux_1_2}
+          - {name: windows-x86_64, os: windows-latest}
+          - {name: macos-x86_64, os: macos-15-intel}
+          - {name: macos-aarch64, os: macos-latest}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Set the version
+        if: inputs.version
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+        run: sed -i.bak "s/^version = .*/version = \"$VERSION\"/" Cargo.toml
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - uses: PyO3/maturin-action@v1
+        with:
+          args: --release --out dist
+          manylinux: ${{ matrix.manylinux }}
+      - name: Test the wheel
+        if: ${{ !startsWith(matrix.name, 'musllinux') }}  # These do not install on the runner.
+        shell: bash
+        run: |
+          pip install dist/*.whl pytest
+          pytest -m "not timing"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-${{ matrix.name }}
+          path: dist
+
+  sdist:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Set the version
+        if: inputs.version
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+        run: sed -i.bak "s/^version = .*/version = \"$VERSION\"/" Cargo.toml
+      - uses: PyO3/maturin-action@v1
+        with:
+          command: sdist
+          args: --out dist
+      - run: pip install dist/*.tar.gz
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-sdist
+          path: dist

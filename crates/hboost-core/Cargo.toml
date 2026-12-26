@@ -2,6 +2,8 @@
 name = "hboost-core"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
 description = "Gradient boosting that maps a lookback window to a whole forecast horizon"
 
 [dependencies]
