@@ -146,8 +146,8 @@ model.fit(w.X[:-30], w.y[:-30], X_future=w.X_future[:-30])
 
 `blocks` takes any labels, `period` any number of steps, `direct` the weight of the direct model, and
 `levels` parameters for single levels. Every window must start at the beginning of a period.
-Quantiles, baselines and monotonic constraints do not carry over from the levels to their sum, so
-`Thief` refuses them.
+Quantiles, baselines, monotonic constraints and a `target_order` do not carry over from the levels to
+their sum, so `Thief` refuses them.
 <!-- --8<-- [end:thief] -->
 
 ### Missing values
@@ -169,12 +169,42 @@ target. An array of shape `(N,)` holds one weight per window, which counts for a
 ### Targets of different size
 
 <!-- --8<-- [start:balance] -->
-Targets share the splits of a tree, so one in large units decides them, above all with the L2 loss.
-`balance_targets=True` divides every target by its typical distance from the forecast that training starts from.
-All then count the same, whatever their units, and forecasts come back in the original ones. The reported losses, and
-`huber_delta`, are then those of a target of average size. `Thief` and `Ensembler` balance the targets of every level.
-MAPE needs no balance and refuses it.
+Targets share the splits of a tree, so one in large units would decide them, above all with the L2 loss.
+With several targets, every one is therefore divided by its typical distance from the forecast that training starts
+from; `balance_targets=False` turns that off. All then count the same, whatever their units, and forecasts come back
+in the original ones. The reported losses, and `huber_delta`, are then those of a target of average size. `Thief` and
+`Ensembler` balance the targets of every level.
+MAPE needs no balance and refuses `balance_targets=True`.
 <!-- --8<-- [end:balance] -->
+
+### Targets in order
+
+<!-- --8<-- [start:order] -->
+Some targets cannot cross, such as the lowest, mean and highest price of an hour. `target_order="ascending"` says that
+every target is at least as large as the one before it, `"descending"` that it is at most as large:
+
+```python
+HBoost(target_order="ascending").fit(X, y)                            # y[..., 0] <= y[..., 1] <= y[..., 2]
+HBoost(target_order="ascending", nonnegative_gaps=True).fit(X, y)     # no crossing during training either
+HBoost(target_order="ascending", chain_targets=False).fit(X, y)       # shared trees, sorted at the end
+```
+
+- Every round grows a tree per target. The first target is forecast on its own, the second starts from that
+  forecast and boosts what is left, the third starts from the second, and so on. With `strategy="causal"` corrections
+  also carry over to later steps. `chain_targets=False` lets the targets share their trees instead, as without an
+  order.
+- Forecasts come sorted, for quantiles at every level.
+- `fit` sorts the targets of a step that are out of order and moves their weights along. The first target is then
+  the smallest (or largest) one, whatever its column meant before. Missing targets keep their place.
+- With `nonnegative_gaps=True` a target never drops below the one before it, or never rises above it if descending:
+  after every tree, a gap that would turn negative is set to zero. The loss then sees the forecasts as they will be.
+  With `normalize` it needs the same `target_features` entry for every target.
+
+A chain costs accuracy where targets have little to learn from each other: shared trees see all of them at once, while
+a chain also hands on the mistakes of earlier targets. On two sets of made-up data with four targets the error was 1%
+and 6% higher, with or without `nonnegative_gaps`. Compare with `chain_targets=False` on your own data.
+`Thief` and `Ensembler` add up forecasts of parts, which have no order, and refuse it.
+<!-- --8<-- [end:order] -->
 
 ### Transforming the target
 

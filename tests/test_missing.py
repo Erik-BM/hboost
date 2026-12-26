@@ -106,4 +106,4 @@ def test_a_model_saved_before_there_were_codes_still_loads(tmp_path):
     (tmp_path / "old.json").write_text(json.dumps(state))
     old = HBoost.load(tmp_path / "old.json")
     np.testing.assert_array_equal(old.predict(w.X), model.predict(w.X))
-    assert old.get_params() == model.get_params() | {"missing": None}
+    assert old.get_params() == model.get_params() | {"missing": None, "balance_targets": False}

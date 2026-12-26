@@ -15,7 +15,7 @@ _DIRECTED = _LOSSES[2:]  # Between -1, 0 and 1.
 # What only makes sense for a target that is a number.
 _NUMBERS = (
     "objective quantiles huber_delta monotone monotone_future baseline transform target_features "
-    "balance_targets"
+    "balance_targets target_order chain_targets nonnegative_gaps"
 ).split()
 
 

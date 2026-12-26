@@ -20,6 +20,7 @@ from ._windows import compact, purge_gap, without
 _OBJECTIVES = ("l2", "l1", "huber", "mape", "quantile")
 _GROW_POLICIES = ("leafwise", "symmetric")
 _BASELINES = ("none", "last", "mean")
+_ORDERS = {"none": 0, "ascending": 1, "descending": -1}
 
 
 class HBoost:
@@ -114,7 +115,21 @@ class HBoost:
     balance_targets
         Divide every target by its typical distance from the forecast that training starts from, so that
         targets in different units count the same, which matters most for ``"l2"``. Forecasts keep their
-        units. Losses and ``huber_delta`` are then those of a target of average size.
+        units. Losses and ``huber_delta`` are then those of a target of average size. Default: whenever
+        there are several targets, except for ``"mape"``, which has no need of it.
+    target_order
+        ``"ascending"`` if every target is at least as large as the one before it, ``"descending"`` if at
+        most as large. Forecasts always come in that order. ``fit`` sorts the targets of a step that are not
+        in order, along with their weights, so the first one stands for the smallest or largest. ``"none"``
+        treats targets as unrelated.
+    chain_targets
+        With a ``target_order``, grow a tree per target in every round, each of which starts from the
+        forecast of the target before and boosts what is left. ``False`` lets targets share their trees, as
+        without an order, and only sorts them.
+    nonnegative_gaps
+        With a chain of targets, let trees only forecast a gap of zero or more to the target before, or a
+        drop of zero or more if descending. Without it forecasts may cross during training and are sorted
+        at the end.
     subsample, subsample_block
         Fraction of windows per tree, drawn in blocks of consecutive windows. The default block covers one
         horizon.
@@ -143,7 +158,8 @@ class HBoost:
     n_rounds_
         Number of boosting rounds kept.
     n_trees_
-        Number of trees, which differs from ``n_rounds_`` for ``strategy="causal"``.
+        Number of trees, which differs from ``n_rounds_`` for ``strategy="causal"`` and for a chain
+        of targets.
     budget_params_
         The parameters that ``budget`` led to, None without one. ``set_params(**model.budget_params_)``
         repeats the training without a budget.
@@ -196,7 +212,10 @@ class HBoost:
         fourier_dim: int = 8,
         missing: float | None = -99999.0,
         target_features: Sequence[int] | None = None,
-        balance_targets: bool = False,
+        balance_targets: bool | None = None,
+        target_order: str = "none",
+        chain_targets: bool = True,
+        nonnegative_gaps: bool = False,
         early_stopping_rounds: int = 0,
         validation_fraction: float = 0.1,
         seed: int = 0,
@@ -284,6 +303,7 @@ class HBoost:
         _same_length(X=X, y=y, X_future=X_future)
         horizon, n_targets = y.shape[1:]
         params = self._core_params(n_targets)
+        y, weight = self._ordered(y, weight)
         n_future = 0 if X_future is None else X_future.shape[2]
         sizes = [X.shape[2], n_future]
         params["monotone"] = _directions(self.monotone, X.shape[2], "monotone")
@@ -314,6 +334,7 @@ class HBoost:
             _same_length(X=ex, y=ey, X_future=ef)
             if ey.shape[1:] != y.shape[1:]:
                 raise ValueError(f"eval y has shape {ey.shape}, expected (N, {horizon}, {n_targets})")
+            ey, ew = self._ordered(ey, ew)
             if encoders is not None:
                 ex, ef = encoders.apply(ex, ef)
             if self.transform is not None:
@@ -424,6 +445,7 @@ class HBoost:
             out = scaler.restore(out, levels)
         if self.transform is not None:
             out = _transform.restore(self.transform, out)
+        out = self._sorted(out)
         return out.reshape(self._outer(full) + out.shape[3:])
 
     def _outer(self, shape: tuple[int, ...]) -> tuple[int, ...]:
@@ -441,7 +463,28 @@ class HBoost:
             raise ValueError(f"init_score has shape {given.shape}, expected {outer + last}")
         if self.transform is not None:
             given = _transform.apply(self.transform[0], given, "transform")
-        return given.reshape(inner + last)
+        return self._sorted(given.reshape(inner + last))
+
+    def _sorted(self, forecast: np.ndarray) -> np.ndarray:
+        """``(N, T_out, K, ...)`` forecasts with their targets in order."""
+        sign = _ORDERS[self.target_order]
+        return sign * np.sort(sign * forecast, axis=2) if sign else forecast
+
+    def _ordered(self, y: np.ndarray, weight: np.ndarray | None) -> tuple[np.ndarray, np.ndarray | None]:
+        """Targets in order, and their weights. Those that are missing or have no weight keep their place."""
+        sign = _ORDERS[self.target_order]
+        if not sign:
+            return y, weight
+        gone = np.isnan(y) if weight is None else np.isnan(y) | (weight == 0)
+        source = np.argsort(np.where(gone, np.inf, sign * y), axis=2, kind="stable")
+        place = np.argsort(gone, axis=2, kind="stable")
+
+        def move(a: np.ndarray) -> np.ndarray:
+            out = np.array(a)
+            np.put_along_axis(out, place, np.take_along_axis(a, source, axis=2), axis=2)
+            return out
+
+        return move(y), None if weight is None else move(weight)
 
     def _threads(self) -> int:
         if self.n_jobs < -1:
@@ -534,7 +577,8 @@ class HBoost:
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         # Models from before these parameters took every number as it is.
-        state = {"missing": None, "balance_targets": False} | state
+        new = {"missing": None, "balance_targets": False, "target_order": "none"}
+        state = new | {"chain_targets": True, "nonnegative_gaps": False} | state
         if "_model" in state:
             state["_model"] = _core.Model.from_json(state["_model"])
         if state.get("_scaler") is not None:
@@ -616,6 +660,21 @@ class HBoost:
         if len(neighbors) != 2 or min(neighbors) < 0:
             raise ValueError(f"neighbors must be n or (before, after), got {self.neighbors!r}")
         targets = range(n_targets) if self.target_features is None else self.target_features
+        if self.target_order not in _ORDERS:
+            raise ValueError(f"target_order must be one of {tuple(_ORDERS)}, got {self.target_order!r}")
+        order = _ORDERS[self.target_order]
+        chain = bool(order and self.chain_targets)
+        if self.nonnegative_gaps and not chain:
+            raise ValueError("nonnegative_gaps needs a target_order and chain_targets=True")
+        if self.nonnegative_gaps and self.normalize != "none" and len(set(targets)) > 1:
+            raise ValueError(
+                "nonnegative_gaps with normalize needs all targets on one scale; "
+                f"name the same feature for each, such as target_features={[int(targets[0])] * n_targets}"
+            )
+        n_series = self._n_series or n_targets
+        balance = self.balance_targets
+        if balance is None:
+            balance = n_series > 1 and not self._labels and self.objective != "mape"
 
         same = (
             "strategy n_estimators learning_rate grow_policy max_leaves max_depth min_samples_leaf "
@@ -628,7 +687,9 @@ class HBoost:
             "objective": objective,
             "baseline": baseline,
             "target_features": [int(f) for f in targets],
-            "balance": (self._n_series or n_targets) if self.balance_targets else 0,
+            "balance": n_series if balance else 0,
+            "chain": chain,
+            "gap_sign": order if self.nonnegative_gaps else 0,
             "lags": None if self.lags is None else sorted({int(v) for v in self.lags}),
             "rolling_windows": [int(v) for v in self.rolling_windows],
             "rolling_stats": list(self.rolling_stats),

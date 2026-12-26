@@ -323,10 +323,11 @@ impl Model {
     }
 
     fn trees_per_round(&self) -> usize {
-        match self.params.strategy {
+        let steps = match self.params.strategy {
             Strategy::Causal => self.horizon,
             _ => 1,
-        }
+        };
+        steps * if self.params.chain { self.n_targets } else { 1 }
     }
 
     /// Outputs that one tree predicts per row, i.e. the size of a leaf.
@@ -334,21 +335,83 @@ impl Model {
         self.row_outputs() / self.trees_per_round()
     }
 
-    /// Adds `trees`, all of them the `stage`-th tree of their round, to `pred`.
+    /// First step and first target that the `stage`-th tree of a round predicts.
+    fn stage_start(&self, stage: usize) -> (usize, usize) {
+        match (self.params.strategy, self.params.chain) {
+            (Strategy::Causal, true) => (stage / self.n_targets, stage % self.n_targets),
+            (Strategy::Causal, false) => (stage, 0),
+            (_, true) => (0, stage),
+            (_, false) => (0, 0),
+        }
+    }
+
+    /// Where the targets that the `stage`-th tree of a round predicts are among those of a row.
+    fn stage_targets(&self, stage: usize) -> Vec<usize> {
+        let (step, target) = self.stage_start(stage);
+        let every = if self.params.chain { self.n_targets } else { 1 };
+        (0..self.leaf_outputs() / self.n_quantiles())
+            .map(|i| step * self.n_targets + target + i * every)
+            .collect()
+    }
+
+    /// What a change of target `from` is for target `to`, each in units of its own size.
+    fn exchange(&self, from: usize, to: usize) -> f32 {
+        match self.sizes.is_empty() {
+            true => 1.0,
+            false => self.sizes[from] / self.sizes[to],
+        }
+    }
+
+    /// `value` of target `t`, moved to the allowed side of the target `before` it.
+    fn beyond(&self, t: usize, value: f32, before: f32) -> f32 {
+        let limit = before * self.exchange(t - 1, t);
+        match self.params.gap_sign {
+            1 => value.max(limit),
+            -1 => value.min(limit),
+            _ => value,
+        }
+    }
+
+    /// Adds `trees`, all of them the `stage`-th tree of their round, to `pred`. With a `gap_sign`
+    /// that has to happen one tree at a time.
     fn add_stage(&self, table: &Table, trees: &[&Tree], stage: usize, pred: &mut [f32]) {
         let (dims, width) = (self.leaf_outputs(), self.row_outputs());
         if dims == width {
             return table.add_trees(trees, dims, pred);
         }
+        debug_assert!(self.params.gap_sign == 0 || trees.len() <= 1);
         let mut change = vec![0.0; pred.len() / width * dims];
         table.add_trees(trees, dims, &mut change);
+        let (k, nq, chain) = (self.n_targets, self.n_quantiles(), self.params.chain);
+        let (first, target) = self.stage_start(stage);
+        let causal = self.params.strategy == Strategy::Causal;
+        let rates: Vec<f32> = (target..k).map(|t| self.exchange(target, t)).collect();
         pred.par_chunks_mut(width)
             .zip(change.par_chunks(dims))
             .with_min_len(256)
             .for_each(|(row, change)| {
-                // Later steps start from this one.
-                for step in row[stage * dims..].chunks_exact_mut(dims) {
-                    step.iter_mut().zip(change).for_each(|(p, c)| *p += c);
+                let steps = row.chunks_exact_mut(k * nq).enumerate().skip(first);
+                for (s, step) in steps {
+                    // Later steps start from this one.
+                    let change = match (causal, chain) {
+                        (false, true) => &change[s * nq..][..nq],
+                        _ => change,
+                    };
+                    if !chain {
+                        step.iter_mut().zip(change).for_each(|(p, c)| *p += c);
+                        continue;
+                    }
+                    for (q, &c) in change.iter().enumerate() {
+                        let old = step[target * nq + q];
+                        let mut c = c;
+                        if target > 0 && self.params.gap_sign != 0 {
+                            c = self.beyond(target, old + c, step[(target - 1) * nq + q]) - old;
+                        }
+                        // Later targets start from this one.
+                        for (i, rate) in rates.iter().enumerate() {
+                            step[(target + i) * nq + q] += c * rate;
+                        }
+                    }
                 }
             });
     }
@@ -407,13 +470,21 @@ impl Model {
             return Ok(vec![0.0; dims]);
         }
         let mut bias: Vec<f32> = fitted.iter().map(|b| b.0 as f32).collect();
-        if self.params.strategy == Strategy::Causal {
-            // A step without targets has nothing to add to the step before.
-            let step = self.leaf_outputs();
-            for o in step..dims {
-                if fitted[o].1 <= 0.0 {
-                    bias[o] = bias[o - step];
-                }
+        // A step without targets has nothing to add to the step before, nor a target to the one
+        // before. With both, a target keeps the gap that it had one step earlier.
+        let (k, causal) = (self.n_targets, self.params.strategy == Strategy::Causal);
+        for o in (0..dims).filter(|&o| fitted[o].1 <= 0.0) {
+            let (target, step) = (o / nq % k, k * nq);
+            let earlier = causal && o >= step;
+            if self.params.chain && target > 0 {
+                let rate = self.exchange(target - 1, target);
+                let gap = match earlier {
+                    true => bias[o - step] - bias[o - step - nq] * rate,
+                    false => 0.0,
+                };
+                bias[o] = bias[o - nq] * rate + gap;
+            } else if earlier {
+                bias[o] = bias[o - step];
             }
         }
         Ok(bias)
@@ -514,14 +585,31 @@ impl Model {
         if let Some(init) = init {
             let mut init = init.to_vec();
             self.resize(&mut init, self.n_quantiles(), |v, size| v / size);
+            self.keep_gaps(&mut init);
             return init;
         }
         let (base, nq, outputs) = (self.baseline(x), self.n_quantiles(), self.outputs());
-        (0..x.n_samples * outputs)
+        let mut start = (0..x.n_samples * outputs)
             .into_par_iter()
             .with_min_len(4096)
             .map(|p| base[p / nq] + self.bias[p % self.bias.len()])
-            .collect()
+            .collect::<Vec<f32>>();
+        self.keep_gaps(&mut start);
+        start
+    }
+
+    /// Moves targets that are on the wrong side of the one before next to it.
+    fn keep_gaps(&self, pred: &mut [f32]) {
+        let nq = self.n_quantiles();
+        if self.params.gap_sign != 0 {
+            pred.par_chunks_mut(self.n_targets * nq)
+                .with_min_len(1024)
+                .for_each(|step| {
+                    for at in nq..step.len() {
+                        step[at] = self.beyond(at / nq, step[at], step[at - nq]);
+                    }
+                });
+        }
     }
 
     /// Bin the inputs and lay out tree rows. Channels not in `only` are skipped.
@@ -725,15 +813,26 @@ impl Model {
             self.rows_per_window(),
         );
         let (y_dims, stages) = (dims / nq, self.trees_per_round());
-        // Tree `stage` of a round reads and corrects these entries of row `r`.
-        let pred_at = |r: usize, stage: usize| (r * stages + stage) * dims;
-        let y_at = |r: usize, stage: usize| (r * stages + stage) * y_dims;
+        // Tree `stage` of a round reads and corrects these targets `t` and outputs `d` of row `r`.
+        let own: Vec<Vec<usize>> = (0..stages).map(|s| self.stage_targets(s)).collect();
+        let y_at = |r: usize, stage: usize, t: usize| r * stages * y_dims + own[stage][t];
+        let pred_at = |r: usize, stage: usize, t: usize| y_at(r, stage, t) * nq;
+        let (width, y_width) = (stages * dims, stages * y_dims);
+        // The target and the output of a row behind every output of a tree, looked up in tight loops.
+        let outputs: Vec<Vec<(usize, usize)>> = own
+            .iter()
+            .map(|own| {
+                (0..dims)
+                    .map(|d| (own[d / nq], own[d / nq] * nq + d % nq))
+                    .collect()
+            })
+            .collect();
         let columns: Vec<Vec<(Column, usize)>> = (0..stages)
             .map(|stage| {
                 let mut columns = columns.clone();
                 if params.strategy == Strategy::Causal {
                     columns.retain(|(col, _)| match col {
-                        Column::Future { step, .. } => *step as usize <= stage,
+                        Column::Future { step, .. } => *step as usize <= self.stage_start(stage).0,
                         _ => true,
                     });
                 }
@@ -756,8 +855,8 @@ impl Model {
             (0..table.n_rows())
                 .into_par_iter()
                 .map(|r| {
-                    let at = y_at(r, stage);
-                    let seen = (at..at + y_dims).filter(|&at| !train.y[at].is_nan());
+                    let seen = (0..y_dims).map(|t| y_at(r, stage, t));
+                    let seen = seen.filter(|&at| !train.y[at].is_nan());
                     seen.map(weight).sum::<f32>() / y_dims as f32
                 })
                 .collect()
@@ -765,8 +864,8 @@ impl Model {
         let hess: Vec<Vec<f32>> = (0..stages).map(hess).collect();
         // The mean weight of a row over the targets that count at all.
         let row_weight = |given: &[f32], r: usize, stage: usize| {
-            let at = y_at(r, stage);
-            let seen = (at..at + y_dims).filter(|&at| !train.y[at].is_nan() && given[at] > 0.0);
+            let seen = (0..y_dims).map(|t| y_at(r, stage, t));
+            let seen = seen.filter(|&at| !train.y[at].is_nan() && given[at] > 0.0);
             let (sum, n) = seen.fold((0.0, 0), |(sum, n), at| (sum + given[at], n + 1));
             sum / n as f32
         };
@@ -818,6 +917,7 @@ impl Model {
             let mut grew = false;
             for stage in 0..stages {
                 let (rng, columns, hess) = (&mut rngs[stage], &columns[stage], &hess[stage]);
+                let outputs = &outputs[stage][..];
                 let mut projection = projection::<W>(dims, rng);
                 let mut average = [1.0; W];
                 if params.constrained() && dims > W {
@@ -828,9 +928,12 @@ impl Model {
                 let rows = sample_rows(&params, train.x, self.horizon, steps, hess, rng);
                 let bag = bag_weights(&params, train.x, self.horizon, rng);
                 // That of target `t` of row `r` for this tree.
-                let weight = |r: usize, t: usize| match bag.is_empty() {
-                    true => weight(y_at(r, stage) + t),
-                    false => weight(y_at(r, stage) + t) * bag[r / steps],
+                let weight = |r: usize, t: usize| {
+                    let given = weights.map_or(1.0, |w| w[y_at(r, stage, t)]);
+                    match bag.is_empty() {
+                        true => given,
+                        false => given * bag[r / steps],
+                    }
                 };
                 let hess: Cow<[f32]> = match bag.is_empty() {
                     true => Cow::Borrowed(hess),
@@ -864,25 +967,29 @@ impl Model {
                         .with_min_len(256)
                         .map(|r| {
                             let mut out = [0.0; W];
-                            let (p, y) = (
-                                &pred[pred_at(r, stage)..][..dims],
-                                &train.y[y_at(r, stage)..][..y_dims],
-                            );
                             if classes {
                                 let mut terms = vec![(0.0, 0.0); nq];
-                                for (t, y) in y.iter().enumerate().filter(|(_, y)| !y.is_nan()) {
-                                    let (w, at) = (weight(r, t), t * nq..(t + 1) * nq);
-                                    params.objective.class_terms(&p[at.clone()], *y, &mut terms);
-                                    for ((g, _), axis) in terms.iter().zip(&projection[at]) {
+                                for t in 0..y_dims {
+                                    let y = train.y[y_at(r, stage, t)];
+                                    if y.is_nan() {
+                                        continue;
+                                    }
+                                    let (w, p) = (weight(r, t), pred_at(r, stage, t));
+                                    params
+                                        .objective
+                                        .class_terms(&pred[p..][..nq], y, &mut terms);
+                                    for ((g, _), axis) in terms.iter().zip(&projection[t * nq..]) {
                                         (0..W).for_each(|k| out[k] += w * g * axis[k]);
                                     }
                                 }
                                 return out;
                             }
-                            for (d, (p, axis)) in p.iter().zip(&projection).enumerate() {
-                                if !y[d / nq].is_nan() {
+                            let p = &pred[r * width..][..width];
+                            let y = &train.y[r * y_width..][..y_width];
+                            for (d, (axis, &(t, o))) in projection.iter().zip(outputs).enumerate() {
+                                if !y[t].is_nan() {
                                     let g = weight(r, d / nq)
-                                        * params.objective.gradient(*p, y[d / nq], d);
+                                        * params.objective.gradient(p[o], y[t], d);
                                     (0..W).for_each(|k| out[k] += g * axis[k]);
                                 }
                             }
@@ -910,11 +1017,11 @@ impl Model {
                     // What output `d` of row `r` still lacks, and its weight. For classes that is a Newton
                     // step: the loss is close to a squared error with the second derivative as weight.
                     let class_step = |r: usize, t: usize, terms: &mut [(f32, f32)]| {
-                        let y = train.y[y_at(r, stage) + t];
+                        let y = train.y[y_at(r, stage, t)];
                         if y.is_nan() {
                             return terms.fill((f32::NAN, 0.0));
                         }
-                        let scores = &pred[pred_at(r, stage) + t * nq..][..nq];
+                        let scores = &pred[pred_at(r, stage, t)..][..nq];
                         params.objective.class_terms(scores, y, terms);
                         let w = weight(r, t);
                         terms.iter_mut().for_each(|t| *t = (-t.0 / t.1, w * t.1));
@@ -934,8 +1041,9 @@ impl Model {
                         if classes {
                             return steps_left[r * dims + d];
                         }
-                        let y = train.y[y_at(r, stage) + d / nq];
-                        (y - pred[pred_at(r, stage) + d], weight(r, d / nq))
+                        let (t, o) = outputs[d];
+                        let y = train.y[r * y_width + t];
+                        (y - pred[r * width + o], weight(r, d / nq))
                     };
                     let shrink = |h: f64| {
                         if h > 0.0 {
@@ -1158,7 +1266,8 @@ impl Model {
         self.trees.len()
     }
 
-    /// Boosting rounds kept; `Strategy::Causal` grows one tree per step in each.
+    /// Boosting rounds kept. In each, `Strategy::Causal` grows one tree per step and `chain` one
+    /// per target.
     pub fn n_rounds(&self) -> usize {
         self.trees.len() / self.trees_per_round()
     }
@@ -1237,20 +1346,30 @@ impl Model {
         let mut table = self.table(x, future, Some(&used));
         let mut pred = self.start(x, init);
         let stages = self.trees_per_round();
-        for stage in 0..stages {
-            let trees: Vec<&Tree> = self.trees.iter().skip(stage).step_by(stages).collect();
-            let mut done = 0;
-            for round in 0..self.forecast_bins.len() {
-                // Trees that read neighbours need the forecast as it was before their round.
-                let reads = |n: &Node| matches!(n.col, Column::Forecast { .. });
-                if trees[round].nodes.iter().any(reads) {
-                    self.add_stage(&table, &trees[done..round], stage, &mut pred);
-                    table.set_forecasts(&pred, &self.forecast_bins[round]);
-                    done = round;
-                }
+        let trees: Vec<Vec<&Tree>> = (0..stages)
+            .map(|stage| self.trees.iter().skip(stage).step_by(stages).collect())
+            .collect();
+        let add = |table: &Table, rounds: std::ops::Range<usize>, pred: &mut [f32]| {
+            for (stage, trees) in trees.iter().enumerate() {
+                self.add_stage(table, &trees[rounds.clone()], stage, pred);
             }
-            self.add_stage(&table, &trees[done..], stage, &mut pred);
+        };
+        let mut done = 0;
+        for round in 0..self.n_rounds() {
+            // Trees that read neighbours need the forecast as it was before their round.
+            let reads = |n: &Node| matches!(n.col, Column::Forecast { .. });
+            let own = &self.trees[round * stages..][..stages];
+            let reads = own.iter().flat_map(|t| &t.nodes).any(reads);
+            // Gaps are cut off after every tree, so rounds cannot be added up beforehand.
+            if reads || self.params.gap_sign != 0 {
+                add(&table, done..round, &mut pred);
+                done = round;
+            }
+            if reads {
+                table.set_forecasts(&pred, &self.forecast_bins[round]);
+            }
         }
+        add(&table, done..self.n_rounds(), &mut pred);
         if self.params.objective.is_classes() {
             pred.par_chunks_mut(self.n_quantiles())
                 .with_min_len(1024)

@@ -12,6 +12,10 @@
 
 --8<-- "README.md:balance"
 
+## Targets in order
+
+--8<-- "README.md:order"
+
 ## Transforming the target
 
 --8<-- "README.md:transform"

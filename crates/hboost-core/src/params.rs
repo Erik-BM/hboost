@@ -133,6 +133,13 @@ pub struct Params {
     /// belongs to the same series and shares one size; 0 leaves the targets alone.
     #[serde(default)]
     pub balance: usize,
+    /// Grow a tree per target in every round. The forecast of a target starts from that of the
+    /// target before, so a tree of target `t` moves targets `t..`.
+    #[serde(default)]
+    pub chain: bool,
+    /// With `chain`, whether every target may only lie above (1) or only below (-1) the one before.
+    #[serde(default)]
+    pub gap_sign: i8,
     /// 0 disables early stopping.
     pub early_stopping_rounds: usize,
     pub seed: u64,
@@ -173,6 +180,8 @@ impl Default for Params {
             baseline: Baseline::None,
             target_features: vec![],
             balance: 0,
+            chain: false,
+            gap_sign: 0,
             early_stopping_rounds: 0,
             seed: 0,
         }
@@ -362,6 +371,14 @@ impl Params {
                 "balancing needs a loss that depends on the size of the target, unlike mape"
             );
         }
+        ensure!(
+            !self.chain || !self.objective.is_classes(),
+            "classes have no order for a chain of targets to follow"
+        );
+        ensure!(
+            matches!(self.gap_sign, -1..=1) && (self.gap_sign == 0 || self.chain),
+            "gap_sign must be -1, 0 or 1, and needs a chain of targets"
+        );
         let n_future = d.future.map_or(0, |f| f.n_features);
         for (signs, n, name) in [
             (&self.monotone, d.x.n_features, "monotone"),

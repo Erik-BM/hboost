@@ -54,6 +54,16 @@ def test_without_balance_the_larger_target_takes_all_splits():
     assert error[True] < 0.7 * error[False]
 
 
+def test_several_targets_are_balanced_unless_told_otherwise():
+    X, y, F = data(1024)
+    fit = lambda b, y=y, **p: small(balance_targets=b, **p).fit(X, y, X_future=F).predict(X, X_future=F)  # noqa: E731
+    np.testing.assert_array_equal(fit(None), fit(True))
+    assert np.abs(fit(None) - fit(False)).max() > 0.1
+    np.testing.assert_array_equal(fit(None, y[:, :, 0]), fit(False, y[:, :, 0]))
+    np.testing.assert_array_equal(fit(None, objective="mape"), fit(False, objective="mape"))
+    assert HBoost().balance_targets is None
+
+
 def test_one_target_needs_no_balance():
     X, y, F = data(50)
     fit = lambda b: small(balance_targets=b, objective="huber").fit(X, y[:, :, 0], X_future=F)  # noqa: E731

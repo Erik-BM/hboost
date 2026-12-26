@@ -30,8 +30,8 @@ class Thief:
     ----------
     model
         An unfitted ``HBoost`` whose parameters every level uses. The levels above the steps use
-        ``strategy="trajectory"`` unless ``levels`` changes it. Baselines, quantiles and monotonic
-        constraints do not survive the split and are refused. ``transform``, ``normalize``, ``missing`` and
+        ``strategy="trajectory"`` unless ``levels`` changes it. Baselines, quantiles, monotonic constraints
+        and a ``target_order`` do not survive the split and are refused. ``transform``, ``normalize``, ``missing`` and
         encodings apply once, before the split.
     blocks
         One label per step of a period; steps with the same label form a block.
@@ -268,6 +268,8 @@ class Thief:
                 raise ValueError("mape needs the size of the target, which its parts lack; use l1")
             if params["baseline"] != "none":
                 raise ValueError("Thief does not support a baseline")
+            if params["target_order"] != "none":
+                raise ValueError("a target_order on the levels does not carry over to their sum")
             if params["monotone"] is not None or params["monotone_future"] is not None:
                 raise ValueError("monotone constraints on the levels do not carry over to their sum")
             whole = {"normalize": "none"} | dict.fromkeys(
