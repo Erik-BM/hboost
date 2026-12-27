@@ -4,6 +4,8 @@
 
 Training, data preparation and prediction are faster. Apart from the fixes below, models and forecasts are the same as before, bit for bit.
 
+New: `colsample_gain=0.2` restricts nine of ten rounds to a fifth of the inputs, mostly those that gained the most so far. With hundreds of lags this trains about twice as fast. It is off by default.
+
 Fixes that change results:
 
 - `objective="huber"` starts where the Huber loss is least. It used to start within `huber_delta` of zero, so targets far from zero were hardly fitted or not at all.

@@ -127,11 +127,18 @@ linear leaves. Two limits:
 | `lambda_l2`, `lambda_l1` | Pull leaf values towards zero. `lambda_l1` sets those of leaves with little to say to exactly zero. The slopes of linear leaves only feel `lambda_l2`. |
 | `subsample`, `bagging_temperature` | Train every tree on some of the windows, or on all with random weights (1 is the Bayesian bootstrap). Both draw blocks of consecutive windows. |
 | `colsample`, `colsample_split` | Draw some of the inputs for every tree, and again for every split or level. |
+| `colsample_gain` | Trains faster on hundreds of lags: in nine of ten rounds, trees only look at this fraction of all inputs, mostly those that gained the most so far. See below. |
 | `random_strength` | Adds noise when splits are compared, which fades as the model grows. |
 
 On the price benchmark none of the settings that are off by default clearly helps: over five markets they change the
 error in the tuning year by -1.3 to +1.4% on average, about as much as another random seed does. Try them when a
 model overfits.
+
+`colsample_gain=0.2` is there for speed. With `strategy="step"` on the price benchmark, where trees choose among some 500
+inputs, a round takes about half as long. Tuned as in the benchmark, the mean absolute error of the test year changes by
++0.1% and the root mean squared error by -0.5%, with standard errors of 0.3 and 0.2 over ten seeds. It leaves out inputs from those that
+`colsample` drew, so it saves little next to a small `colsample`: `colsample=0.3` alone is as fast. Which of the two
+forecasts better differed between the tuning year and the test year.
 <!-- --8<-- [end:trees] -->
 
 ### Temporal hierarchy (THieF)

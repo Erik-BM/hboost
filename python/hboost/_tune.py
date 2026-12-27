@@ -86,7 +86,7 @@ def tune(
         An ``HBoost``, ``HBoostClassifier`` or ``HBoostExceedance``. Its ``n_estimators`` is the most rounds a
         trial may take, and more in proportion if a trial has a smaller ``learning_rate``. Its
         ``early_stopping_rounds``, or 50 without one, grows in the same way. With many inputs,
-        ``colsample_gain=0.2`` makes every trial faster.
+        ``colsample_gain=0.2`` makes trials with a larger ``colsample`` faster.
     X, y, X_future, sample_weight
         Windows in time order, as in ``HBoost.fit``.
     method
