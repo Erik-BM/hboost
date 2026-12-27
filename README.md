@@ -288,6 +288,35 @@ with 4, 8 and 16 waves and one-hot columns all came within 1.3% of the plain num
 the error by 0.6%. Expect more from features with many categories in no useful order.
 <!-- --8<-- [end:categorical] -->
 
+### Choosing where training starts
+
+<!-- --8<-- [start:boost_from] -->
+The first tree starts from a constant, which `boost_from` chooses:
+
+```python
+HBoost(objective="l1", boost_from="zero")      # solar power at night, sales on closed days
+HBoost(boost_from=100.0)                       # any number, in the units of the target
+HBoostClassifier(boost_from="minority")
+```
+
+| `boost_from` | Start |
+|---|---|
+| `"auto"` | the best constant for the loss: the mean for L2, the median for L1, each quantile for itself |
+| `"mean"`, `"median"` | that of the training targets, whatever the loss |
+| `"mode"` | their most frequent value; the median if none repeats |
+| `"zero"` or a number | the same everywhere |
+| `"prior"` (classes, default) | the shares of the classes |
+| `"majority"`, `"minority"` (classes) | almost certain of the most common class, or of the least common one |
+
+Every target has its own constant, and so has every step unless `strategy="step"`. With L1, windows whose target
+is zero can stay at exactly zero when training starts there, since no tree has to move them. With L2 they only
+come close. A start far from most targets needs more rounds, so check `n_estimators` along with it.
+
+With a `baseline` the constant is a deviation from that forecast. `normalize` moves every window by another amount, so it
+only goes with `"auto"`, `"mean"` and `"median"`, which also holds for `Ensembler`. In a `Thief`, a number is the start of
+the level of the forecast, and the differences between blocks and steps start from zero.
+<!-- --8<-- [end:boost_from] -->
+
 ### Starting from another forecast
 
 <!-- --8<-- [start:init] -->
@@ -363,7 +392,8 @@ model.predict_proba(w.X[-30:], X_future=w.X_future[-30:])    # (30, 24, 1, 3), i
 
 With `"opposite_penalty"`, calling a rise a fall costs up to `mu` more than calling it flat; with `"wrong_side"` there is no
 limit. The probabilities then lean towards 0 on
-purpose, so do not read them as frequencies. `class_weight` takes weights per label or `"balanced"`. `Thief` and
+purpose, so do not read them as frequencies. `class_weight` takes weights per label or `"balanced"`, and `boost_from`
+says whether training starts from the shares of the classes, the most common or the least common one. `Thief` and
 `Ensembler` add up forecasts and do not take classes.
 
 `classes=[...]` names all labels when the training data may lack some, as with rare events. The missing ones get a

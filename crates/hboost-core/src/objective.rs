@@ -246,6 +246,24 @@ impl Objective {
     }
 }
 
+/// The value with the most weight among `(value, weight)` pairs, with the total weight. Of several
+/// it is the one nearest to the median, which is therefore the mode if no value repeats.
+pub(crate) fn mode(res: &mut [(f32, f32)]) -> (f64, f64) {
+    let (median, total) = Objective::L1.best_constant(0, res); // Sorts them, too.
+    let (mut best, mut most) = (median, 0.0);
+    for same in res.chunk_by(|a, b| a.0 == b.0) {
+        let (value, weight) = (
+            same[0].0 as f64,
+            same.iter().map(|r| r.1 as f64).sum::<f64>(),
+        );
+        let nearer = (value - median).abs() < (best - median).abs();
+        if weight > most || (weight == most && nearer) {
+            (best, most) = (value, weight);
+        }
+    }
+    (best, total)
+}
+
 /// Weight up to and including the quantile `q`, a little less to allow for rounding.
 fn quantile_goal(q: f32, total: f64) -> f64 {
     q as f64 * total * (1.0 - 1e-7)

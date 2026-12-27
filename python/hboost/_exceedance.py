@@ -24,6 +24,9 @@ class HBoostExceedance(HBoostClassifier):
         Numbers other than 0. A target passes a positive one by being at least as large, and a negative one
         by being at least as low: with ``[-50, 50]``, the forecasts are ``P(y <= -50)`` and ``P(y >= 50)``.
         Their sum is the probability of a size of 50 or more in either direction.
+    boost_from
+        ``"prior"``, ``"majority"`` or ``"minority"``, as for ``HBoostClassifier``. The classes are the
+        intervals between the thresholds.
     **params
         Those of ``HBoost`` that do not need a numeric target. ``normalize`` scales the inputs.
     """
@@ -40,7 +43,7 @@ class HBoostExceedance(HBoostClassifier):
     @classmethod
     def _defaults(cls) -> dict[str, Any]:
         own = {n: v for n, v in HBoost._defaults().items() if n not in _NUMBERS}
-        return {"thresholds": None} | own
+        return {"thresholds": None, "boost_from": "prior"} | own
 
     def __repr__(self) -> str:
         defaults = self._defaults()

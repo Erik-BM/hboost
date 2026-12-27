@@ -73,6 +73,25 @@ pub enum Baseline {
     Seasonal(usize),
 }
 
+/// Constant that the first tree starts from, one per output of a tree row. With a baseline it is a
+/// deviation from that.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BoostFrom {
+    /// The best constant for the loss; for classes, the logarithms of their shares.
+    #[default]
+    Auto,
+    Mean,
+    Median,
+    /// The most frequent value; of several, the one nearest to the median.
+    Mode,
+    Value(f32),
+    /// Almost certain of the most common class.
+    Majority,
+    /// Almost certain of the least common class that occurs.
+    Minority,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Params {
@@ -127,6 +146,8 @@ pub struct Params {
     /// The same per future feature.
     pub monotone_future: Vec<i8>,
     pub baseline: Baseline,
+    #[serde(default)]
+    pub boost_from: BoostFrom,
     /// Input feature that carries the history of each target; needed by `baseline`.
     pub target_features: Vec<usize>,
     /// Divide targets by their typical size, so that all count the same. Every `balance`-th target
@@ -178,6 +199,7 @@ impl Default for Params {
             monotone: vec![],
             monotone_future: vec![],
             baseline: Baseline::None,
+            boost_from: BoostFrom::Auto,
             target_features: vec![],
             balance: 0,
             chain: false,
@@ -343,6 +365,13 @@ impl Params {
                     "classification does not support a baseline"
                 );
                 ensure!(
+                    matches!(
+                        self.boost_from,
+                        BoostFrom::Auto | BoostFrom::Majority | BoostFrom::Minority
+                    ),
+                    "classification can boost from auto, majority or minority"
+                );
+                ensure!(
                     !self.constrained(),
                     "monotone constraints hold for scores, not for the probabilities of classes"
                 );
@@ -359,6 +388,14 @@ impl Params {
                 "target_features must be below the feature count {}",
                 d.x.n_features
             );
+        }
+        ensure!(
+            self.objective.is_classes()
+                || !matches!(self.boost_from, BoostFrom::Majority | BoostFrom::Minority),
+            "boosting from the majority or minority needs classes"
+        );
+        if let BoostFrom::Value(v) = self.boost_from {
+            ensure!(v.is_finite(), "boost_from must be finite");
         }
         if self.balance > 0 {
             ensure!(
@@ -443,6 +480,10 @@ impl Params {
             ensure!(
                 self.baseline == Baseline::None,
                 "starting values take the place of a baseline; use one of them"
+            );
+            ensure!(
+                self.boost_from == BoostFrom::Auto,
+                "starting values take the place of boost_from; use one of them"
             );
         }
         Ok(())

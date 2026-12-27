@@ -355,6 +355,36 @@ fn constant_forecast_minimises_each_loss() {
 }
 
 #[test]
+fn boosting_starts_from_the_chosen_constant() {
+    let y = [0., 0., 5., 6., 100.];
+    let x = Windows::new(vec![0.; 5], 1, 5, 1, 1).unwrap();
+    let start = |boost_from, weight: Option<&[f32]>| {
+        let p = Params {
+            boost_from,
+            objective: Objective::Quantile(vec![0.1, 0.9]),
+            ..one_tree()
+        };
+        let d = FitData {
+            weight,
+            ..data(&x, &y, 1)
+        };
+        let p = Params {
+            n_estimators: 0,
+            ..p
+        };
+        let m = fit(&p, &d, None, &mut quiet()).unwrap();
+        m.predict(&x, None).unwrap()[..2].to_vec()
+    };
+    assert_close(&start(BoostFrom::Auto, None), &[0.0, 100.0], 1e-6);
+    assert_close(&start(BoostFrom::Mean, None), &[22.2; 2], 1e-4);
+    assert_close(&start(BoostFrom::Median, None), &[5.0; 2], 1e-6);
+    assert_close(&start(BoostFrom::Mode, None), &[0.0; 2], 1e-6);
+    assert_close(&start(BoostFrom::Value(-3.0), None), &[-3.0; 2], 1e-6);
+    let weight = [1., 1., 1., 5., 1.];
+    assert_close(&start(BoostFrom::Mode, Some(&weight)), &[6.0; 2], 1e-6);
+}
+
+#[test]
 fn missing_targets_and_zero_weights_are_ignored() {
     assert_close(
         &no_trees(Objective::L2, &[1., f32::NAN, 3.], None),
