@@ -56,6 +56,10 @@ VARIANTS = {
     "step-linear": dict(strategy="step", linear_leaves=True),
     "step-linear-lines": dict(strategy="step", linear_leaves=True, extrapolate=True),
     "trajectory-linear": dict(strategy="trajectory", linear_leaves=True),
+    # Nine of ten rounds only look at a fifth of the inputs.
+    "step-gain": dict(strategy="step", colsample_gain=0.2),
+    "step-linear-gain": dict(strategy="step", linear_leaves=True, colsample_gain=0.2),
+    "trajectory-linear-gain": dict(strategy="trajectory", linear_leaves=True, colsample_gain=0.2),
     # LightGBM's own version, which has no L1 loss.
     # The price may only rise with the load forecast of its hour and only fall with wind and solar.
     "step-monotone": dict(strategy="step", monotone_future=True),
@@ -83,6 +87,7 @@ parser.add_argument("--inputs", choices=["own", "recent", "prices", "all"])
 parser.add_argument("--variant", choices=list(VARIANTS), help="accuracy of one setup")
 parser.add_argument("--residual", type=float, help="DE only: add load minus this share of wind and solar")
 parser.add_argument("--threads", type=int, default=6)
+parser.add_argument("--seed", type=int, default=0, help="of hBoost")
 parser.add_argument("--rounds", type=int, default=300, help="rounds for the speed task")
 args = parser.parse_args()
 os.environ["RAYON_NUM_THREADS"] = os.environ["OMP_NUM_THREADS"] = str(args.threads)
@@ -218,7 +223,7 @@ def fit_setup(setup, train, rounds, size, colsample, val):
         **{"learning_rate": LR, "linear_leaves": False} | setup,
         n_estimators=1 if several else rounds, max_leaves=size, colsample=colsample,
         min_samples_leaf=MIN_LEAF, lambda_l2=L2, max_bins=BINS,
-        early_stopping_rounds=PATIENCE if val else 0,
+        early_stopping_rounds=PATIENCE if val else 0, seed=args.seed,
     )  # fmt: skip
     names, blocks = ["period", "blocks", "steps", "direct"], [8 <= h < 20 for h in range(H)]
     if every:
@@ -308,7 +313,8 @@ def save(forecast):
     folder = Path(__file__).parent / "forecasts"
     folder.mkdir(exist_ok=True)
     name = args.model if args.model == "naive" else f"{args.model}-{args.objective}"
-    for part in (args.inputs, args.variant, args.residual and f"residual{args.residual:g}"):
+    seed = args.seed and f"seed{args.seed}"
+    for part in (args.inputs, args.variant, args.residual and f"residual{args.residual:g}", seed):
         name += f"-{part}" if part else ""
     np.save(folder / f"{args.market}-{name}.npy", forecast.astype(np.float32).reshape(-1))
 
@@ -389,4 +395,4 @@ else:
         view = lambda s: (X[cut(s)], y[cut(s)])  # noqa: E731
     result = {"accuracy": accuracy, "speed": speed, "forecast": forecast}[args.task](w, view, globals()[f"fit_{args.model}"])
 print(json.dumps(dict(task=args.task, market=args.market, model=args.model, layout=args.layout, objective=args.objective)
-                 | {k: getattr(args, k) for k in ("inputs", "variant", "residual") if getattr(args, k)} | result))
+                 | {k: getattr(args, k) for k in ("inputs", "variant", "residual", "seed") if getattr(args, k)} | result))

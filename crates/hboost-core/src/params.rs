@@ -63,6 +63,10 @@ pub enum GrowPolicy {
 /// Depth of symmetric trees without a `max_depth`.
 const SYMMETRIC_DEPTH: usize = 6;
 
+fn all() -> f64 {
+    1.0
+}
+
 /// Forecast computed from the window itself; the trees learn the deviation from it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -102,6 +106,10 @@ pub struct Params {
     pub colsample: f64,
     /// Fraction of those drawn again for every split, or every level of a symmetric tree.
     pub colsample_split: f64,
+    /// Fraction of all columns that a tree may split on in most rounds: of those drawn for it, the
+    /// ones that gained the most so far, and a few others. 1 leaves out none.
+    #[serde(default = "all")]
+    pub colsample_gain: f64,
     /// Noise in the comparison of splits, relative to the spread of the gradients. It fades as the
     /// model grows.
     pub random_strength: f64,
@@ -166,6 +174,7 @@ impl Default for Params {
             bagging_temperature: 0.0,
             colsample: 1.0,
             colsample_split: 1.0,
+            colsample_gain: 1.0,
             random_strength: 0.0,
             sketch_dim: 4,
             lags: None,
@@ -261,6 +270,10 @@ impl Params {
         ensure!(
             self.colsample_split > 0.0 && self.colsample_split <= 1.0,
             "colsample_split must be in (0, 1]"
+        );
+        ensure!(
+            self.colsample_gain > 0.0 && self.colsample_gain <= 1.0,
+            "colsample_gain must be in (0, 1]"
         );
         ensure!(
             matches!(self.sketch_dim, 1 | 2 | 4 | 8 | 16),

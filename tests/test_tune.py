@@ -82,6 +82,15 @@ def test_the_model_may_lie_outside_the_space(method, own, given):
     assert len(result.trials_) == 3
 
 
+def test_every_trial_keeps_the_columns_screening_of_the_model():
+    X, y, future = windows()
+    result = tune(small(colsample_gain=0.3), X, y, X_future=future, method="grid", space=LEAVES, cv=FOLD)
+    assert result.best_model_.colsample_gain == 0.3
+    space = {"colsample_gain": [0.2, 1.0]}
+    result = tune(small(), X, y, X_future=future, method="grid", space=space, cv=FOLD)
+    assert [t["params"]["colsample_gain"] for t in result.trials_] == [1.0, 0.2]
+
+
 def test_grid_tries_every_combination_once():
     X, y, _ = windows()
     space = {"max_leaves": [4, 8], "colsample": [0.5, 1.0]}
