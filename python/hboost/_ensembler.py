@@ -10,7 +10,7 @@ from typing import Any
 import numpy as np
 
 from . import _budget
-from ._model import HBoost, _plain, _same_length, _targets, _weights, _windows
+from ._model import HBoost, _keeps_state_on_error, _plain, _same_length, _targets, _weights, _windows
 from ._thief import Thief
 from ._transform import Transform
 
@@ -76,6 +76,7 @@ class Ensembler:
             f"period={self.period}, rounds={self.rounds!r})"
         )
 
+    @_keeps_state_on_error
     def fit(
         self,
         X: np.ndarray,

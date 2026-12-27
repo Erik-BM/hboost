@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import inspect
 import json
 import time
@@ -694,6 +695,22 @@ class HBoost:
             "seasonal_lags": [int(v) for v in self.seasonal_lags],
             "neighbors": [int(v) for v in neighbors],
         }
+
+
+def _keeps_state_on_error(fit: Callable) -> Callable:
+    """For a ``fit`` that sets attributes before it is done: if it fails, the model stays as it was."""
+
+    @functools.wraps(fit)
+    def wrapped(model: Any, *args: Any, **kwargs: Any) -> Any:
+        before = model.__dict__.copy()
+        try:
+            return fit(model, *args, **kwargs)
+        except BaseException:  # Ctrl-C too.
+            model.__dict__.clear()
+            model.__dict__.update(before)
+            raise
+
+    return wrapped
 
 
 def _directions(given: Any, n_features: int, name: str) -> list[int]:
