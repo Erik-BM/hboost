@@ -239,6 +239,27 @@ impl Table {
         }
     }
 
+    /// Adds the cell of each of `rows` to the histogram of every column in `group`, which all
+    /// share an anchor. Several columns per pass look each row up once, and additions to one
+    /// histogram need not wait for those to another.
+    fn fill<const N: usize, const W: usize>(
+        &self,
+        group: &mut [Scanned<W>; N],
+        rows: &[u32],
+        cells: &[Cell<W>],
+    ) {
+        let bins = &self.bins[..];
+        let anchor = &self.anchors[group[0].slot.anchor as usize][..];
+        let offsets = group.each_ref().map(|c| c.slot.offset);
+        let mut hists = group.each_mut().map(|c| &mut *c.own);
+        for (&r, &cell) in rows.iter().zip(cells) {
+            let at = anchor[r as usize] as usize;
+            for (hist, offset) in hists.iter_mut().zip(offsets) {
+                hist[bins[at.wrapping_add(offset)] as usize].add(&cell);
+            }
+        }
+    }
+
     /// The values that `rows` have in a past or future column.
     pub fn values(&self, col: Column, rows: &[u32]) -> Vec<f32> {
         let slot = self.slot(col);
@@ -511,6 +532,18 @@ impl<const W: usize> Cell<W> {
         };
         self.g.iter().map(square).sum::<f64>() / (self.h + l2)
     }
+}
+
+/// Columns whose histograms are built in one pass over the rows.
+const GROUP: usize = 4;
+
+/// A column during a scan: where it reads, and the histograms of the scanned leaf and, if it is
+/// wanted, of its sibling.
+struct Scanned<'h, const W: usize> {
+    col: usize,
+    slot: Slot,
+    own: &'h mut [Cell<W>],
+    sibling: Option<&'h mut [Cell<W>]>,
 }
 
 #[derive(Clone, Copy)]
@@ -854,40 +887,55 @@ impl<const W: usize> Grower<'_, W> {
             .as_ref()
             .map_or((rows, &cells), |(r, c)| (&r[..], c));
 
-        let siblings: Vec<Option<&mut [Cell<W>]>> = match parent {
-            Some(p) => self.by_column(p).into_iter().map(Some).collect(),
-            None => self.cols.iter().map(|_| None).collect(),
-        };
-        let min_len = (16384 / (rows.len() + 512)).max(1);
-        self.by_column(hist)
+        let mut siblings = parent.map(|p| self.by_column(p).into_iter());
+        let mut columns: Vec<_> = (self.cols.iter().zip(self.by_column(hist)).enumerate())
+            .map(|(c, (&col, own))| Scanned {
+                col: c,
+                slot: self.table.slot(col),
+                own,
+                sibling: siblings.as_mut().and_then(Iterator::next),
+            })
+            .collect();
+        let groups: Vec<_> = columns
+            .chunk_by_mut(|a, b| a.slot.anchor == b.slot.anchor)
+            .flat_map(|same| same.chunks_mut(GROUP))
+            .collect();
+        let min_len = (16384 / GROUP / (rows.len() + 512)).max(1);
+        groups
             .into_par_iter()
-            .zip(siblings)
-            .enumerate()
             .with_min_len(min_len)
-            .map(|(c, (own, sibling))| {
-                let col = self.cols[c];
-                let (rows, cells) = if col.per_window() {
+            .map(|group| {
+                let (rows, cells) = if self.cols[group[0].col].per_window() {
                     (window_rows, window_cells)
                 } else {
                     (rows, &cells)
                 };
-                own.fill(Cell::ZERO);
-                self.table.visit(self.table.slot(col), rows, |k, bin| {
-                    own[bin as usize].add(&cells[k])
-                });
-                let best = |draw: &Option<Draw>, cells: &[Cell<W>]| {
-                    let draw = draw.as_ref()?;
-                    self.best_threshold(c, cells, draw)
-                };
-                let first = best(&draws[0], own);
-                let second = sibling.and_then(|sibling| {
-                    sibling
-                        .iter_mut()
-                        .zip(&*own)
-                        .for_each(|(p, s)| *p = p.minus(s));
-                    best(&draws[1], sibling)
-                });
-                [first, second]
+                group.iter_mut().for_each(|c| c.own.fill(Cell::ZERO));
+                match <&mut [_; GROUP]>::try_from(&mut *group) {
+                    Ok(group) => self.table.fill(group, rows, cells),
+                    Err(_) => group.iter_mut().for_each(|c| {
+                        self.table.fill(std::array::from_mut(c), rows, cells);
+                    }),
+                }
+                let mut found = [None; 2];
+                for Scanned {
+                    col, own, sibling, ..
+                } in group
+                {
+                    let best = |draw: &Option<Draw>, cells: &[Cell<W>]| {
+                        let draw = draw.as_ref()?;
+                        self.best_threshold(*col, cells, draw)
+                    };
+                    found[0] = better(found[0], best(&draws[0], own));
+                    if let Some(sibling) = sibling {
+                        sibling
+                            .iter_mut()
+                            .zip(&**own)
+                            .for_each(|(p, s)| *p = p.minus(s));
+                        found[1] = better(found[1], best(&draws[1], sibling));
+                    }
+                }
+                found
             })
             .reduce(
                 || [None; 2],
