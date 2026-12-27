@@ -44,3 +44,9 @@ def test_splits_train_only_on_targets_finished_before_the_test_block():
 def test_splits_can_limit_training_history():
     (train, _), = rolling_origin_splits(100, n_splits=1, test_size=10, horizon=1, max_train_size=30)
     assert train.tolist() == list(range(60, 90))
+
+
+@pytest.mark.parametrize("wrong", [{"n_splits": 0}, {"n_splits": -1}, {"test_size": 0}, {"test_size": -5}])
+def test_splits_need_a_positive_number_and_size(wrong):
+    with pytest.raises(ValueError, match="must be positive"):
+        list(rolling_origin_splits(100, **{"n_splits": 2, "test_size": 5, "horizon": 1} | wrong))
