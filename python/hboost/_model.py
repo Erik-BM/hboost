@@ -141,9 +141,10 @@ class HBoost:
         Fraction of the inputs drawn for every tree, and the fraction of those drawn again for every split
         or every level of a symmetric tree.
     colsample_gain
-        Fraction of the inputs drawn for a tree that it may split on in nine of ten rounds: mostly those that
-        gained the most so far, plus a quarter picked at random. Every tenth round looks at all of them. Below
-        1 this speeds up training on many inputs, such as hundreds of lags.
+        Fraction of all inputs that a tree may split on in nine of ten rounds: three quarters of them those
+        that gained the most so far, the others picked at random. Every tenth round looks at all inputs. A
+        value such as 0.2 speeds up training on hundreds of lags. It chooses among the inputs that
+        ``colsample`` drew, so it does nothing unless it is the smaller of the two.
     random_strength
         Noise added when splits are compared, relative to the spread of the gradients. It fades as the model
         grows.

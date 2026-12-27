@@ -109,12 +109,28 @@ fn only_every_tenth_round_sees_all_columns() {
     for round in [2, 3, 10, 12] {
         assert!((1..=10).contains(&used(round)), "{round}: {}", used(round));
     }
-    // Together with `colsample` it is a fraction of the columns drawn for the tree.
-    let both = Params {
-        colsample: 0.5,
-        ..p.clone()
+}
+
+#[test]
+fn it_does_not_thin_out_columns_that_colsample_already_left_out() {
+    let (n, t) = (400, 50);
+    let (_, x) = windows(n, t, 1);
+    let y = noise(n, 2);
+    let d = data(&x, &y, 1);
+    let with = |colsample, colsample_gain| Params {
+        n_estimators: 15,
+        max_leaves: 40,
+        min_samples_leaf: 2,
+        colsample,
+        colsample_gain,
+        ..Params::default()
     };
-    assert!((1..=5).contains(&columns_of(&both, &d, 2).len()));
+    // A fifth of all 50 columns, not of the 25 drawn for the tree.
+    let used = columns_of(&with(0.5, SCREENED), &d, 2).len();
+    assert!((6..=10).contains(&used), "{used}");
+    // With no more columns than that to begin with, none is left out.
+    let forecast = |p: &Params| train(p, &d).predict(&x, None).unwrap();
+    assert_eq!(forecast(&with(0.2, SCREENED)), forecast(&with(0.2, 1.0)));
 }
 
 #[test]

@@ -106,8 +106,8 @@ pub struct Params {
     pub colsample: f64,
     /// Fraction of those drawn again for every split, or every level of a symmetric tree.
     pub colsample_split: f64,
-    /// Fraction of the columns drawn for a tree that it may split on in most rounds: those that
-    /// gained the most so far, and a few others. 1 leaves out none.
+    /// Fraction of all columns that a tree may split on in most rounds: of those drawn for it, the
+    /// ones that gained the most so far, and a few others. 1 leaves out none.
     #[serde(default = "all")]
     pub colsample_gain: f64,
     /// Noise in the comparison of splits, relative to the spread of the gradients. It fades as the

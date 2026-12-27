@@ -159,11 +159,10 @@ struct Candidates {
 }
 
 impl Candidates {
-    /// A `share` of the columns: three quarters of them those that gained the most, the others
+    /// `keep` of the columns: three quarters of them those that gained the most, the others
     /// drawn at random. Columns without any gain so far only get in at random.
-    fn screen(&self, gains: &Gains, share: f64, seed: u64) -> Self {
+    fn screen(&self, gains: &Gains, keep: usize, seed: u64) -> Self {
         let n = self.cols.len();
-        let keep = ((share * n as f64).ceil() as usize).max(1);
         let gained: Vec<f64> = (self.cols.iter())
             .map(|col| gains.get(col).copied().unwrap_or(0.0))
             .collect();
@@ -898,7 +897,9 @@ impl Model {
             })
             .unzip();
         let signs = cols.iter().map(|&c| self.sign(c)).collect();
-        let screen = (!all).then(|| rng.next());
+        // A share of all columns, so that `colsample` does not leave too few to choose from.
+        let keep = ((params.colsample_gain * columns.len() as f64).ceil() as usize).max(1);
+        let screen = (!all && keep < k).then(|| (keep, rng.next()));
         let draw = Draw {
             stage,
             bag,
@@ -976,8 +977,8 @@ impl Model {
         gains: &mut Gains,
         pool: &mut Vec<Vec<Cell<W>>>,
     ) -> Tree {
-        let share = self.params.colsample_gain;
-        let screened = (draw.screen).map(|seed| draw.candidates.screen(gains, share, seed));
+        let screen = |(keep, seed)| draw.candidates.screen(gains, keep, seed);
+        let screened = draw.screen.map(screen);
         let candidates = screened.as_ref().unwrap_or(&draw.candidates);
         let grad = self.gradients(targets, draw, table.n_rows(), pred);
         // The scores of a sketch add up the gradients of many outputs, with random signs.
@@ -996,7 +997,7 @@ impl Model {
             seed: draw.seed,
         };
         let grown = grower.grow(rows, pool);
-        if share < 1.0 {
+        if self.params.colsample_gain < 1.0 {
             for node in &grown.nodes {
                 *gains.entry(node.col).or_default() += node.gain;
             }
@@ -1494,8 +1495,8 @@ struct Draw<'a, const W: usize> {
     projection: Vec<[f32; W]>,
     average: [f64; W],
     candidates: Candidates,
-    /// Seed for leaving out most of them; None to keep all.
-    screen: Option<u64>,
+    /// How many of them to keep and the seed for choosing them; None to keep all.
+    screen: Option<(usize, u64)>,
     noise: f64,
     seed: u64,
 }
