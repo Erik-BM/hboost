@@ -10,7 +10,7 @@ impl Binner {
     /// Quantile bins, or one bin per distinct value when there are few enough of them.
     pub fn fit(mut sample: Vec<f32>, max_bins: usize) -> Self {
         sample.retain(|v| !v.is_nan());
-        sample.sort_unstable_by(f32::total_cmp);
+        sort(&mut sample);
         let mut distinct = sample.clone();
         distinct.dedup();
         let cuts = if distinct.len() <= max_bins {
@@ -41,5 +41,18 @@ impl Binner {
     /// Number of bins including the missing one.
     pub(crate) fn n_bins(&self) -> usize {
         self.edges.len() + 2
+    }
+}
+
+/// `total_cmp` order, sorting integers that order like the floats, which is much quicker than
+/// comparing floats.
+fn sort(values: &mut [f32]) {
+    // Flips the sign bit, and all others of negative numbers. `back` undoes it.
+    let key = |v: f32| v.to_bits() ^ (((v.to_bits() as i32 >> 31) as u32) | 1 << 31);
+    let back = |k: u32| k ^ (((!k as i32 >> 31) as u32) | 1 << 31);
+    let mut keys: Vec<u32> = values.iter().map(|&v| key(v)).collect();
+    keys.sort_unstable();
+    for (v, k) in values.iter_mut().zip(keys) {
+        *v = f32::from_bits(back(k));
     }
 }
