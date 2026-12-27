@@ -82,6 +82,10 @@ type LeafFit = (Vec<f32>, Option<(Line, Vec<f32>)>);
 /// other steps have in common, which it cannot do for new data.
 const FOLDS: usize = 5;
 
+/// With `colsample_gain`, every how many rounds trees may split on all columns again. The first one
+/// is such a round, since nothing is known before it.
+const FULL_ROUND_EVERY: usize = 10;
+
 /// Rows that a line needs.
 const MIN_LINE_ROWS: usize = 5;
 
@@ -141,6 +145,43 @@ impl BinnedChannel {
     /// Bin count of the column that reads window offset `offset`.
     fn n_bins(&self, offset: usize) -> usize {
         self.binners[offset % self.binners.len()].n_bins()
+    }
+}
+
+/// What the trees of one stage gained from every column so far.
+type Gains = HashMap<Column, f64>;
+
+/// The columns that a tree may split on.
+struct Candidates {
+    cols: Vec<Column>,
+    n_bins: Vec<usize>,
+    signs: Vec<i8>,
+}
+
+impl Candidates {
+    /// A `share` of the columns: three quarters of them those that gained the most, the others
+    /// drawn at random. Columns without any gain so far only get in at random.
+    fn screen(&self, gains: &Gains, share: f64, seed: u64) -> Self {
+        let n = self.cols.len();
+        let keep = ((share * n as f64).ceil() as usize).max(1);
+        let gained: Vec<f64> = (self.cols.iter())
+            .map(|col| gains.get(col).copied().unwrap_or(0.0))
+            .collect();
+        let mut top: Vec<usize> = (0..n).filter(|&c| gained[c] > 0.0).collect();
+        top.sort_by(|&a, &b| gained[b].total_cmp(&gained[a]));
+        top.truncate((keep * 3 / 4).max(1));
+        let mut kept = vec![false; n];
+        top.iter().for_each(|&c| kept[c] = true);
+        let others: Vec<usize> = (0..n).filter(|&c| !kept[c]).collect();
+        for i in Rng::new(seed).choose(others.len(), keep - top.len()) {
+            kept[others[i]] = true;
+        }
+        let kept: Vec<usize> = (0..n).filter(|&c| kept[c]).collect();
+        Self {
+            cols: kept.iter().map(|&c| self.cols[c]).collect(),
+            n_bins: kept.iter().map(|&c| self.n_bins[c]).collect(),
+            signs: kept.iter().map(|&c| self.signs[c]).collect(),
+        }
     }
 }
 
@@ -823,6 +864,7 @@ impl Model {
         columns: &[(Column, usize)],
         binners: &[Binner],
         hess: &'a [f32],
+        all: bool,
         rng: &mut Rng,
     ) -> (Vec<u32>, Draw<'a, W>) {
         let (params, x, steps) = (&self.params, targets.train.x, targets.steps);
@@ -856,15 +898,19 @@ impl Model {
             })
             .unzip();
         let signs = cols.iter().map(|&c| self.sign(c)).collect();
+        let screen = (!all).then(|| rng.next());
         let draw = Draw {
             stage,
             bag,
             hess,
             projection,
             average,
-            cols,
-            n_bins,
-            signs,
+            candidates: Candidates {
+                cols,
+                n_bins,
+                signs,
+            },
+            screen,
             noise,
             seed,
         };
@@ -918,7 +964,8 @@ impl Model {
             .collect()
     }
 
-    /// The tree that corrects `pred`, fitted to `rows`.
+    /// The tree that corrects `pred`, fitted to `rows`. `gains` are those of the trees before it.
+    #[allow(clippy::too_many_arguments)]
     fn fit_tree<const W: usize>(
         &self,
         table: &Table,
@@ -926,17 +973,21 @@ impl Model {
         draw: &Draw<W>,
         rows: Vec<u32>,
         pred: &[f32],
+        gains: &mut Gains,
         pool: &mut Vec<Vec<Cell<W>>>,
     ) -> Tree {
+        let share = self.params.colsample_gain;
+        let screened = (draw.screen).map(|seed| draw.candidates.screen(gains, share, seed));
+        let candidates = screened.as_ref().unwrap_or(&draw.candidates);
         let grad = self.gradients(targets, draw, table.n_rows(), pred);
         // The scores of a sketch add up the gradients of many outputs, with random signs.
         let sketched = (targets.dims as f64 / W as f64).max(1.0).sqrt();
         let grower = Grower {
-            signs: &draw.signs,
+            signs: &candidates.signs,
             average: draw.average,
             table,
-            cols: &draw.cols,
-            n_bins: &draw.n_bins,
+            cols: &candidates.cols,
+            n_bins: &candidates.n_bins,
             grad: &grad,
             hess: &draw.hess,
             params: &self.params,
@@ -945,6 +996,11 @@ impl Model {
             seed: draw.seed,
         };
         let grown = grower.grow(rows, pool);
+        if share < 1.0 {
+            for node in &grown.nodes {
+                *gains.entry(node.col).or_default() += node.gain;
+            }
+        }
         let leaves =
             LeafFitter::new(self, table, targets, draw.stage, &draw.bag, pred).fit_all(&grown);
         self.assemble(grown, leaves, &draw.hess)
@@ -1024,11 +1080,18 @@ impl Model {
                 .map(|p| without[fold(p / (dims * stages))][p])
                 .collect()
         };
+        // What every model gained in each stage. A causal step must not know what later ones found
+        // useful, nor a model without a fold what the targets of that fold did.
+        let mut gains = vec![Gains::new(); stages];
+        let mut gains_without = vec![gains.clone(); folds];
+        // A screened tree that finds no split says nothing about the columns it left out.
+        let mut look_again = vec![false; stages];
         let mut pool = vec![];
         let mut train_loss = self.loss(train, &pred);
         for round in 1..=params.n_estimators {
             // A round makes many short parallel calls. Running it inside the pool spares each of them
             // a hand-over to a sleeping worker thread. `on_round` stays on the caller's thread.
+            let full_round = params.colsample_gain == 1.0 || (round - 1) % FULL_ROUND_EVERY == 0;
             let progress = rayon::scope(|_| {
                 let mut binners = vec![];
                 if folds > 0 {
@@ -1039,19 +1102,25 @@ impl Model {
                 if let Some((_, table, p)) = &mut held_out {
                     table.set_forecasts(p, &binners);
                 }
-                let mut grew = false;
+                let (mut grew, mut saw_all) = (false, true);
                 for stage in 0..stages {
+                    let all = full_round || look_again[stage];
                     let (columns, hess, rng) = (&columns[stage], &hess[stage], &mut rngs[stage]);
                     let (rows, draw) =
-                        self.draw::<W>(&targets, stage, round, columns, &binners, hess, rng);
+                        self.draw::<W>(&targets, stage, round, columns, &binners, hess, all, rng);
                     for (k, pred) in without.iter_mut().enumerate() {
                         let seen = rows.iter().copied().filter(|&r| fold(r as usize) != k);
+                        let (seen, gains) = (seen.collect(), &mut gains_without[k][stage]);
                         let tree =
-                            self.fit_tree(&table, &targets, &draw, seen.collect(), pred, &mut pool);
+                            self.fit_tree(&table, &targets, &draw, seen, pred, gains, &mut pool);
                         self.add_stage(&table, &[&tree], stage, pred);
                     }
-                    let tree = self.fit_tree(&table, &targets, &draw, rows, &pred, &mut pool);
+                    let gains = &mut gains[stage];
+                    let tree =
+                        self.fit_tree(&table, &targets, &draw, rows, &pred, gains, &mut pool);
                     grew |= !tree.nodes.is_empty();
+                    saw_all &= all;
+                    look_again[stage] = tree.nodes.is_empty() && !all;
                     self.trees.push(tree);
                     let tree = [self.trees.last().unwrap()];
                     self.add_stage(&table, &tree, stage, &mut pred);
@@ -1061,7 +1130,7 @@ impl Model {
                 }
                 let last_loss = std::mem::replace(&mut train_loss, self.loss(train, &pred));
                 let moved = train_loss < last_loss * (1.0 - 1e-6);
-                if !grew && exact && !moved {
+                if !grew && saw_all && exact && !moved {
                     self.trees.truncate((round - 1) * stages);
                     return None; // Every later round would repeat this one.
                 }
@@ -1424,9 +1493,9 @@ struct Draw<'a, const W: usize> {
     hess: Cow<'a, [f32]>,
     projection: Vec<[f32; W]>,
     average: [f64; W],
-    cols: Vec<Column>,
-    n_bins: Vec<usize>,
-    signs: Vec<i8>,
+    candidates: Candidates,
+    /// Seed for leaving out most of them; None to keep all.
+    screen: Option<u64>,
     noise: f64,
     seed: u64,
 }

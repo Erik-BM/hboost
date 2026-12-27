@@ -179,6 +179,26 @@ def test_saved_and_pickled_models_predict_the_same(windows, tmp_path):
         assert again.get_params() == model.get_params()
 
 
+def test_most_rounds_can_skip_inputs_that_gained_little(windows, tmp_path):
+    X, y, F = windows.X, windows.y, windows.X_future
+    params = dict(strategy="step", seasonal_lags=[24], n_estimators=40, learning_rate=0.1)
+    plain = HBoost(**params).fit(X, y, X_future=F)
+    np.testing.assert_array_equal(
+        HBoost(colsample_gain=1.0, **params).fit(X, y, X_future=F).predict(X, X_future=F),
+        plain.predict(X, X_future=F),
+    )
+    model = HBoost(colsample_gain=0.2, n_jobs=1, **params).fit(X, y, X_future=F)
+    pred = model.predict(X, X_future=F)
+    assert len(model.feature_importances()) < len(plain.feature_importances())
+    assert rmse(pred, y) < 1.2 * rmse(plain.predict(X, X_future=F), y)
+    more = HBoost(colsample_gain=0.2, n_jobs=3, **params).fit(X, y, X_future=F)
+    np.testing.assert_array_equal(more.predict(X, X_future=F), pred)
+    model.save(tmp_path / "model.json")
+    loaded = HBoost.load(tmp_path / "model.json")
+    np.testing.assert_array_equal(loaded.predict(X, X_future=F), pred)
+    assert loaded.get_params()["colsample_gain"] == 0.2
+
+
 def test_params_can_be_read_and_changed():
     model = HBoost(max_leaves=7)
     assert model.get_params()["max_leaves"] == 7
@@ -196,6 +216,7 @@ def test_params_can_be_read_and_changed():
         (dict(max_leaves=1), "max_leaves"),
         (dict(min_samples_leaf=-1), "invalid"),
         (dict(rolling_windows=[99]), "rolling_windows"),
+        (dict(colsample_gain=0.0), "colsample_gain"),
     ],
 )
 def test_bad_parameters_raise_value_errors(windows, params, message):

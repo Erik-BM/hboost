@@ -140,6 +140,10 @@ class HBoost:
     colsample, colsample_split
         Fraction of the inputs drawn for every tree, and the fraction of those drawn again for every split
         or every level of a symmetric tree.
+    colsample_gain
+        Fraction of the inputs drawn for a tree that it may split on in nine of ten rounds: mostly those that
+        gained the most so far, plus a quarter picked at random. Every tenth round looks at all of them. Below
+        1 this speeds up training on many inputs, such as hundreds of lags.
     random_strength
         Noise added when splits are compared, relative to the spread of the gradients. It fades as the model
         grows.
@@ -193,6 +197,7 @@ class HBoost:
         bagging_temperature: float = 0.0,
         colsample: float = 1.0,
         colsample_split: float = 1.0,
+        colsample_gain: float = 1.0,
         random_strength: float = 0.0,
         sketch_dim: int = 4,
         lags: Sequence[int] | None = None,
@@ -678,7 +683,7 @@ class HBoost:
         same = (
             "strategy n_estimators learning_rate grow_policy max_leaves max_depth min_samples_leaf "
             "min_leaf_weight lambda_l1 lambda_l2 min_split_gain max_bins subsample subsample_block "
-            "bagging_temperature colsample colsample_split random_strength sketch_dim "
+            "bagging_temperature colsample colsample_split colsample_gain random_strength sketch_dim "
             "early_stopping_rounds seed extrapolate linear_leaves"
         ).split()
         params = {name: _plain(getattr(self, name)) for name in same}
