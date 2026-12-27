@@ -4,6 +4,7 @@ import time
 import numpy as np
 import pytest
 from hboost import Ensembler, HBoost, HBoostClassifier, Thief
+from hboost import _budget
 from hboost._budget import MAX_RATE, MAX_ROUNDS, choose
 
 
@@ -58,6 +59,24 @@ def test_early_stopping_ends_before_the_budget():
     assert seconds(lambda: model.fit(X, y, X_future=future, budget=20)) < 10
     again = HBoost(**model.get_params() | model.budget_params_).fit(X, y, X_future=future)
     np.testing.assert_array_equal(again.predict(X, X_future=future), model.predict(X, X_future=future))
+
+
+def test_the_trial_averages_over_rounds_with_all_inputs_and_with_few(monkeypatch):
+    # With colsample_gain, rounds 1, 11, 21, ... take longer.
+    now = 0.0
+    monkeypatch.setattr(_budget.time, "perf_counter", lambda: now)
+
+    def train(changed, on_round):
+        nonlocal now
+        now += 2.0  # Preparing the data.
+        for round in range(changed["n_estimators"]):
+            now += 0.5 if round % 10 == 0 else 0.1
+            if not on_round():
+                break
+
+    for budget in (80, 100, 120, 150, 200):
+        now = 0.0
+        assert _budget.trial(train, budget)[1] == pytest.approx(0.14)
 
 
 def test_more_time_gives_more_and_smaller_steps():

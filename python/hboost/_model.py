@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import inspect
 import json
 import time
@@ -148,6 +149,11 @@ class HBoost:
     colsample, colsample_split
         Fraction of the inputs drawn for every tree, and the fraction of those drawn again for every split
         or every level of a symmetric tree.
+    colsample_gain
+        Fraction of all inputs that a tree may split on in nine of ten rounds: three quarters of them those
+        that gained the most so far, the others picked at random. Every tenth round looks at all inputs. A
+        value such as 0.2 speeds up training on hundreds of lags. It chooses among the inputs that
+        ``colsample`` drew, so it does nothing unless it is the smaller of the two.
     random_strength
         Noise added when splits are compared, relative to the spread of the gradients. It fades as the model
         grows.
@@ -201,6 +207,7 @@ class HBoost:
         bagging_temperature: float = 0.0,
         colsample: float = 1.0,
         colsample_split: float = 1.0,
+        colsample_gain: float = 1.0,
         random_strength: float = 0.0,
         sketch_dim: int = 4,
         lags: Sequence[int] | None = None,
@@ -693,7 +700,7 @@ class HBoost:
         same = (
             "strategy n_estimators learning_rate grow_policy max_leaves max_depth min_samples_leaf "
             "min_leaf_weight lambda_l1 lambda_l2 min_split_gain max_bins subsample subsample_block "
-            "bagging_temperature colsample colsample_split random_strength sketch_dim "
+            "bagging_temperature colsample colsample_split colsample_gain random_strength sketch_dim "
             "early_stopping_rounds seed extrapolate linear_leaves"
         ).split()
         params = {name: _plain(getattr(self, name)) for name in same}
@@ -727,6 +734,22 @@ def constant(boost_from: Any, normalize: str, transform: _transform.Transform | 
         return boost_from
     value = 0.0 if boost_from == "zero" else float(boost_from)
     return value if transform is None else float(_transform.apply(transform[0], np.array([value]), "transform")[0])
+
+
+def _keeps_state_on_error(fit: Callable) -> Callable:
+    """For a ``fit`` that sets attributes before it is done: if it fails, the model stays as it was."""
+
+    @functools.wraps(fit)
+    def wrapped(model: Any, *args: Any, **kwargs: Any) -> Any:
+        before = model.__dict__.copy()
+        try:
+            return fit(model, *args, **kwargs)
+        except BaseException:  # Ctrl-C too.
+            model.__dict__.clear()
+            model.__dict__.update(before)
+            raise
+
+    return wrapped
 
 
 def _directions(given: Any, n_features: int, name: str) -> list[int]:

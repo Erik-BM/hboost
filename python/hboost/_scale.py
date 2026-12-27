@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import warnings
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -140,10 +139,8 @@ def _summary(X: np.ndarray, kind: str) -> tuple[np.ndarray, np.ndarray]:
     X = np.asarray(X, float)
     missing = np.isnan(X)
     if kind == "median":
-        quantile = np.nanquantile if missing.any() else np.quantile
-        with warnings.catch_warnings():
-            warnings.filterwarnings("ignore", "All-NaN slice", RuntimeWarning)
-            low, center, high = quantile(X, [0.25, 0.5, 0.75], axis=1)
+        q = [0.25, 0.5, 0.75]
+        low, center, high = _quantiles(X, q, missing) if missing.any() else np.quantile(X, q, axis=1)
         spread = (high - low) / 1.349  # The standard deviation, if values are normally distributed.
     else:
         n = (~missing).sum(axis=1).astype(float)
@@ -152,6 +149,21 @@ def _summary(X: np.ndarray, kind: str) -> tuple[np.ndarray, np.ndarray]:
         spread = np.sqrt((np.where(missing, 0, X - center[:, None]) ** 2).sum(axis=1) / n)
     # Rounding leaves a trace of spread in a constant window.
     return center, np.where(spread <= 1e-6 * np.abs(center), 0, spread)
+
+
+def _quantiles(X: np.ndarray, q: list[float], missing: np.ndarray) -> np.ndarray:
+    """``np.nanquantile`` over time, which would take one window and feature at a time. Here all those
+    with the same number of known values go together."""
+    rows, length = X.swapaxes(1, 2), X.shape[1]
+    known = length - missing.sum(axis=1)
+    out = np.full((len(q), *known.shape), np.nan)
+    for n in np.unique(known[known > 0]):
+        same = known == n
+        part = rows[same]
+        if n < length:
+            part = np.sort(part, axis=1)[:, :n]  # Missing values go last.
+        out[:, same] = np.quantile(part, q, axis=1, overwrite_input=True)
+    return out
 
 
 def _typical(a: np.ndarray, empty: float) -> list[float]:

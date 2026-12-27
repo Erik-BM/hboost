@@ -14,6 +14,7 @@ MIN_SUBSAMPLE = 0.1
 
 _TRIAL_ROUNDS = 200
 _TRIAL_SHARE = 0.05  # Of the budget.
+_CYCLE = 10  # With colsample_gain, every tenth round looks at all inputs and takes longer.
 _FIXED_SHARE = 0.2  # Of the time of a round, which does not depend on subsample.
 
 
@@ -43,8 +44,10 @@ def trial(train: Callable[[dict[str, Any], Callable[..., bool]], Any], end: floa
     if len(times) < 2:  # There is nothing to learn, so training ends at once.
         return 0.0, 0.0
     # The first trees are small, or quicker to grow, than those that follow.
-    half = (len(times) - 1) // 2
-    each = (times[-1] - times[half]) / (len(times) - 1 - half)
+    count = len(times) - 1 - (len(times) - 1) // 2
+    if len(times) > _CYCLE:
+        count = max(count // _CYCLE, 1) * _CYCLE
+    each = (times[-1] - times[-1 - count]) / count
     return max(times[0] - start - each, 0.0), each
 
 
