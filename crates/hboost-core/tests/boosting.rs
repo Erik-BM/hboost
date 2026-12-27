@@ -1330,3 +1330,31 @@ fn linear_leaves_stay_within_the_training_range_unless_they_may_extrapolate() {
     assert!(at(true, 1e30) < 11.0);
     assert!(at(true, f32::NAN).is_finite());
 }
+
+#[test]
+fn huber_starts_where_the_targets_are() {
+    let raw = noise(500, 81);
+    let x = Windows::new(raw.clone(), 1, 500, 1, 1).unwrap();
+    let mut y: Vec<f32> = raw.iter().map(|v| 100.0 + v).collect();
+    y[0] = 1e6; // An outlier must not move the start.
+    let p = Params {
+        objective: Objective::Huber(1.0),
+        ..Params::default()
+    };
+    let m = fit(&p, &data(&x, &y, 1), None, &mut quiet()).unwrap();
+    assert!(m.n_rounds() > 0);
+    assert_close(&m.predict(&x, None).unwrap()[1..], &y[1..], 0.2);
+}
+
+#[test]
+fn rounds_without_splits_still_move_the_forecast() {
+    let x = Windows::new(vec![0.0; 10], 1, 10, 1, 1).unwrap();
+    let (y, init) = (vec![10.0; 10], vec![0.0; 10]);
+    let d = FitData {
+        init: Some(&init),
+        ..data(&x, &y, 1)
+    };
+    let m = fit(&Params::default(), &d, None, &mut quiet()).unwrap();
+    let pred = m.predict_from(&x, None, Some(&init)).unwrap();
+    assert_close(&pred, &y, 0.01);
+}

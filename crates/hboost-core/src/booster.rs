@@ -405,6 +405,15 @@ impl Model {
                         continue;
                     }
                     for (q, &c) in change.iter().enumerate() {
+                        if target > 0 && self.params.gap_sign != 0 && self.params.constrained() {
+                            // What is cut off here depends on where this target was, and passing that
+                            // on could move later ones against a constraint. So each is cut off by itself.
+                            for (t, rate) in (target..k).zip(&rates) {
+                                let at = t * nq + q;
+                                step[at] = self.beyond(t, step[at] + c * rate, step[at - nq]);
+                            }
+                            continue;
+                        }
                         let old = step[target * nq + q];
                         let mut c = c;
                         if target > 0 && self.params.gap_sign != 0 {
@@ -462,7 +471,7 @@ impl Model {
                         )
                     })
                     .collect();
-                self.params.objective.best_constant(o % nq, &mut res)
+                self.params.objective.center(o % nq, &mut res)
             })
             .collect();
         ensure!(
@@ -1016,6 +1025,7 @@ impl Model {
                 .collect()
         };
         let mut pool = vec![];
+        let mut train_loss = self.loss(train, &pred);
         for round in 1..=params.n_estimators {
             // A round makes many short parallel calls. Running it inside the pool spares each of them
             // a hand-over to a sleeping worker thread. `on_round` stays on the caller's thread.
@@ -1049,7 +1059,9 @@ impl Model {
                         self.add_stage(table, &tree, stage, p);
                     }
                 }
-                if !grew && exact {
+                let last_loss = std::mem::replace(&mut train_loss, self.loss(train, &pred));
+                let moved = train_loss < last_loss * (1.0 - 1e-6);
+                if !grew && exact && !moved {
                     self.trees.truncate((round - 1) * stages);
                     return None; // Every later round would repeat this one.
                 }
@@ -1062,7 +1074,7 @@ impl Model {
                 }
                 Some(Progress {
                     round,
-                    train_loss: self.loss(train, &pred),
+                    train_loss,
                     eval_loss,
                 })
             });
