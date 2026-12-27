@@ -1321,6 +1321,13 @@ impl Model {
                 "starting values must be finite"
             );
         }
+        // From inside the pool, the many small parallel steps below need no hand-over each, which
+        // would otherwise be most of the time for a few windows.
+        Ok(rayon::scope(|_| self.forecast(x, future, init)))
+    }
+
+    /// `predict_from` for inputs that have been checked.
+    fn forecast(&self, x: &Windows, future: Option<&Windows>, init: Option<&[f32]>) -> Vec<f32> {
         let mut used = Used {
             past: vec![false; self.past.len()],
             future: vec![false; self.future.len()],
@@ -1374,7 +1381,7 @@ impl Model {
                 .for_each(|q| q.sort_unstable_by(f32::total_cmp));
         }
         self.resize(&mut pred, self.n_quantiles(), |v, size| v * size);
-        Ok(pred)
+        pred
     }
 
     /// Total gain and split count per split feature, largest gain first.
