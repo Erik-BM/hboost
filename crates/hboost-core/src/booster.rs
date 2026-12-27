@@ -6,8 +6,8 @@ use crate::grower::{
     Table, Tree,
 };
 use crate::monotone::enforce;
-use crate::objective::softmax;
-use crate::params::{Baseline, Objective, Params, Strategy};
+use crate::objective::{mode, softmax};
+use crate::params::{Baseline, BoostFrom, Objective, Params, Strategy};
 use crate::rng::Rng;
 use crate::{ensure, Error, Result};
 use rayon::prelude::*;
@@ -468,8 +468,9 @@ impl Model {
             });
     }
 
-    /// Best constant per tree-row output. Under `Strategy::Step` that is one value for all
-    /// steps: a mean per step would hide the daily shape that same-phase lags explain directly.
+    /// Constant per tree-row output that the trees start from. Under `Strategy::Step` that is one
+    /// value for all steps: a mean per step would hide the daily shape that same-phase lags explain
+    /// directly.
     fn fit_bias(&self, d: &FitData) -> Result<Vec<f32>> {
         let (nq, dims) = (self.n_quantiles(), self.row_outputs());
         let (y_dims, steps) = (dims / nq, self.rows_per_window());
@@ -479,16 +480,30 @@ impl Model {
             let Objective::Classes { weights, .. } = &self.params.objective else {
                 unreachable!();
             };
-            let (mut own, mut total) = (0.0, 0.0);
+            let mut counts = vec![0.0; nq]; // Without the weights of the classes.
             for r in 0..d.x.n_samples * steps {
                 let at = r * y_dims + o / nq;
                 let y = d.y[at];
                 if !y.is_nan() {
-                    let w = weights[y as usize] * d.weight.map_or(1.0, |w| w[at]);
-                    total += w as f64;
-                    own += f64::from(y as usize == o % nq) * w as f64;
+                    counts[y as usize] += d.weight.map_or(1.0, |w| w[at]) as f64;
                 }
             }
+            let class = o % nq;
+            let seen = || (0..nq).filter(|&c| counts[c] > 0.0);
+            // The first of several.
+            let favoured = match self.params.boost_from {
+                BoostFrom::Majority => seen()
+                    .rev()
+                    .max_by(|&a, &b| counts[a].total_cmp(&counts[b])),
+                BoostFrom::Minority => seen().min_by(|&a, &b| counts[a].total_cmp(&counts[b])),
+                _ => None,
+            };
+            let weighted = |c: usize| counts[c] * weights[c] as f64;
+            let total = (0..nq).map(weighted).sum::<f64>();
+            let own = match favoured {
+                Some(c) => f64::from(c == class) * total,
+                None => weighted(class),
+            };
             match total > 0.0 {
                 true => ((own / total).max(1e-3).ln(), total),
                 false => (0.0, 0.0),
@@ -505,13 +520,20 @@ impl Model {
                     .filter(|&at| !d.y[at].is_nan())
                     .map(|at| {
                         let w = d.weight.map_or(1.0, |w| w[at]);
-                        (
-                            d.y[at] - base[at],
-                            w * self.params.objective.importance(d.y[at]),
-                        )
+                        let counts = match self.params.boost_from {
+                            BoostFrom::Auto => self.params.objective.importance(d.y[at]),
+                            _ => 1.0,
+                        };
+                        (d.y[at] - base[at], w * counts)
                     })
                     .collect();
-                self.params.objective.center(o % nq, &mut res)
+                match self.params.boost_from {
+                    BoostFrom::Mean => Objective::L2.best_constant(0, &mut res),
+                    BoostFrom::Median => Objective::L1.best_constant(0, &mut res),
+                    BoostFrom::Mode => mode(&mut res),
+                    // For a given value only the total weight matters.
+                    _ => self.params.objective.center(o % nq, &mut res),
+                }
             })
             .collect();
         ensure!(
@@ -520,6 +542,11 @@ impl Model {
         );
         if d.init.is_some() {
             return Ok(vec![0.0; dims]);
+        }
+        if let BoostFrom::Value(v) = self.params.boost_from {
+            let mut bias = vec![v; dims];
+            self.resize(&mut bias, nq, |v, size| v / size);
+            return Ok(bias);
         }
         let mut bias: Vec<f32> = fitted.iter().map(|b| b.0 as f32).collect();
         // A step without targets has nothing to add to the step before, nor a target to the one

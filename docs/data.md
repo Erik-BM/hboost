@@ -28,6 +28,10 @@
 
 --8<-- "README.md:categorical"
 
+## Choosing where training starts
+
+--8<-- "README.md:boost_from"
+
 ## Starting from another forecast
 
 --8<-- "README.md:init"

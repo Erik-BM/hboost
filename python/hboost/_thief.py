@@ -12,7 +12,7 @@ import numpy as np
 
 from . import _budget, _transform
 from ._encode import Encoders
-from ._model import HBoost, _keeps_state_on_error, _plain, _same_length, _targets, _weights, _windows
+from ._model import HBoost, _keeps_state_on_error, _plain, _same_length, _targets, _weights, _windows, constant
 from ._scale import Scaler
 
 _LEVELS = ("period", "blocks", "steps", "direct")
@@ -262,6 +262,8 @@ class Thief:
             params = self.model.get_params()
             if level in ("period", "blocks"):
                 params |= {"strategy": "trajectory", "seasonal_lags": (), "neighbors": 0}
+            if level in ("blocks", "steps") and not isinstance(params["boost_from"], str):
+                params["boost_from"] = "zero"  # Differences do not share the level of the target.
             params |= levels.get(level, {})
             if params["objective"] == "quantile":
                 raise ValueError("quantiles of the levels do not add up; use another objective")
@@ -280,6 +282,8 @@ class Thief:
                 own = getattr(self.model, k)
                 if params[k] is not own and params[k] != own:
                     raise ValueError(f"{k} applies to all levels; set it on the model")
+            if level in ("period", "direct"):
+                params["boost_from"] = constant(params["boost_from"], self.model.normalize, self.model.transform)
             params |= whole
             models[level] = HBoost(**params)
         return models

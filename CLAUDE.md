@@ -1,0 +1,65 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+hBoost is gradient boosting for forecasting: lookback windows `(N, T_in, F)` go in and horizons `(N, T_out, K)` come out.
+Setup, checks, single tests, pull requests and releases are in the contributing guide:
+
+@CONTRIBUTING.md
+
+## Layers
+
+- `crates/hboost-core`: the algorithm, in Rust without Python dependencies.
+- `crates/hboost-py`: a thin PyO3 layer, `hboost._core`. Keep logic and validation out of it.
+- `python/hboost`: the public interface, and everything that happens to the data before and after the trees.
+
+Parameters go from Python to Rust as JSON, which `Params` in `params.rs` reads. It refuses unknown fields.
+
+## Python
+
+`HBoost.fit` in `_model.py` prepares the data in a fixed order: missing values, order of the targets, categorical encoding,
+`transform`, hold-out for early stopping, `normalize`. `predict` applies the same to the inputs, and then
+undoes `normalize` and `transform` in the forecast. A new step needs its place in both.
+
+- `HBoostClassifier` extends `HBoost`, and `HBoostExceedance` extends that. They override hooks such as
+  `_core_objective`, `_core_start` and `_last_axis`.
+- `Thief` and `Ensembler` are not subclasses. They train several `HBoost` models and take no classifiers.
+- A `fit` that fails leaves the model as it was. `HBoost.fit` only sets attributes at the end; any `fit` that sets them
+  earlier needs the decorator `_keeps_state_on_error`.
+- Overlapping windows are views of one series, and `compact` in `_windows.py` recognises them by their memory strides. A copy
+  loses that, and every window is then stored and binned by itself. Keep them views, as `without` does.
+
+## Rust core
+
+`fit` in `booster.rs` bins the inputs, finds the constant to start from and runs the boosting rounds. `grower.rs` grows one tree from
+histograms, `objective.rs` holds the losses, and `monotone.rs` corrects finished trees to obey the constraints.
+
+- `Strategy` decides what a row of a tree is, and so what a leaf holds: a whole horizon (`Trajectory`), one step (`Step`), or one
+  step added to all later ones (`Causal`). Most code in `booster.rs` depends on it, so test a change with all three.
+- Splits are searched on a random projection of the gradients, whose width `W` (`sketch_dim`) is a const generic. Leaf
+  values use every output.
+- NaN means missing, and bin 0 holds it. `ensure!` negates its condition on purpose, so that a NaN parameter fails.
+
+## Adding a parameter
+
+1. Rust: a field in `Params`, its default, and its check in `validate`. Give it `#[serde(default)]`, or older saved models
+   no longer load.
+2. Python: the signature and docstring of `HBoost`, and `_core_params`. Add a default to `__setstate__` for older models.
+3. If it only makes sense for numeric targets, add it to `_NUMBERS` in `_classifier.py`. If it changes the loss or where training
+   starts, add it to `_LOSS` or `_START` in `_tune.py`.
+4. See whether `Thief` and `Ensembler` can pass it on to their models as it is.
+
+`tests/test_boost_from.py` shows what to cover, including models saved without the parameter.
+
+## Documentation
+
+- The API reference comes from the docstrings, in NumPy style without types. The strict build fails on a documented parameter that is
+  not in the signature, so describe what goes through `**params` under that entry.
+- Pages in `docs/` include parts of `README.md` between `--8<--` markers. Before you move or rename such a part, search `docs/` for
+  its name.
+
+## Style
+
+- Python lines go up to 120 characters. `ruff check` passes, but do not run `ruff format`: it would rewrite half of the files.
+- Tests have names that state the behaviour, such as `test_a_class_that_never_occurs_is_not_the_minority`.
+- Commit subjects are short imperative sentences without a prefix.

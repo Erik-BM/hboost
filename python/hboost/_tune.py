@@ -26,7 +26,7 @@ _LOSS = (
     "objective quantiles huber_delta transform balance_targets missing mu gamma classes class_weight thresholds"
 ).split()
 # With balanced targets, nor with these, which change where training starts.
-_START = "baseline normalize target_order target_features".split()
+_START = "baseline boost_from normalize target_order target_features".split()
 
 Score = str | Callable[[np.ndarray, np.ndarray], Any]
 

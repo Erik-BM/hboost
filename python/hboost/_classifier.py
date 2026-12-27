@@ -11,10 +11,11 @@ import numpy as np
 from ._model import HBoost, _keeps_state_on_error
 
 _LOSSES = ("log_loss", "focal", "opposite_penalty", "wrong_side")
+_STARTS = ("prior", "majority", "minority")
 _DIRECTED = _LOSSES[2:]  # Between -1, 0 and 1.
 # What only makes sense for a target that is a number.
 _NUMBERS = (
-    "objective quantiles huber_delta monotone monotone_future baseline transform target_features "
+    "objective quantiles huber_delta monotone monotone_future baseline boost_from transform target_features "
     "balance_targets target_order chain_targets nonnegative_gaps"
 ).split()
 
@@ -42,6 +43,11 @@ class HBoostClassifier(HBoost):
     class_weight
         ``{label: weight}``, with 1 for labels it leaves out, or ``"balanced"``, which makes all classes
         count the same.
+    boost_from
+        What training starts from, for each target and, except with ``strategy="step"``, each step.
+        ``"prior"`` takes the shares of the classes in the training data, times their ``class_weight``.
+        ``"majority"`` starts out almost certain of the most common class, and ``"minority"`` of the least
+        common one that occurs, with 0.001 times its probability for every other class.
     **params
         Those of ``HBoost`` that do not need a numeric target. ``normalize`` scales the inputs.
 
@@ -62,6 +68,7 @@ class HBoostClassifier(HBoost):
         gamma: float = 2.0,
         classes: Sequence[Any] | None = None,
         class_weight: Mapping[Any, float] | str | None = None,
+        boost_from: str = "prior",
         **params: Any,
     ) -> None:
         unknown = params.keys() - (HBoost._defaults().keys() - set(_NUMBERS))
@@ -73,6 +80,7 @@ class HBoostClassifier(HBoost):
         self.gamma = gamma
         self.classes = classes
         self.class_weight = class_weight
+        self.boost_from = boost_from
 
     @classmethod
     def _defaults(cls) -> dict[str, Any]:
@@ -188,6 +196,11 @@ class HBoostClassifier(HBoost):
             "wrong_side": {"wrong_side": self.mu},
         }
         return {"classes": {"loss": loss[self.objective], "weights": self._weights}}
+
+    def _core_start(self) -> str:
+        if not isinstance(self.boost_from, str) or self.boost_from not in _STARTS:
+            raise ValueError(f"boost_from must be one of {_STARTS} for classes, got {self.boost_from!r}")
+        return "auto" if self.boost_from == "prior" else self.boost_from
 
     def _last_axis(self) -> list[int]:
         return [len(self.classes_)]

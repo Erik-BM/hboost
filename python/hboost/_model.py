@@ -8,6 +8,7 @@ import json
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict
+from numbers import Real
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +22,7 @@ from ._windows import compact, overlap, without
 _OBJECTIVES = ("l2", "l1", "huber", "mape", "quantile")
 _GROW_POLICIES = ("leafwise", "symmetric")
 _BASELINES = ("none", "last", "mean")
+_STARTS = ("auto", "mean", "median", "mode", "zero")
 _ORDERS = {"none": 0, "ascending": 1, "descending": -1}
 
 
@@ -83,6 +85,13 @@ class HBoost:
     baseline
         ``"none"``, ``"last"``, ``"mean"`` or ``("seasonal", s)``. Trees learn the deviation from this
         forecast, which lets the model follow levels it was not trained on.
+    boost_from
+        The constant that training starts from, for each target and, except with ``strategy="step"``, each
+        step. ``"auto"`` takes the best one for the loss, such as the mean for ``"l2"`` and the median for
+        ``"l1"``. ``"mean"``, ``"median"`` and ``"mode"``, the most frequent value, are those of the training
+        targets, ``"zero"`` and any other number are the same everywhere. With a ``baseline`` it is a
+        deviation from that. ``normalize`` only goes with the first three. A start far from the level of the
+        targets takes more rounds to make up for.
     transform
         ``(function, inverse)``, for instance ``(np.arcsinh, np.sinh)``. The model learns the function of
         the target and of its own past in ``X``, and the inverse turns the forecast back. It comes before
@@ -211,6 +220,7 @@ class HBoost:
         monotone: Sequence[int] | Mapping[int, int] | None = None,
         monotone_future: Sequence[int] | Mapping[int, int] | None = None,
         baseline: str | tuple[str, int] = "none",
+        boost_from: str | float = "auto",
         transform: _transform.Transform | None = None,
         normalize: str = "none",
         normalize_future: Mapping[int, int] | None = None,
@@ -585,7 +595,8 @@ class HBoost:
     def __setstate__(self, state: dict[str, Any]) -> None:
         # Models from before these parameters took every number as it is.
         new = {"missing": None, "balance_targets": False, "target_order": "none"}
-        state = new | {"chain_targets": True, "nonnegative_gaps": False} | state
+        new |= {"chain_targets": True, "nonnegative_gaps": False}
+        state = new | {"boost_from": self._defaults()["boost_from"]} | state
         if "_model" in state:
             state["_model"] = _core.Model.from_json(state["_model"])
         if state.get("_scaler") is not None:
@@ -652,6 +663,11 @@ class HBoost:
             objective = {"huber": float(self.huber_delta)}
         return objective
 
+    def _core_start(self) -> Any:
+        transform = self.transform if self.baseline == "none" else None  # A deviation is on its scale.
+        start = constant(self.boost_from, self.normalize, transform)
+        return start if isinstance(start, str) else {"value": start}
+
     def _core_params(self, n_targets: int) -> dict[str, Any]:
         objective = self._core_objective()
         baseline: Any = self.baseline
@@ -691,6 +707,7 @@ class HBoost:
         return params | {
             "objective": objective,
             "baseline": baseline,
+            "boost_from": self._core_start(),
             "target_features": [int(f) for f in targets],
             "balance": n_series if balance else 0,
             "chain": chain,
@@ -701,6 +718,22 @@ class HBoost:
             "seasonal_lags": [int(v) for v in self.seasonal_lags],
             "neighbors": [int(v) for v in neighbors],
         }
+
+
+def constant(boost_from: Any, normalize: str, transform: _transform.Transform | None) -> str | float:
+    """``boost_from`` on the scale that the trees learn: the name of a statistic, or a number."""
+    number = isinstance(boost_from, Real) and not isinstance(boost_from, bool) and np.isfinite(boost_from)
+    if not number and not (isinstance(boost_from, str) and boost_from in _STARTS):
+        raise ValueError(f"boost_from must be one of {_STARTS} or a number, got {boost_from!r}")
+    if normalize != "none" and (number or boost_from in ("mode", "zero")):
+        raise ValueError(
+            f"normalize moves every window by another amount, so boost_from={boost_from!r} is no constant "
+            "there; use 'auto', 'mean' or 'median', or pass init_score"
+        )
+    if not number and boost_from != "zero":
+        return boost_from
+    value = 0.0 if boost_from == "zero" else float(boost_from)
+    return value if transform is None else float(_transform.apply(transform[0], np.array([value]), "transform")[0])
 
 
 def _keeps_state_on_error(fit: Callable) -> Callable:
