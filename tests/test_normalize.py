@@ -4,6 +4,7 @@ import warnings
 import numpy as np
 import pytest
 from hboost import HBoost, Thief
+from hboost._scale import _summary
 
 PEAK = [0] * 8 + [1] * 12 + [0] * 4
 
@@ -218,3 +219,16 @@ def test_thief_levels_stop_on_the_original_loss():
     assert thief.models_["direct"].n_rounds_ == alone.n_rounds_
     with pytest.raises(ValueError, match="normalize"):
         Thief(model, PEAK, levels={"steps": {"normalize": "none"}}).fit(X, y, X_future=F)
+
+
+def test_the_median_and_quartiles_of_windows_with_gaps():
+    rng = np.random.default_rng(0)
+    X = rng.normal(size=(50, 9, 3)).round(1)  # With ties.
+    X[rng.random(X.shape) < 0.4] = np.nan
+    X[3, :, 1] = np.nan
+    center, spread = _summary(X, "median")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)  # The window without any value.
+        low, median, high = np.nanquantile(X, [0.25, 0.5, 0.75], axis=1)
+    np.testing.assert_array_equal(center, median)
+    np.testing.assert_array_equal(spread, (high - low) / 1.349)
