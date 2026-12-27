@@ -546,6 +546,32 @@ struct Scanned<'h, const W: usize> {
     sibling: Option<&'h mut [Cell<W>]>,
 }
 
+/// Thresholds whose gains are computed together.
+const BATCH: usize = 8;
+
+/// The rows left of each threshold in a batch.
+struct Lefts<const W: usize> {
+    cell: [Cell<W>; BATCH],
+    threshold: [u8; BATCH],
+    len: usize,
+}
+
+impl<const W: usize> Lefts<W> {
+    fn new() -> Self {
+        Self {
+            cell: [Cell::ZERO; BATCH],
+            threshold: [0; BATCH],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, threshold: u8, left: &Cell<W>) {
+        (self.cell[self.len], self.threshold[self.len]) = (*left, threshold);
+        self.len += 1;
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Split {
     gain: f64,
@@ -1005,6 +1031,15 @@ impl<const W: usize> Grower<'_, W> {
         }
     }
 
+    /// The gain of splitting into `left` and `right`, or NaN if they are too small.
+    #[inline(always)]
+    fn gain_of(&self, left: &Cell<W>, right: &Cell<W>, parent: f64) -> f64 {
+        match self.allowed(left, right) {
+            true => self.score(left) + self.score(right) - parent,
+            false => f64::NAN,
+        }
+    }
+
     fn best_threshold(&self, col: usize, cells: &[Cell<W>], draw: &Draw) -> Option<Split> {
         if draw.allowed.get(col) == Some(&false) {
             return None;
@@ -1014,12 +1049,9 @@ impl<const W: usize> Grower<'_, W> {
         let missing = cells[0];
         let present = cells[1..].iter().fold(Cell::ZERO, |a, c| a.plus(c));
         let parent = self.score(&present.plus(&missing));
+
         let mut best: Option<Split> = None;
-        let mut consider = |left: Cell<W>, right: Cell<W>, threshold: usize, missing_left: bool| {
-            if !self.allowed(&left, &right) {
-                return;
-            }
-            let gain = self.score(&left) + self.score(&right) - parent;
+        let mut consider = |gain: f64, threshold: u8, missing_left: bool| {
             if gain <= self.params.min_split_gain || gain.is_nan() {
                 return;
             }
@@ -1029,11 +1061,43 @@ impl<const W: usize> Grower<'_, W> {
                     gain,
                     key,
                     col,
-                    threshold: threshold as u8,
+                    threshold,
                     missing_left,
                 });
             }
         };
+        // The gains of a whole batch before any of them is compared, so that the divisions do not
+        // wait for the unpredictable comparisons.
+        let mut weigh = |lefts: &Lefts<W>| {
+            let mut gains = [[f64::NAN; 2]; BATCH];
+            for (i, gains) in gains[..lefts.len].iter_mut().enumerate() {
+                let left = lefts.cell[i];
+                let right = present.minus(&left);
+                *gains = match missing.n > 0.0 {
+                    true => [
+                        self.gain_of(&left.plus(&missing), &right, parent),
+                        self.gain_of(&left, &right.plus(&missing), parent),
+                    ],
+                    false => [self.gain_of(&left, &right, parent), f64::NAN],
+                };
+            }
+            for (i, &[first, second]) in gains[..lefts.len].iter().enumerate() {
+                let threshold = lefts.threshold[i];
+                if missing.n > 0.0 {
+                    consider(first, threshold, true);
+                    consider(second, threshold, false);
+                } else {
+                    // Nothing missing here in training: send later gaps to the larger side.
+                    consider(
+                        first,
+                        threshold,
+                        lefts.cell[i].n >= present.n - lefts.cell[i].n,
+                    );
+                }
+            }
+        };
+
+        let mut lefts = Lefts::new();
         let mut left = Cell::ZERO;
         for (b, cell) in cells.iter().enumerate().skip(1) {
             if cell.n == 0.0 {
@@ -1046,18 +1110,15 @@ impl<const W: usize> Grower<'_, W> {
             if present.n - left.n + missing.n < min_n {
                 break;
             }
-            let right = present.minus(&left);
-            if self.against(col, &left, &right) {
-                continue;
-            }
-            if missing.n > 0.0 {
-                consider(left.plus(&missing), right, b, true);
-                consider(left, right.plus(&missing), b, false);
-            } else {
-                // Nothing missing here in training: send later gaps to the larger side.
-                consider(left, right, b, left.n >= right.n);
+            if !self.against(col, &left, &present.minus(&left)) {
+                lefts.push(b as u8, &left);
+                if lefts.len == BATCH {
+                    weigh(&lefts);
+                    lefts.len = 0;
+                }
             }
         }
+        weigh(&lefts);
         best.map(|b| Split {
             threshold: middle_of_gap(cells, b.threshold),
             ..b
@@ -1132,16 +1193,15 @@ impl<const W: usize> Grower<'_, W> {
         let mut rng = Rng::new(draw.seed.wrapping_add(col as u64 + 1));
         let mut best: Option<Split> = None;
         let mut seen = 0.0;
+        let missing = all[0].n > 0.0;
         for (b, cell) in all.iter().enumerate().skip(1) {
             if cell.n == 0.0 {
                 continue;
             }
             seen += cell.n;
-            let sides = match all[0].n > 0.0 {
-                true => vec![true, false],
-                false => vec![2.0 * seen >= total],
-            };
-            for missing_left in sides {
+            let larger = [2.0 * seen >= total];
+            let sides: &[bool] = if missing { &[true, false] } else { &larger };
+            for &missing_left in sides {
                 let gain = gains[b][usize::from(missing_left)];
                 if gain <= self.params.min_split_gain || gain.is_nan() {
                     continue;
