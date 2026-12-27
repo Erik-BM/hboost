@@ -264,3 +264,46 @@ fn impossible_constraints_are_rejected() {
         ..falling
     }));
 }
+
+#[test]
+fn constraints_hold_when_gaps_are_cut_off() {
+    let n = 200;
+    let (mut x, mut y) = (vec![], vec![]);
+    for a in noise(n, 91).iter().map(|v| 10.0 * v) {
+        x.extend([5.0, a, 6.0]);
+        y.extend([5.0, a.max(5.0), a.max(5.0) + 1.0]);
+    }
+    let x = Windows::new(x, 3, n, 1, 1).unwrap();
+    let p = Params {
+        n_estimators: 1,
+        learning_rate: 1.0,
+        chain: true,
+        gap_sign: 1,
+        baseline: Baseline::Last,
+        target_features: vec![0, 1, 2],
+        monotone: vec![0, 1, 0],
+        ..Params::default()
+    };
+    let d = FitData {
+        x: &x,
+        future: None,
+        y: &y,
+        weight: None,
+        init: None,
+        horizon: 1,
+        n_targets: 3,
+    };
+    let m = fit(&p, &d, None, &mut |_| true).unwrap();
+    let raised = (0..50).flat_map(|a| [5.0, a as f32 / 5.0, 6.0]).collect();
+    let pred = m
+        .predict(&Windows::new(raised, 3, 50, 1, 1).unwrap(), None)
+        .unwrap();
+    for (i, pair) in pred.windows(6).step_by(3).enumerate() {
+        for t in 0..3 {
+            assert!(pair[t + 3] >= pair[t], "target {t} falls after input {i}");
+        }
+    }
+    for step in pred.chunks(3) {
+        assert!(step[0] <= step[1] && step[1] <= step[2]);
+    }
+}

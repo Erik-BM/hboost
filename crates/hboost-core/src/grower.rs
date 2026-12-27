@@ -53,8 +53,11 @@ pub(crate) struct Table {
     forecasts: Option<Forecasts>,
     /// The values behind the past and future `bins`, position by position; empty without linear
     /// leaves or extrapolation.
-    pub raw: Vec<f32>,
+    raw: Vec<f32>,
 }
+
+/// One channel's bins and, if kept, its values.
+pub(crate) type Binned = (Vec<u8>, Vec<f32>);
 
 /// Where a table keeps binned forecasts: one block per output, in which each window's steps are
 /// padded with missing values so that neighbours beyond the horizon can be read safely.
@@ -97,13 +100,19 @@ pub(crate) struct Layout<'a> {
 }
 
 impl Table {
-    /// `past` and `future` hold one bin per buffer row for each channel in use.
-    pub fn new(l: Layout, past: Vec<Option<Vec<u8>>>, future: Vec<Option<Vec<u8>>>) -> Self {
-        let mut bins: Vec<u8> = vec![];
-        let mut append = |channels: Vec<Option<Vec<u8>>>| -> Vec<Option<usize>> {
-            let mut one = |c: Vec<u8>| {
-                bins.extend_from_slice(&c);
-                bins.len() - c.len()
+    /// `past` and `future` hold for each channel in use one bin per buffer row, and the values
+    /// behind the bins if lines are to read them.
+    pub fn new(l: Layout, past: Vec<Option<Binned>>, future: Vec<Option<Binned>>) -> Self {
+        let size =
+            |part: fn(&Binned) -> usize| past.iter().chain(&future).flatten().map(part).sum();
+        let (n_bins, n_raw) = (size(|c| c.0.len()), size(|c| c.1.len()));
+        let mut bins: Vec<u8> = Vec::with_capacity(n_bins + l.horizon);
+        let mut raw = Vec::with_capacity(n_raw);
+        let mut append = |channels: Vec<Option<Binned>>| -> Vec<Option<usize>> {
+            let mut one = |(b, v): Binned| {
+                bins.extend_from_slice(&b);
+                raw.extend_from_slice(&v);
+                bins.len() - b.len()
             };
             channels.into_iter().map(|c| c.map(&mut one)).collect()
         };
@@ -146,7 +155,7 @@ impl Table {
         });
         Self {
             forecasts,
-            raw: vec![],
+            raw,
             bins,
             past,
             future,
@@ -227,6 +236,27 @@ impl Table {
                 k,
                 bins[(anchor[r as usize] as usize).wrapping_add(slot.offset)],
             );
+        }
+    }
+
+    /// Adds the cell of each of `rows` to the histogram of every column in `group`, which all
+    /// share an anchor. Several columns per pass look each row up once, and additions to one
+    /// histogram need not wait for those to another.
+    fn fill<const N: usize, const W: usize>(
+        &self,
+        group: &mut [Scanned<W>; N],
+        rows: &[u32],
+        cells: &[Cell<W>],
+    ) {
+        let bins = &self.bins[..];
+        let anchor = &self.anchors[group[0].slot.anchor as usize][..];
+        let offsets = group.each_ref().map(|c| c.slot.offset);
+        let mut hists = group.each_mut().map(|c| &mut *c.own);
+        for (&r, &cell) in rows.iter().zip(cells) {
+            let at = anchor[r as usize] as usize;
+            for (hist, offset) in hists.iter_mut().zip(offsets) {
+                hist[bins[at.wrapping_add(offset)] as usize].add(&cell);
+            }
         }
     }
 
@@ -501,6 +531,44 @@ impl<const W: usize> Cell<W> {
             false => g * g,
         };
         self.g.iter().map(square).sum::<f64>() / (self.h + l2)
+    }
+}
+
+/// Columns whose histograms are built in one pass over the rows.
+const GROUP: usize = 4;
+
+/// A column during a scan: where it reads, and the histograms of the scanned leaf and, if it is
+/// wanted, of its sibling.
+struct Scanned<'h, const W: usize> {
+    col: usize,
+    slot: Slot,
+    own: &'h mut [Cell<W>],
+    sibling: Option<&'h mut [Cell<W>]>,
+}
+
+/// Thresholds whose gains are computed together.
+const BATCH: usize = 8;
+
+/// The rows left of each threshold in a batch.
+struct Lefts<const W: usize> {
+    cell: [Cell<W>; BATCH],
+    threshold: [u8; BATCH],
+    len: usize,
+}
+
+impl<const W: usize> Lefts<W> {
+    fn new() -> Self {
+        Self {
+            cell: [Cell::ZERO; BATCH],
+            threshold: [0; BATCH],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, threshold: u8, left: &Cell<W>) {
+        (self.cell[self.len], self.threshold[self.len]) = (*left, threshold);
+        self.len += 1;
     }
 }
 
@@ -845,40 +913,55 @@ impl<const W: usize> Grower<'_, W> {
             .as_ref()
             .map_or((rows, &cells), |(r, c)| (&r[..], c));
 
-        let siblings: Vec<Option<&mut [Cell<W>]>> = match parent {
-            Some(p) => self.by_column(p).into_iter().map(Some).collect(),
-            None => self.cols.iter().map(|_| None).collect(),
-        };
-        let min_len = (16384 / (rows.len() + 512)).max(1);
-        self.by_column(hist)
+        let mut siblings = parent.map(|p| self.by_column(p).into_iter());
+        let mut columns: Vec<_> = (self.cols.iter().zip(self.by_column(hist)).enumerate())
+            .map(|(c, (&col, own))| Scanned {
+                col: c,
+                slot: self.table.slot(col),
+                own,
+                sibling: siblings.as_mut().and_then(Iterator::next),
+            })
+            .collect();
+        let groups: Vec<_> = columns
+            .chunk_by_mut(|a, b| a.slot.anchor == b.slot.anchor)
+            .flat_map(|same| same.chunks_mut(GROUP))
+            .collect();
+        let min_len = (16384 / GROUP / (rows.len() + 512)).max(1);
+        groups
             .into_par_iter()
-            .zip(siblings)
-            .enumerate()
             .with_min_len(min_len)
-            .map(|(c, (own, sibling))| {
-                let col = self.cols[c];
-                let (rows, cells) = if col.per_window() {
+            .map(|group| {
+                let (rows, cells) = if self.cols[group[0].col].per_window() {
                     (window_rows, window_cells)
                 } else {
                     (rows, &cells)
                 };
-                own.fill(Cell::ZERO);
-                self.table.visit(self.table.slot(col), rows, |k, bin| {
-                    own[bin as usize].add(&cells[k])
-                });
-                let best = |draw: &Option<Draw>, cells: &[Cell<W>]| {
-                    let draw = draw.as_ref()?;
-                    self.best_threshold(c, cells, draw)
-                };
-                let first = best(&draws[0], own);
-                let second = sibling.and_then(|sibling| {
-                    sibling
-                        .iter_mut()
-                        .zip(&*own)
-                        .for_each(|(p, s)| *p = p.minus(s));
-                    best(&draws[1], sibling)
-                });
-                [first, second]
+                group.iter_mut().for_each(|c| c.own.fill(Cell::ZERO));
+                match <&mut [_; GROUP]>::try_from(&mut *group) {
+                    Ok(group) => self.table.fill(group, rows, cells),
+                    Err(_) => group.iter_mut().for_each(|c| {
+                        self.table.fill(std::array::from_mut(c), rows, cells);
+                    }),
+                }
+                let mut found = [None; 2];
+                for Scanned {
+                    col, own, sibling, ..
+                } in group
+                {
+                    let best = |draw: &Option<Draw>, cells: &[Cell<W>]| {
+                        let draw = draw.as_ref()?;
+                        self.best_threshold(*col, cells, draw)
+                    };
+                    found[0] = better(found[0], best(&draws[0], own));
+                    if let Some(sibling) = sibling {
+                        sibling
+                            .iter_mut()
+                            .zip(&**own)
+                            .for_each(|(p, s)| *p = p.minus(s));
+                        found[1] = better(found[1], best(&draws[1], sibling));
+                    }
+                }
+                found
             })
             .reduce(
                 || [None; 2],
@@ -948,6 +1031,15 @@ impl<const W: usize> Grower<'_, W> {
         }
     }
 
+    /// The gain of splitting into `left` and `right`, or NaN if they are too small.
+    #[inline(always)]
+    fn gain_of(&self, left: &Cell<W>, right: &Cell<W>, parent: f64) -> f64 {
+        match self.allowed(left, right) {
+            true => self.score(left) + self.score(right) - parent,
+            false => f64::NAN,
+        }
+    }
+
     fn best_threshold(&self, col: usize, cells: &[Cell<W>], draw: &Draw) -> Option<Split> {
         if draw.allowed.get(col) == Some(&false) {
             return None;
@@ -957,12 +1049,9 @@ impl<const W: usize> Grower<'_, W> {
         let missing = cells[0];
         let present = cells[1..].iter().fold(Cell::ZERO, |a, c| a.plus(c));
         let parent = self.score(&present.plus(&missing));
+
         let mut best: Option<Split> = None;
-        let mut consider = |left: Cell<W>, right: Cell<W>, threshold: usize, missing_left: bool| {
-            if !self.allowed(&left, &right) {
-                return;
-            }
-            let gain = self.score(&left) + self.score(&right) - parent;
+        let mut consider = |gain: f64, threshold: u8, missing_left: bool| {
             if gain <= self.params.min_split_gain || gain.is_nan() {
                 return;
             }
@@ -972,11 +1061,43 @@ impl<const W: usize> Grower<'_, W> {
                     gain,
                     key,
                     col,
-                    threshold: threshold as u8,
+                    threshold,
                     missing_left,
                 });
             }
         };
+        // The gains of a whole batch before any of them is compared, so that the divisions do not
+        // wait for the unpredictable comparisons.
+        let mut weigh = |lefts: &Lefts<W>| {
+            let mut gains = [[f64::NAN; 2]; BATCH];
+            for (i, gains) in gains[..lefts.len].iter_mut().enumerate() {
+                let left = lefts.cell[i];
+                let right = present.minus(&left);
+                *gains = match missing.n > 0.0 {
+                    true => [
+                        self.gain_of(&left.plus(&missing), &right, parent),
+                        self.gain_of(&left, &right.plus(&missing), parent),
+                    ],
+                    false => [self.gain_of(&left, &right, parent), f64::NAN],
+                };
+            }
+            for (i, &[first, second]) in gains[..lefts.len].iter().enumerate() {
+                let threshold = lefts.threshold[i];
+                if missing.n > 0.0 {
+                    consider(first, threshold, true);
+                    consider(second, threshold, false);
+                } else {
+                    // Nothing missing here in training: send later gaps to the larger side.
+                    consider(
+                        first,
+                        threshold,
+                        lefts.cell[i].n >= present.n - lefts.cell[i].n,
+                    );
+                }
+            }
+        };
+
+        let mut lefts = Lefts::new();
         let mut left = Cell::ZERO;
         for (b, cell) in cells.iter().enumerate().skip(1) {
             if cell.n == 0.0 {
@@ -989,18 +1110,15 @@ impl<const W: usize> Grower<'_, W> {
             if present.n - left.n + missing.n < min_n {
                 break;
             }
-            let right = present.minus(&left);
-            if self.against(col, &left, &right) {
-                continue;
-            }
-            if missing.n > 0.0 {
-                consider(left.plus(&missing), right, b, true);
-                consider(left, right.plus(&missing), b, false);
-            } else {
-                // Nothing missing here in training: send later gaps to the larger side.
-                consider(left, right, b, left.n >= right.n);
+            if !self.against(col, &left, &present.minus(&left)) {
+                lefts.push(b as u8, &left);
+                if lefts.len == BATCH {
+                    weigh(&lefts);
+                    lefts.len = 0;
+                }
             }
         }
+        weigh(&lefts);
         best.map(|b| Split {
             threshold: middle_of_gap(cells, b.threshold),
             ..b
@@ -1075,16 +1193,15 @@ impl<const W: usize> Grower<'_, W> {
         let mut rng = Rng::new(draw.seed.wrapping_add(col as u64 + 1));
         let mut best: Option<Split> = None;
         let mut seen = 0.0;
+        let missing = all[0].n > 0.0;
         for (b, cell) in all.iter().enumerate().skip(1) {
             if cell.n == 0.0 {
                 continue;
             }
             seen += cell.n;
-            let sides = match all[0].n > 0.0 {
-                true => vec![true, false],
-                false => vec![2.0 * seen >= total],
-            };
-            for missing_left in sides {
+            let larger = [2.0 * seen >= total];
+            let sides: &[bool] = if missing { &[true, false] } else { &larger };
+            for &missing_left in sides {
                 let gain = gains[b][usize::from(missing_left)];
                 if gain <= self.params.min_split_gain || gain.is_nan() {
                     continue;

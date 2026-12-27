@@ -70,6 +70,8 @@ def rolling_origin_splits(
     Training windows whose targets overlap the test block are left out. ``stride`` is the number
     of time steps between consecutive windows.
     """
+    if min(n_splits, test_size) < 1:
+        raise ValueError("n_splits and test_size must be positive")
     gap = purge_gap(horizon, stride)
     if n_samples - n_splits * test_size - gap < 1:
         raise ValueError("not enough samples for the requested splits")

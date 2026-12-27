@@ -1,5 +1,8 @@
 use crate::params::{ClassLoss, Objective};
 
+/// Steps towards the best constant for the Huber loss; a few suffice from the median.
+const HUBER_STEPS: usize = 50;
+
 /// Logarithm of the sum of the exponentials.
 fn normaliser(scores: &[f32]) -> f32 {
     let top = scores.iter().copied().fold(f32::MIN, f32::max);
@@ -243,6 +246,27 @@ impl Objective {
                 / total,
             total,
         )
+    }
+
+    /// The constant with the least loss for `(target, weight)` pairs, with the total weight.
+    /// `best_constant` finds it at once, except that for Huber it only takes one step from zero.
+    pub(crate) fn center(&self, d: usize, res: &mut [(f32, f32)]) -> (f64, f64) {
+        let Objective::Huber(delta) = *self else {
+            return self.best_constant(d, res);
+        };
+        let (mut center, total) = Objective::L1.best_constant(0, res);
+        if total <= 0.0 {
+            return (0.0, 0.0);
+        }
+        for _ in 0..HUBER_STEPS {
+            let clip = |v: f32| (v as f64 - center).clamp(-delta as f64, delta as f64);
+            let pull: f64 = res.iter().map(|&(v, w)| clip(v) * w as f64).sum();
+            center += pull / total;
+            if pull.abs() <= 1e-6 * delta as f64 * total {
+                break;
+            }
+        }
+        (center, total)
     }
 }
 

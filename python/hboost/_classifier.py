@@ -8,7 +8,7 @@ from typing import Any
 
 import numpy as np
 
-from ._model import HBoost
+from ._model import HBoost, _keeps_state_on_error
 
 _LOSSES = ("log_loss", "focal", "opposite_penalty", "wrong_side")
 _DIRECTED = _LOSSES[2:]  # Between -1, 0 and 1.
@@ -80,6 +80,7 @@ class HBoostClassifier(HBoost):
         own = {n: p.default for n, p in signature.items() if p.kind is p.KEYWORD_ONLY}
         return own | {n: v for n, v in HBoost._defaults().items() if n not in _NUMBERS}
 
+    @_keeps_state_on_error
     def fit(self, X, y, *, eval_set=None, **kwargs) -> HBoostClassifier:
         """Train on windows in time order. The arguments are those of ``HBoost.fit``, with labels in
         ``y`` and in ``eval_set``. ``init_score`` has a last axis for ``classes_`` and holds scores whose

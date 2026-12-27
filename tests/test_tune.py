@@ -369,3 +369,14 @@ def test_verbose_prints_every_trial(capsys):
     tune(small(), X, y, method="grid", space=LEAVES, cv=2, verbose=True)
     lines = capsys.readouterr().out.splitlines()
     assert len(lines) == 2 and "max_leaves" in lines[1]
+
+
+def test_metrics_skip_the_same_targets_as_training():
+    X, y, _ = windows()
+    y = y.astype(np.float32)
+    y[::7, 0] = -999.9  # Not the same number in float32 as in float64.
+    data = X, y
+    result = tune(small(missing=-999.9), *data, method="random", n_trials=1, scoring="mae", cv=FOLD)
+    gaps = np.where(y == np.float32(-999.9), np.nan, y)
+    want = tune(small(), X, gaps, method="random", n_trials=1, scoring="mae", cv=FOLD)
+    assert result.best_score_ == want.best_score_

@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+Training, data preparation and prediction are faster. Apart from the fixes below, models and forecasts are the same as before, bit for bit.
+
+Fixes that change results:
+
+- `objective="huber"` starts where the Huber loss is least. It used to start within `huber_delta` of zero, so targets far from zero were hardly fitted or not at all.
+- A round without splits is kept as long as its constants lower the training loss, which matters with `init_score`. It used to end training and was thrown away.
+- Monotone constraints also hold together with `nonnegative_gaps`. Models saved with both forecast differently from now on and should be trained again.
+- Metrics in `tune` skip the same `missing` targets as training does.
+
+Other fixes:
+
+- `Thief`, `Ensembler` and the classifiers stay as they were when a refit fails.
+- `rolling_origin_splits` refuses a number or size of splits below one.
+
 ## 0.1.0
 
 First release.

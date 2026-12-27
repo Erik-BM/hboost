@@ -45,10 +45,12 @@ def score(
     if labels:
         known = ~model._absent(y)
     else:
-        y = np.asarray(y, float)
-        known = np.isfinite(y)
+        with np.errstate(over="ignore"):  # What counts as missing is decided as in training.
+            stored = np.asarray(y, np.float32)
+        known = np.isfinite(stored)
         if model.missing is not None:
-            known &= y != model.missing
+            known &= stored != np.float32(model.missing)
+        y = np.asarray(y, float)
     w = np.ones(y.shape) if weight is None else np.asarray(weight, float)
     w = np.broadcast_to(w.reshape(w.shape + (1,) * (y.ndim - w.ndim)), y.shape)[known]
     y = y[known]
