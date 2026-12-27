@@ -53,8 +53,11 @@ pub(crate) struct Table {
     forecasts: Option<Forecasts>,
     /// The values behind the past and future `bins`, position by position; empty without linear
     /// leaves or extrapolation.
-    pub raw: Vec<f32>,
+    raw: Vec<f32>,
 }
+
+/// One channel's bins and, if kept, its values.
+pub(crate) type Binned = (Vec<u8>, Vec<f32>);
 
 /// Where a table keeps binned forecasts: one block per output, in which each window's steps are
 /// padded with missing values so that neighbours beyond the horizon can be read safely.
@@ -97,13 +100,19 @@ pub(crate) struct Layout<'a> {
 }
 
 impl Table {
-    /// `past` and `future` hold one bin per buffer row for each channel in use.
-    pub fn new(l: Layout, past: Vec<Option<Vec<u8>>>, future: Vec<Option<Vec<u8>>>) -> Self {
-        let mut bins: Vec<u8> = vec![];
-        let mut append = |channels: Vec<Option<Vec<u8>>>| -> Vec<Option<usize>> {
-            let mut one = |c: Vec<u8>| {
-                bins.extend_from_slice(&c);
-                bins.len() - c.len()
+    /// `past` and `future` hold for each channel in use one bin per buffer row, and the values
+    /// behind the bins if lines are to read them.
+    pub fn new(l: Layout, past: Vec<Option<Binned>>, future: Vec<Option<Binned>>) -> Self {
+        let size =
+            |part: fn(&Binned) -> usize| past.iter().chain(&future).flatten().map(part).sum();
+        let (n_bins, n_raw) = (size(|c| c.0.len()), size(|c| c.1.len()));
+        let mut bins: Vec<u8> = Vec::with_capacity(n_bins + l.horizon);
+        let mut raw = Vec::with_capacity(n_raw);
+        let mut append = |channels: Vec<Option<Binned>>| -> Vec<Option<usize>> {
+            let mut one = |(b, v): Binned| {
+                bins.extend_from_slice(&b);
+                raw.extend_from_slice(&v);
+                bins.len() - b.len()
             };
             channels.into_iter().map(|c| c.map(&mut one)).collect()
         };
@@ -146,7 +155,7 @@ impl Table {
         });
         Self {
             forecasts,
-            raw: vec![],
+            raw,
             bins,
             past,
             future,

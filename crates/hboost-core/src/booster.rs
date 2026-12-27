@@ -124,15 +124,17 @@ impl BinnedChannel {
         }
     }
 
-    /// `x` must have a stride that keeps phases apart, see `aligned`.
-    fn apply(&self, x: &Windows) -> Vec<u8> {
-        let phase = |row: usize| row % x.stride % self.binners.len();
+    /// The channel's values and their bins. `x` must have a stride that keeps phases apart, see
+    /// `aligned`.
+    fn apply(&self, x: &Windows) -> (Vec<u8>, Vec<f32>) {
         let values = self.channel.compute(x);
-        values
-            .into_iter()
-            .enumerate()
-            .map(|(i, v)| self.binners[phase(i)].bin(v))
-            .collect()
+        // Rows cycle through the phases from the start of every stride.
+        let bins = values
+            .chunks(x.stride)
+            .flat_map(|row| row.iter().zip(self.binners.iter().cycle()))
+            .map(|(&v, binner)| binner.bin(v))
+            .collect();
+        (bins, values)
     }
 
     /// Bin count of the column that reads window offset `offset`.
@@ -617,11 +619,18 @@ impl Model {
         let x = &*aligned(x, &self.past);
         let future = future.map(|f| aligned(f, &self.future));
         let future = future.as_deref();
+        // Lines read the values behind the bins.
+        let lines = self.params.extrapolate || self.params.linear_leaves;
         let apply = |channels: &[BinnedChannel], w: &Windows, used: Option<&[bool]>| {
             channels
                 .par_iter()
                 .enumerate()
-                .map(|(c, b)| used.is_none_or(|u| u[c]).then(|| b.apply(w)))
+                .map(|(c, b)| {
+                    used.is_none_or(|u| u[c]).then(|| {
+                        let (bins, values) = b.apply(w);
+                        (bins, if lines { values } else { vec![] })
+                    })
+                })
                 .collect()
         };
         let layout = Layout {
@@ -633,30 +642,13 @@ impl Model {
             neighbors: self.params.neighbors,
             outputs: self.row_outputs(),
         };
-        let mut table = Table::new(
+        Table::new(
             layout,
             apply(&self.past, x, only.map(|o| &o.past[..])),
             future.map_or(vec![], |f| {
                 apply(&self.future, f, only.map(|o| &o.future[..]))
             }),
-        );
-        if self.params.extrapolate || self.params.linear_leaves {
-            let values = |channels: &[BinnedChannel], w: &Windows, used: Option<&[bool]>| {
-                let used = channels
-                    .iter()
-                    .enumerate()
-                    .filter(|(c, _)| used.is_none_or(|u| u[*c]));
-                used.flat_map(|(_, b)| b.channel.compute(w))
-                    .collect::<Vec<f32>>()
-            };
-            table.raw = values(&self.past, x, only.map(|o| &o.past[..]));
-            if let Some(f) = future {
-                table
-                    .raw
-                    .extend(values(&self.future, f, only.map(|o| &o.future[..])));
-            }
-        }
-        table
+        )
     }
 
     /// The line of a leaf in `input`, given the values of its rows, before a slope is fitted. In
