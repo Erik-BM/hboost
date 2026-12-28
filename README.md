@@ -27,18 +27,15 @@ forecast = model.predict(w.X[-30:], X_future=w.X_future[-30:])   # (30, 24, 1)
 ## Install
 
 <!-- --8<-- [start:install] -->
-Needs Python 3.10 or newer, and the [GitHub CLI](https://cli.github.com) signed in to an account that can see this
-private repository.
+Needs Python 3.10 or newer.
 
 ```bash
-gh release download --repo Erik-BM/hboost --dir hboost-dist
-pip install numpy
-pip install --no-index --find-links hboost-dist hboost
+pip install hboost
 ```
 
-`--no-index` keeps pip from looking for `hboost` on PyPI, where it is not published. For a nightly build of `main`,
-name its release, as in `gh release download nightly-20270131`. To build from source, install a Rust toolchain and run
-`pip install .` in a clone of the repository.
+`pip install "hboost[tune]"` adds scikit-learn and Optuna, which `tune` needs. Nightly builds of `main` are among the
+[releases on GitHub](https://github.com/Erik-BM/hboost/releases). To build from source, install a Rust toolchain and
+run `pip install .` in a clone of the repository.
 <!-- --8<-- [end:install] -->
 
 ## How it uses the time axis
@@ -74,23 +71,23 @@ name its release, as in `gh release download nightly-20270131`. To build from so
 
 ## Guide
 
-Every topic has a page in [`docs/`](docs/) with the details, and a script in [`examples/`](examples/) that runs as it
-is, on made-up data:
+Every topic has a page in [`docs/`](https://github.com/Erik-BM/hboost/tree/main/docs/) with the details, and a script in
+[`examples/`](https://github.com/Erik-BM/hboost/tree/main/examples/) that runs as it is, on made-up data:
 
 | Topic | Documentation | Example |
 |---|---|---|
-| A first forecast, importances, saving and loading | this page | [quickstart.py](examples/quickstart.py) |
-| Strategies and dependence between steps | [Strategies](docs/strategies.md) | [strategies.py](examples/strategies.py) |
-| Linear leaves, extrapolation, monotonic constraints, shape and randomness of trees | [Leaves and constraints](docs/leaves.md) | [constraints.py](examples/constraints.py) |
-| Missing values and weights | [Preparing the data](docs/data.md#missing-values) | [missing_and_weights.py](examples/missing_and_weights.py) |
-| Several targets, of different size or in order | [Preparing the data](docs/data.md#targets-of-different-size) | [several_targets.py](examples/several_targets.py) |
-| Transforming the target, normalising windows | [Preparing the data](docs/data.md#transforming-the-target) | [transform_and_normalize.py](examples/transform_and_normalize.py) |
-| Categorical inputs | [Preparing the data](docs/data.md#categorical-inputs) | [categorical.py](examples/categorical.py) |
-| Where training starts: `boost_from` and `init_score` | [Preparing the data](docs/data.md#choosing-where-training-starts) | [starting_point.py](examples/starting_point.py) |
-| Quantiles | [Also supported](#also-supported) | [quantiles.py](examples/quantiles.py) |
-| `Thief` and `Ensembler` | [Combined models](docs/combined.md) | [combined_models.py](examples/combined_models.py) |
-| `HBoostClassifier` and `HBoostExceedance` | [Forecasting classes](docs/classes.md) | [classes.py](examples/classes.py) |
-| Training for a given time, tuning the parameters | [Training time and tuning](docs/tuning.md) | [tuning.py](examples/tuning.py) |
+| A first forecast, importances, saving and loading | this page | [quickstart.py](https://github.com/Erik-BM/hboost/blob/main/examples/quickstart.py) |
+| Strategies and dependence between steps | [Strategies](https://github.com/Erik-BM/hboost/blob/main/docs/strategies.md) | [strategies.py](https://github.com/Erik-BM/hboost/blob/main/examples/strategies.py) |
+| Linear leaves, extrapolation, monotonic constraints, shape and randomness of trees | [Leaves and constraints](https://github.com/Erik-BM/hboost/blob/main/docs/leaves.md) | [constraints.py](https://github.com/Erik-BM/hboost/blob/main/examples/constraints.py) |
+| Missing values and weights | [Preparing the data](https://github.com/Erik-BM/hboost/blob/main/docs/data.md#missing-values) | [missing_and_weights.py](https://github.com/Erik-BM/hboost/blob/main/examples/missing_and_weights.py) |
+| Several targets, of different size or in order | [Preparing the data](https://github.com/Erik-BM/hboost/blob/main/docs/data.md#targets-of-different-size) | [several_targets.py](https://github.com/Erik-BM/hboost/blob/main/examples/several_targets.py) |
+| Transforming the target, normalising windows | [Preparing the data](https://github.com/Erik-BM/hboost/blob/main/docs/data.md#transforming-the-target) | [transform_and_normalize.py](https://github.com/Erik-BM/hboost/blob/main/examples/transform_and_normalize.py) |
+| Categorical inputs | [Preparing the data](https://github.com/Erik-BM/hboost/blob/main/docs/data.md#categorical-inputs) | [categorical.py](https://github.com/Erik-BM/hboost/blob/main/examples/categorical.py) |
+| Where training starts: `boost_from` and `init_score` | [Preparing the data](https://github.com/Erik-BM/hboost/blob/main/docs/data.md#choosing-where-training-starts) | [starting_point.py](https://github.com/Erik-BM/hboost/blob/main/examples/starting_point.py) |
+| Quantiles | [Also supported](#also-supported) | [quantiles.py](https://github.com/Erik-BM/hboost/blob/main/examples/quantiles.py) |
+| `Thief` and `Ensembler` | [Combined models](https://github.com/Erik-BM/hboost/blob/main/docs/combined.md) | [combined_models.py](https://github.com/Erik-BM/hboost/blob/main/examples/combined_models.py) |
+| `HBoostClassifier` and `HBoostExceedance` | [Forecasting classes](https://github.com/Erik-BM/hboost/blob/main/docs/classes.md) | [classes.py](https://github.com/Erik-BM/hboost/blob/main/examples/classes.py) |
+| Training for a given time, tuning the parameters | [Training time and tuning](https://github.com/Erik-BM/hboost/blob/main/docs/tuning.md) | [tuning.py](https://github.com/Erik-BM/hboost/blob/main/examples/tuning.py) |
 
 ```bash
 python examples/quickstart.py
@@ -137,8 +134,8 @@ then refitted once. Numbers are the error relative to the naive forecast, averag
 <!-- --8<-- [end:benchmark] -->
 
 With constant leaves hBoost is on par with the established libraries. With linear leaves, the default, and the L1
-loss it is ahead of them, and a single model trains fastest in every setup. [docs/benchmark.md](docs/benchmark.md) has
-the intervals, the speed, price spikes and lows, the other hBoost settings, and the scripts that reproduce the runs.
+loss it is ahead of them, and a single model trains fastest in every setup.
+[docs/benchmark.md](https://github.com/Erik-BM/hboost/blob/main/docs/benchmark.md) has the intervals, the speed, price spikes and lows, the other hBoost settings, and the scripts that reproduce the runs.
 
 ## Development
 
@@ -155,7 +152,8 @@ the `--8<--` comments, the examples page from `examples/`, and the API reference
 every script in `examples/`.
 
 To release, set the version in `Cargo.toml`, describe the changes in `CHANGELOG.md` and push a tag such as `v0.1.0`.
-That makes a GitHub release. The Nightly workflow makes a prerelease of `main` after every day with new commits.
+That uploads the package to PyPI and makes a GitHub release. The Nightly workflow makes a prerelease of `main` after
+every day with new commits.
 
 ## License
 

@@ -1,4 +1,5 @@
-# A tag such as v0.1.0 makes a GitHub release. Running the workflow by hand only builds and tests the package.
+# A tag such as v0.1.0 uploads to PyPI and makes a GitHub release.
+# Running the workflow by hand only builds and tests the package.
 name: Release
 
 on:
@@ -24,8 +25,23 @@ jobs:
     needs: version
     uses: ./.github/workflows/build.yml
 
-  publish:
+  pypi:
     needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write  # PyPI trusts this workflow, so there is no token to store.
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+      - uses: pypa/gh-action-pypi-publish@release/v1
+
+  github:
+    needs: pypi
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     permissions:
