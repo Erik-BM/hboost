@@ -55,39 +55,41 @@ def gpu() -> str | None:
         return None
 
 
-parser = argparse.ArgumentParser()
-parser.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
-parser.add_argument("--strategy", choices=["trajectory", "step", "causal"], default="trajectory")
-parser.add_argument("--objective", choices=["l2", "l1"], default="l2")
-parser.add_argument("--windows", type=int, default=100_000)
-parser.add_argument("--rounds", type=int, default=50)
-args = parser.parse_args()
-if args.rounds < 2:
-    parser.error("--rounds must be at least 2")
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
+    parser.add_argument("--strategy", choices=["trajectory", "step", "causal"], default="trajectory")
+    parser.add_argument("--objective", choices=["l2", "l1"], default="l2")
+    parser.add_argument("--windows", type=int, default=100_000)
+    parser.add_argument("--rounds", type=int, default=50)
+    args = parser.parse_args()
+    if args.rounds < 2:
+        parser.error("--rounds must be at least 2")
 
-params = {"strategy": args.strategy, "objective": args.objective, "n_estimators": args.rounds}
-if args.strategy != "trajectory":
-    params["seasonal_lags"] = [24, 168]
-if args.device != "cpu":
-    if "device" not in HBoost().get_params():
-        parser.error("this version of hboost only trains on the CPU")
-    params["device"] = args.device
+    params = {"device": args.device, "strategy": args.strategy, "objective": args.objective}
+    params["n_estimators"] = args.rounds
+    if args.strategy == "step":
+        params["seasonal_lags"] = [24, 168]
 
-past, known = series(args.windows)
-w = make_windows(past, LOOKBACK, HORIZON, targets=[0], future=known)
-ends: list[float] = []
-model = HBoost(**params)
-start = time.perf_counter()
-model.fit(w.X, w.y, X_future=w.X_future, callback=lambda *_: ends.append(time.perf_counter()))
-fit_s = time.perf_counter() - start
+    past, known = series(args.windows)
+    w = make_windows(past, LOOKBACK, HORIZON, targets=[0], future=known)
+    ends: list[float] = []
+    model = HBoost(**params)
+    start = time.perf_counter()
+    model.fit(w.X, w.y, X_future=w.X_future, callback=lambda *_: ends.append(time.perf_counter()))
+    fit_s = time.perf_counter() - start
 
-result = {
-    **vars(args),
-    "rounds_s": round(ends[-1] - ends[0], 3),
-    "fit_s": round(fit_s, 3),
-    "train_loss": model.evals_result_["train"][-1],
-    "cpu": cpu(),
-    "threads": int(os.environ.get("RAYON_NUM_THREADS") or os.cpu_count()),
-    "gpu": gpu(),
-}
-print(json.dumps(result))
+    result = {
+        **vars(args),
+        "rounds_s": round(ends[-1] - ends[0], 3),
+        "fit_s": round(fit_s, 3),
+        "train_loss": model.evals_result_["train"][-1],
+        "cpu": cpu(),
+        "threads": int(os.environ.get("RAYON_NUM_THREADS") or os.cpu_count()),
+        "gpu": gpu(),
+    }
+    print(json.dumps(result))
+
+
+if __name__ == "__main__":
+    main()
