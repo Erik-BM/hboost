@@ -50,16 +50,11 @@ jobs:
     with:
       version: ${{ needs.version.outputs.version }}
 
+  # Not the wheel for Apple silicon: GitHub often has no runner for it. The Release workflow tests it when asked to.
   macos:
-    name: test wheel ${{ matrix.name }}
+    name: test wheel macos-x86_64
     needs: build
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - {name: macos-x86_64, os: macos-15-intel}
-          - {name: macos-aarch64, os: macos-latest}
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -67,7 +62,7 @@ jobs:
           python-version: "3.13"
       - uses: actions/download-artifact@v8
         with:
-          name: dist-${{ matrix.name }}
+          name: dist-macos-x86_64
           path: dist
       - run: pip install dist/*.whl pytest
       - run: pytest -m "not timing"

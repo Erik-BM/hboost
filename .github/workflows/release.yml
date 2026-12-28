@@ -6,6 +6,10 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      apple_silicon:
+        description: Also test the wheel for Apple silicon. GitHub often has no runner for it.
+        type: boolean
 
 permissions:
   contents: read
@@ -28,13 +32,13 @@ jobs:
   macos:
     name: test wheel ${{ matrix.name }}
     needs: build
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.name == 'macos-aarch64' && 'macos-latest' || 'macos-15-intel' }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - {name: macos-x86_64, os: macos-15-intel}
-          - {name: macos-aarch64, os: macos-latest}
+        # In December 2026 more than half of the jobs for Apple silicon got no runner, so only a run by hand asks for
+        # one. GitHub expects to have enough again in February 2027: https://github.com/orgs/community/discussions/211885
+        name: ${{ fromJSON(inputs.apple_silicon && '["macos-x86_64", "macos-aarch64"]' || '["macos-x86_64"]') }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -56,6 +60,8 @@ jobs:
     steps:
       - if: needs.macos.result != 'success'
         run: echo "::warning::Not every wheel for macOS was tested, as too few runners were free."
+      - if: ${{ !inputs.apple_silicon }}
+        run: echo "::notice::The wheel for Apple silicon was not tested. A run by hand can ask for that."
 
   pypi:
     needs: ready
