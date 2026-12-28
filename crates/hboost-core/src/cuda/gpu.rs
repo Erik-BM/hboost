@@ -11,20 +11,20 @@ use std::sync::Arc;
 const PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/histogram.ptx"));
 
 /// Threads of a block.
-const THREADS: u32 = 256;
+pub(super) const THREADS: u32 = 256;
 
 /// Windows of a block. More would overflow the 32-bit sums.
-const CHUNK: usize = 8192;
+pub(super) const CHUNK: usize = 8192;
 
 /// Values that one thread of the CPU prepares at a time.
 const PIECE: usize = 16_384;
 
 /// Where a column reads its bins, as the kernel gets it.
 #[repr(C)]
-#[derive(Clone, Copy, PartialEq)]
-struct DeviceSlot {
-    first: u64,
-    stride: u64,
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(super) struct DeviceSlot {
+    pub first: u64,
+    pub stride: u64,
 }
 
 unsafe impl DeviceRepr for DeviceSlot {}
@@ -91,7 +91,7 @@ impl Filled<'_> {
     }
 }
 
-fn failed(e: DriverError) -> String {
+pub(super) fn failed(e: DriverError) -> String {
     format!("the GPU failed: {e}")
 }
 
@@ -109,7 +109,7 @@ unsafe fn readable(
 
 /// A power of two that brings numbers up to `max` close to `limit`, but not beyond. Whole numbers
 /// up to `limit` stay whole.
-fn scale(max: f64, limit: f64) -> f64 {
+pub(super) fn scale(max: f64, limit: f64) -> f64 {
     if max == 0.0 {
         return 1.0;
     }
@@ -124,6 +124,24 @@ fn to_integer(v: f64) -> u32 {
     // At this size, the last bit of a number stands for one.
     const SHIFT: f64 = (3_u64 << 51) as f64;
     (v + SHIFT).to_bits() as u32
+}
+
+/// The first GPU, if it is new enough.
+pub(super) fn connect() -> Result<Arc<CudaContext>, String> {
+    // cudarc panics without a driver.
+    // SAFETY: loading the library of the driver has no preconditions.
+    if !unsafe { sys::is_culib_present() } {
+        return Err("found no NVIDIA driver".into());
+    }
+    let context = CudaContext::new(0).map_err(|e| format!("found no NVIDIA GPU: {e}"))?;
+    let (major, minor) = context.compute_capability().map_err(failed)?;
+    if (major, minor) < (7, 5) {
+        let name = context.name().map_err(failed)?;
+        return Err(format!(
+            "{name} is too old: it needs compute capability 7.5, and has {major}.{minor}"
+        ));
+    }
+    Ok(context)
 }
 
 /// The largest absolute value, or None if any is not finite.
@@ -166,19 +184,7 @@ impl Gpu {
         max_bins: usize,
         tuning: Tuning,
     ) -> Result<Self, String> {
-        // cudarc panics without a driver.
-        // SAFETY: loading the library of the driver has no preconditions.
-        if !unsafe { sys::is_culib_present() } {
-            return Err("found no NVIDIA driver".into());
-        }
-        let context = CudaContext::new(0).map_err(|e| format!("found no NVIDIA GPU: {e}"))?;
-        let (major, minor) = context.compute_capability().map_err(failed)?;
-        if (major, minor) < (7, 5) {
-            let name = context.name().map_err(failed)?;
-            return Err(format!(
-                "{name} is too old: it needs compute capability 7.5, and has {major}.{minor}"
-            ));
-        }
+        let context = connect()?;
         Self::on(&context, table, width, max_bins, tuning).map_err(failed)
     }
 

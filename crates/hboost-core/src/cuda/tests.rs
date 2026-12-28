@@ -279,7 +279,9 @@ struct Series {
     x: Windows,
     future: Windows,
     y: Vec<f32>,
+    weight: Option<Vec<f32>>,
     horizon: usize,
+    n_targets: usize,
 }
 
 impl Series {
@@ -307,8 +309,31 @@ impl Series {
             x: Windows::new(past.collect(), 2, n, length, 1).unwrap(),
             future: Windows::new(known.collect(), 1, n, horizon, 1).unwrap(),
             y: y.collect(),
+            weight: None,
             horizon,
+            n_targets: 1,
         }
+    }
+
+    /// The same with every step split into two targets, some of them missing, and with weights, of
+    /// which some are zero.
+    fn uneven(mut self) -> Self {
+        let mut rng = Rng::new(8);
+        self.horizon /= 2;
+        self.n_targets = 2;
+        let known = self.future.values.clone();
+        let (n, stride) = (self.x.n_samples, 1);
+        let known = known[..(n - 1) * stride + self.horizon].to_vec();
+        self.future = Windows::new(known, 1, n, self.horizon, stride).unwrap();
+        let weight = |_| match rng.below(10) {
+            0 => 0.0,
+            _ => rng.unit() as f32,
+        };
+        self.weight = Some((0..self.y.len()).map(weight).collect());
+        for y in self.y.iter_mut().step_by(7) {
+            *y = f32::NAN;
+        }
+        self
     }
 
     fn train(&self, params: &Params, gpu: Option<Tuning>) -> Result<(Model, f64), Failure> {
@@ -316,10 +341,10 @@ impl Series {
             x: &self.x,
             future: Some(&self.future),
             y: &self.y,
-            weight: None,
+            weight: self.weight.as_deref(),
             init: None,
             horizon: self.horizon,
-            n_targets: 1,
+            n_targets: self.n_targets,
         };
         let mut loss = f64::NAN;
         let model = fit_with(
@@ -415,6 +440,116 @@ fn the_loss_is_close_to_that_of_the_cpu() {
             "{name}"
         );
         assert!((gpu / cpu - 1.0).abs() < 1e-3, "{name}: {gpu} and {cpu}");
+    }
+}
+
+/// Parameters with which the GPU does whole rounds.
+fn whole() -> Vec<(&'static str, Params)> {
+    let base = Params {
+        n_estimators: 15,
+        learning_rate: 0.2,
+        target_features: vec![0],
+        ..Params::default()
+    };
+    let with = |change: fn(&mut Params)| {
+        let mut params = base.clone();
+        change(&mut params);
+        params
+    };
+    vec![
+        ("plain", base.clone()),
+        ("causal", with(|p| p.strategy = Strategy::Causal)),
+        (
+            "causal, huber",
+            with(|p| (p.strategy, p.objective) = (Strategy::Causal, Objective::Huber(0.5))),
+        ),
+        (
+            "huber, penalties",
+            with(|p| {
+                p.objective = Objective::Huber(0.5);
+                (p.lambda_l1, p.lambda_l2, p.min_leaf_weight) = (3.0, 5.0, 10.0);
+            }),
+        ),
+        ("constant leaves", with(|p| p.linear_leaves = false)),
+        (
+            "lines at the ends, monotone",
+            with(|p| {
+                (p.linear_leaves, p.extrapolate) = (false, true);
+                (p.monotone, p.monotone_future) = (vec![1, 0], vec![-1]);
+            }),
+        ),
+        (
+            "lines beyond the ends, monotone",
+            with(|p| {
+                p.extrapolate = true;
+                (p.monotone, p.monotone_future) = (vec![1, 0], vec![-1]);
+            }),
+        ),
+        (
+            "noise",
+            with(|p| (p.random_strength, p.colsample_split) = (1.0, 0.4)),
+        ),
+        (
+            "symmetric, noise",
+            with(|p| {
+                p.grow_policy = GrowPolicy::Symmetric;
+                (p.random_strength, p.colsample_split) = (1.0, 0.4);
+                p.monotone = vec![1, 0];
+            }),
+        ),
+        (
+            "samples",
+            with(|p| {
+                (p.subsample, p.bagging_temperature) = (0.6, 1.0);
+                (p.colsample, p.colsample_gain) = (0.5, 0.2);
+            }),
+        ),
+        (
+            "tiny leaves",
+            with(|p| (p.min_samples_leaf, p.max_leaves) = (1, 200)),
+        ),
+        (
+            "few levels, one axis",
+            with(|p| (p.max_leaves, p.max_depth, p.sketch_dim) = (0, 3, 1)),
+        ),
+        (
+            "many bins and axes",
+            with(|p| (p.max_bins, p.sketch_dim) = (254, 16)),
+        ),
+    ]
+}
+
+#[test]
+fn whole_rounds_do_the_same_as_the_cpu() {
+    let even = Series::new(3000, 48, 6);
+    // More than one block of rows, whose last one is not full.
+    let long = Series::new(9000, 24, 6);
+    let uneven = Series::new(3000, 48, 6).uneven();
+    for (kind, series) in [("even", even), ("long", long), ("uneven", uneven)] {
+        for (name, params) in whole() {
+            let (cpu_model, cpu) = series.train(&params, None).unwrap();
+            let (gpu_model, gpu) = series.train(&params, Some(Tuning::default())).unwrap();
+            assert!(gpu_model.fits_gpu(), "{name}");
+            let predict = |m: &Model| m.predict(&series.x, Some(&series.future)).unwrap();
+            let (a, b) = (predict(&cpu_model), predict(&gpu_model));
+            let apart = a.iter().zip(&b).map(|(a, b)| f64::from((a - b).abs()));
+            let apart = apart.sum::<f64>() / a.len() as f64;
+            let loss = (gpu / cpu - 1.0).abs();
+            println!("{kind}, {name}: loss {loss:.1e} apart, forecasts {apart:.1e}");
+            assert_eq!(cpu_model.n_trees(), gpu_model.n_trees());
+            assert!(loss < 1e-3, "{kind}, {name}: {gpu} and {cpu}");
+            assert!(apart < 1e-2, "{kind}, {name}: forecasts are {apart} apart");
+        }
+    }
+}
+
+#[test]
+fn whole_rounds_are_the_same_every_time() {
+    let series = Series::new(9000, 24, 6).uneven();
+    for (name, params) in whole() {
+        let tuning = Some(Tuning::default());
+        let run = || series.train(&params, tuning).unwrap().0.to_json();
+        assert!(run() == run(), "{name}");
     }
 }
 

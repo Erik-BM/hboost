@@ -1,5 +1,5 @@
 use crate::binning::Binner;
-use crate::cuda::{Gpu, Tuning};
+use crate::cuda::{self, Gpu, Trainer, Tuning};
 use crate::data::Windows;
 use crate::features::{Channel, Stat};
 use crate::grower::{
@@ -77,7 +77,7 @@ pub struct Importance {
 }
 
 /// The values of a leaf, and its line with slopes.
-type LeafFit = (Vec<f32>, Option<(Line, Vec<f32>)>);
+pub(crate) type LeafFit = (Vec<f32>, Option<(Line, Vec<f32>)>);
 
 /// Blocks of consecutive training windows. The forecasts that `neighbors` read in training leave
 /// out the reader's own block: a forecast fitted to a window gives away part of what the window's
@@ -89,7 +89,7 @@ const FOLDS: usize = 5;
 const FULL_ROUND_EVERY: usize = 10;
 
 /// Rows that a line needs.
-const MIN_LINE_ROWS: usize = 5;
+pub(crate) const MIN_LINE_ROWS: usize = 5;
 
 /// Values examined per set of bin edges.
 const BIN_SAMPLE: usize = 200_000;
@@ -782,10 +782,27 @@ impl Model {
         )
     }
 
-    /// The line of a leaf in `input`, given the values of its rows, before a slope is fitted. In
-    /// an outermost bin it may leave the training range, by as much as that reaches into the bin.
-    /// With `edge` the line only covers the outermost bin on that side.
-    fn place_line(&self, input: Reach, edge: Option<bool>, values: &[f32]) -> Option<Line> {
+    /// The inputs that a leaf split on `inputs` may follow a line in: every one of them once, or
+    /// each of its open ends, with whether that is the upper one.
+    pub(crate) fn line_inputs(&self, inputs: Vec<Reach>) -> Vec<(Reach, Option<bool>)> {
+        let linear = self.params.linear_leaves;
+        let ends = |i: Reach| match linear {
+            true => vec![(i, None)],
+            false => [(false, i.open_below), (true, i.open_above)]
+                .into_iter()
+                .filter(|end| end.1)
+                .map(|end| (i, Some(end.0)))
+                .collect(),
+        };
+        inputs
+            .into_iter()
+            .filter(|i| !matches!(i.col, Column::Step | Column::Forecast { .. }))
+            .flat_map(ends)
+            .collect()
+    }
+
+    /// A line in `input` without its range. With `edge` it only covers the outermost bin on that side.
+    pub(crate) fn open_line(&self, input: Reach, edge: Option<bool>) -> Option<Line> {
         let mut line = Line {
             col: input.col,
             from: f32::MIN,
@@ -797,6 +814,39 @@ impl Model {
             line.above = above;
             line.from = self.outermost(input.col, above)?;
         }
+        Some(line)
+    }
+
+    /// Makes a line in `input` reach from the value `low` to `high`. In an outermost bin it may leave
+    /// that range, by as much as that reaches into the bin.
+    pub(crate) fn stretch(&self, line: &mut Line, input: Reach, low: f32, high: f32) {
+        let beyond = |v: f32, above: bool, open: bool| {
+            let from = self.outermost(input.col, above);
+            let from = from.filter(|&e| self.params.extrapolate && open && (v > e) == above);
+            from.map_or(v, |e| v + (v - e))
+        };
+        line.range = (
+            beyond(low, false, input.open_below),
+            beyond(high, true, input.open_above),
+        );
+    }
+
+    /// Makes a line cross the leaf's constant value at `middle`.
+    pub(crate) fn center(&self, line: &mut Line, edge: Option<bool>, middle: f32) {
+        line.middle = middle;
+        // The rest of the leaf stays constant, so a line that starts at the bin's edge must not
+        // step back there.
+        let sign = self.sign(line.col);
+        match edge {
+            Some(true) if sign != 0 => line.range.0 = line.middle,
+            Some(false) if sign != 0 => line.range.1 = line.middle,
+            _ => {}
+        }
+    }
+
+    /// The line of a leaf in `input`, given the values of its rows, before a slope is fitted.
+    fn place_line(&self, input: Reach, edge: Option<bool>, values: &[f32]) -> Option<Line> {
+        let mut line = self.open_line(input, edge)?;
         let covered = || values.iter().copied().filter(|&v| line.applies(v));
         let n = covered().count();
         if n < MIN_LINE_ROWS {
@@ -814,15 +864,7 @@ impl Model {
                 (nth(trimmed), nth(n - 1 - trimmed))
             }
         };
-        let beyond = |v: f32, above: bool, open: bool| {
-            let from = self.outermost(input.col, above);
-            let from = from.filter(|&e| self.params.extrapolate && open && (v > e) == above);
-            from.map_or(v, |e| v + (v - e))
-        };
-        line.range = (
-            beyond(low, false, input.open_below),
-            beyond(high, true, input.open_above),
-        );
+        self.stretch(&mut line, input, low, high);
         Some(line)
     }
 
@@ -845,8 +887,27 @@ impl Model {
         }
     }
 
+    /// How much of a leaf's best constant is left by `lambda_l2`, given the weight of its rows.
+    pub(crate) fn shrink(&self, h: f64) -> f64 {
+        if h > 0.0 {
+            h / (h + self.params.lambda_l2)
+        } else {
+            0.0
+        }
+    }
+
+    /// The slope that a leaf gets along `col` and its gain, given the best slope, the loss that it
+    /// removes and the weight of the rows.
+    pub(crate) fn settle(&self, col: Column, (slope, gain, h): (f64, f64, f64)) -> (f64, f64) {
+        let slope = slope * self.shrink(h);
+        match self.sign(col) as f64 * slope < 0.0 {
+            true => (0.0, 0.0),
+            false => (slope, gain),
+        }
+    }
+
     /// Direction in which `col` may move the forecast; 0 leaves it free.
-    fn sign(&self, col: Column) -> i8 {
+    pub(crate) fn sign(&self, col: Column) -> i8 {
         let of = |signs: &[i8], feature: usize| signs.get(feature).copied().unwrap_or(0);
         match col {
             Column::Past { channel, .. } | Column::Seasonal { channel, .. } => {
@@ -1010,6 +1071,48 @@ impl Model {
         (rows, draw)
     }
 
+    /// Whether the GPU can do whole rounds with these parameters.
+    pub(crate) fn fits_gpu(&self) -> bool {
+        let p = &self.params;
+        p.strategy != Strategy::Step
+            && matches!(p.objective, Objective::L2 | Objective::Huber(_))
+            && !p.chain
+            && p.line_trim == 0.0
+    }
+
+    /// A GPU that does whole rounds.
+    fn trainer(
+        &self,
+        table: &Table,
+        targets: &Targets,
+        hess: &[Vec<f32>],
+        pred: &[f32],
+        width: usize,
+        tuning: Tuning,
+    ) -> std::result::Result<Trainer, String> {
+        let train = &targets.train;
+        let stages = hess.iter().enumerate().map(|(stage, hess)| cuda::Stage {
+            hess,
+            row_weight: train.weight.map_or(vec![], |given| {
+                let rows = (0..table.n_rows()).into_par_iter();
+                rows.map(|r| targets.row_weight(given, r, stage)).collect()
+            }),
+            outputs: targets.outputs[stage].iter().map(|o| o.1 as u32).collect(),
+            first: targets.outputs[stage][0].1,
+        });
+        let start = cuda::Start {
+            table,
+            width,
+            max_bins: self.params.max_bins + 1,
+            objective: &self.params.objective,
+            y: train.y,
+            weight: train.weight,
+            pred,
+            stages: stages.collect(),
+        };
+        Trainer::new(start, tuning)
+    }
+
     /// The gradients of every row, mapped onto the axes of the sketch.
     fn gradients<const W: usize>(
         &self,
@@ -1069,11 +1172,16 @@ impl Model {
         gains: &mut Gains,
         pool: &mut Vec<Vec<Cell<W>>>,
         gpu: Option<&Mutex<Gpu>>,
+        trainer: Option<&mut Trainer>,
     ) -> Tree {
         let screen = |(keep, seed)| draw.candidates.screen(gains, keep, seed);
         let screened = draw.screen.map(screen);
         let candidates = screened.as_ref().unwrap_or(&draw.candidates);
-        let grad = self.gradients(targets, draw, table.n_rows(), pred);
+        // The GPU has gradients of its own.
+        let grad = match trainer {
+            Some(_) => vec![],
+            None => self.gradients(targets, draw, table.n_rows(), pred),
+        };
         // The scores of a sketch add up the gradients of many outputs, with random signs.
         let sketched = (targets.dims as f64 / W as f64).max(1.0).sqrt();
         let grower = Grower {
@@ -1090,30 +1198,40 @@ impl Model {
             seed: draw.seed,
             gpu,
         };
-        let grown = grower.grow(rows, pool);
+        let (nodes, leaves, weights) = match trainer {
+            Some(trainer) => {
+                let (projection, bag) = (&draw.projection, &draw.bag);
+                let fitted = trainer.fit_tree(self, &grower, draw.stage, projection, bag, rows);
+                // `boost` gives up after a tree that failed.
+                fitted.unwrap_or_else(|| (vec![], vec![(vec![0.0; targets.dims], None)], vec![0.0]))
+            }
+            None => {
+                let grown = grower.grow(rows, pool);
+                let fitter = LeafFitter::new(self, table, targets, draw.stage, &draw.bag, pred);
+                let weight = |r: &Vec<u32>| r.iter().map(|&r| draw.hess[r as usize] as f64).sum();
+                let weights: Vec<f64> = grown.leaves.iter().map(weight).collect();
+                let leaves = fitter.fit_all(&grown);
+                (grown.nodes, leaves, weights)
+            }
+        };
         if self.params.colsample_gain < 1.0 {
-            for node in &grown.nodes {
+            for node in &nodes {
                 *gains.entry(node.col).or_default() += node.gain;
             }
         }
-        let leaves =
-            LeafFitter::new(self, table, targets, draw.stage, &draw.bag, pred).fit_all(&grown);
-        self.assemble(grown, leaves, &draw.hess)
+        self.assemble(nodes, leaves, &weights)
     }
 
-    /// Puts a grown tree and the fits of its leaves together.
-    fn assemble(&self, grown: Grown, leaves: Vec<LeafFit>, hess: &[f32]) -> Tree {
+    /// Puts a grown tree, the fits of its leaves and the weights of their rows together.
+    fn assemble(&self, nodes: Vec<Node>, leaves: Vec<LeafFit>, weights: &[f64]) -> Tree {
         let (dims, rate) = (self.leaf_outputs(), self.params.learning_rate);
         let mut tree = Tree {
-            nodes: grown.nodes,
+            nodes,
             values: vec![],
             lines: vec![],
             slopes: vec![],
-            weights: vec![],
+            weights: weights.iter().map(|&w| w as f32).collect(),
         };
-        let weight = |rows: &Vec<u32>| rows.iter().map(|&r| hess[r as usize] as f64).sum();
-        let weights: Vec<f64> = grown.leaves.iter().map(weight).collect();
-        tree.weights = weights.iter().map(|&w| w as f32).collect();
         let lines = leaves.iter().any(|l| l.1.is_some());
         for (values, line) in leaves {
             let shrunk = |v: Vec<f32>| v.into_iter().map(|v| v * rate);
@@ -1125,7 +1243,7 @@ impl Model {
             }
         }
         if self.params.constrained() {
-            enforce(&mut tree, dims, &weights, &|col| self.sign(col));
+            enforce(&mut tree, dims, weights, &|col| self.sign(col));
         }
         tree
     }
@@ -1149,11 +1267,18 @@ impl Model {
             .map(|stage| targets.hess(stage, table.n_rows()))
             .collect();
 
+        let mut pred = self.start(train.x, train.init);
+        let (whole, part) = match self.fits_gpu() {
+            true => (gpu, None),
+            false => (None, gpu),
+        };
+        let on_gpu = |tuning| self.trainer(&table, &targets, &hess, &pred, W, tuning);
+        // With one, `pred` stays as it is, and its forecasts are the current ones.
+        let mut trainer = whole.map(on_gpu).transpose()?;
         // No input has more bins than this, with the one for missing values.
         let on_gpu = |tuning| Gpu::new(&table, W, params.max_bins + 1, tuning).map(Mutex::new);
-        let gpu = gpu.map(on_gpu).transpose()?;
+        let gpu = part.map(on_gpu).transpose()?;
         let gpu = gpu.as_ref();
-        let mut pred = self.start(train.x, train.init);
         let mut held_out =
             eval.map(|e| (e, self.table(e.x, e.future, None), self.start(e.x, e.init)));
         let mut best = (0, held_out.as_ref().map(|(e, _, p)| self.loss(e, p)));
@@ -1213,24 +1338,34 @@ impl Model {
                     for (k, pred) in without.iter_mut().enumerate() {
                         let seen = rows.iter().copied().filter(|&r| fold(r as usize) != k);
                         let (seen, gains) = (seen.collect(), &mut gains_without[k][stage]);
-                        let tree = self
-                            .fit_tree(&table, &targets, &draw, seen, pred, gains, &mut pool, gpu);
+                        let tree = self.fit_tree(
+                            &table, &targets, &draw, seen, pred, gains, &mut pool, gpu, None,
+                        );
                         self.add_stage(&table, &[&tree], stage, pred);
                     }
                     let gains = &mut gains[stage];
-                    let tree =
-                        self.fit_tree(&table, &targets, &draw, rows, &pred, gains, &mut pool, gpu);
+                    let on_gpu = trainer.as_mut();
+                    let tree = self.fit_tree(
+                        &table, &targets, &draw, rows, &pred, gains, &mut pool, gpu, on_gpu,
+                    );
                     grew |= !tree.nodes.is_empty();
                     saw_all &= all;
                     look_again[stage] = tree.nodes.is_empty() && !all;
                     self.trees.push(tree);
                     let tree = [self.trees.last().unwrap()];
-                    self.add_stage(&table, &tree, stage, &mut pred);
+                    match &mut trainer {
+                        Some(trainer) => trainer.add_tree(&table, tree[0], stage),
+                        None => self.add_stage(&table, &tree, stage, &mut pred),
+                    }
                     if let Some((_, table, p)) = &mut held_out {
                         self.add_stage(table, &tree, stage, p);
                     }
                 }
-                let last_loss = std::mem::replace(&mut train_loss, self.loss(train, &pred));
+                let loss = match &mut trainer {
+                    Some(trainer) => trainer.loss(),
+                    None => self.loss(train, &pred),
+                };
+                let last_loss = std::mem::replace(&mut train_loss, loss);
                 let moved = train_loss < last_loss * (1.0 - 1e-6);
                 if !grew && saw_all && exact && !moved {
                     self.trees.truncate((round - 1) * stages);
@@ -1249,7 +1384,8 @@ impl Model {
                     eval_loss,
                 })
             });
-            if let Some(error) = gpu.and_then(|g| g.lock().unwrap().error()) {
+            let error = gpu.and_then(|g| g.lock().unwrap().error());
+            if let Some(error) = error.or_else(|| trainer.as_ref()?.error()) {
                 return Err(error);
             }
             let go = progress.is_some_and(&mut *on_round);
@@ -1656,6 +1792,13 @@ struct Placed {
     z: Vec<f32>,
 }
 
+/// The line that gains the most, if any gains something.
+pub(crate) fn best_line(gains: impl Iterator<Item = f64>) -> Option<usize> {
+    let gains = gains.enumerate().filter(|(_, gain)| *gain > 0.0);
+    let best = gains.reduce(|a, b| if b.1 > a.1 { b } else { a });
+    best.map(|(line, _)| line)
+}
+
 /// How many parts of the work on a leaf stay together in one thread: all of them if it is small.
 fn alone(n_rows: usize) -> usize {
     match n_rows < 4096 {
@@ -1763,14 +1906,6 @@ impl<'a> LeafFitter<'a> {
         self.model.params.objective.quantile(0).is_some()
     }
 
-    fn shrink(&self, h: f64) -> f64 {
-        if h > 0.0 {
-            h / (h + self.model.params.lambda_l2)
-        } else {
-            0.0
-        }
-    }
-
     /// The constants of the outputs from `first` on that fit these residuals best.
     fn levels<const L: usize>(
         &self,
@@ -1786,7 +1921,7 @@ impl<'a> LeafFitter<'a> {
             }),
             false => objective.leaf_values(points, self.l1),
         };
-        best.map(|(v, h)| (v * self.shrink(h)) as f32)
+        best.map(|(v, h)| (v * self.model.shrink(h)) as f32)
     }
 
     /// The slopes of the outputs from `first` on along a line, around `values`, and their gains.
@@ -1811,14 +1946,7 @@ impl<'a> LeafFitter<'a> {
                 points.map(|((v, w), &z)| (std::array::from_fn(|l| v[l] - values[l]), z, *w)),
             ),
         };
-        let sign = self.model.sign(placed.line.col) as f64;
-        found.map(|(b, gain, h)| {
-            let b = b * self.shrink(h);
-            match sign * b < 0.0 {
-                true => (0.0, 0.0),
-                false => (b, gain),
-            }
-        })
+        found.map(|found| self.model.settle(placed.line.col, found))
     }
 
     /// A line in `input` for a leaf with these rows, before its slopes are fitted. `weights` are
@@ -1843,15 +1971,7 @@ impl<'a> LeafFitter<'a> {
             sum += w * *z as f64;
             total += w;
         }
-        line.middle = (sum / total) as f32;
-        // The rest of the leaf stays constant, so a line that starts at the bin's edge must not
-        // step back there.
-        let sign = self.model.sign(input.col);
-        match edge {
-            Some(true) if sign != 0 => line.range.0 = line.middle,
-            Some(false) if sign != 0 => line.range.1 = line.middle,
-            _ => {}
-        }
+        self.model.center(&mut line, edge, (sum / total) as f32);
         Some(Placed { line, z })
     }
 
@@ -1934,20 +2054,7 @@ impl<'a> LeafFitter<'a> {
     /// The values of the leaf with `rows`, which was split on `inputs`, and its best line.
     fn fit(&self, rows: &[u32], inputs: Vec<Reach>) -> LeafFit {
         let linear = self.model.params.linear_leaves;
-        // Every input once, or each of its open ends.
-        let ends = |i: Reach| match linear {
-            true => vec![(i, None)],
-            false => [(false, i.open_below), (true, i.open_above)]
-                .into_iter()
-                .filter(|end| end.1)
-                .map(|end| (i, Some(end.0)))
-                .collect(),
-        };
-        let ends: Vec<(Reach, Option<bool>)> = inputs
-            .into_iter()
-            .filter(|i| !matches!(i.col, Column::Step | Column::Forecast { .. }))
-            .flat_map(ends)
-            .collect();
+        let ends = self.model.line_inputs(inputs);
         let weights = match ends.is_empty() {
             true => vec![],
             false => self.row_weights(rows),
@@ -1963,12 +2070,9 @@ impl<'a> LeafFitter<'a> {
             |first| self.fit_block::<LANES>(rows, &placed, first),
         );
         let gain = |line: usize| fitted.iter().map(|f| f.1[line].1).sum::<f64>();
-        let best = (0..placed.len())
-            .map(|line| (gain(line), line))
-            .filter(|(gain, _)| *gain > 0.0)
-            .reduce(|a, b| if b.0 > a.0 { b } else { a });
+        let best = best_line((0..placed.len()).map(gain));
         let mut values: Vec<f32> = fitted.iter().map(|f| f.0).collect();
-        let Some((_, best)) = best else {
+        let Some(best) = best else {
             return (values, None);
         };
         let slopes: Vec<f32> = fitted.iter().map(|f| f.1[best].0 as f32).collect();
