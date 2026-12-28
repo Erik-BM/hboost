@@ -55,6 +55,18 @@ histograms, `objective.rs` holds the losses, and `monotone.rs` corrects finished
 
 ## Documentation
 
+Update the documentation in the same pull request as the behaviour it describes:
+
+1. Edit the page in `docs/` that covers the topic. If its text is included from `README.md`, edit it there.
+2. For a new topic, add a page and list it under `nav` in `mkdocs.yml`. Give it a script in `examples/`, a section in
+   `docs/examples.md` that includes the script, and a row in the table under "Guide" in `README.md`.
+3. For a new public name, add it to `members` in `docs/api.md`.
+4. Run the strict build from the contributing guide. `mkdocs serve` shows the pages while you edit.
+
+There is no step to publish. Read the Docs builds `latest` from `main` after a merge, and `stable` from a release tag.
+Link from one page to another by file, such as `data.md#missing-values`, so that the strict build checks it. `README.md` is
+also shown on GitHub and PyPI and needs full links. They go to `https://hboost.readthedocs.io/en/latest/`, as it describes `main`.
+
 - The API reference comes from the docstrings, in NumPy style without types. The strict build fails on a documented parameter that is
   not in the signature, so describe what goes through `**params` under that entry.
 - Pages in `docs/` include parts of `README.md` between `--8<--` markers. Before you move or rename such a part, search `docs/` for
