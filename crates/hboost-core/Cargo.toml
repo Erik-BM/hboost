@@ -6,7 +6,16 @@ license.workspace = true
 repository.workspace = true
 description = "Gradient boosting that maps a lookback window to a whole forecast horizon"
 
+[features]
+# Histograms on an NVIDIA GPU. Building it needs `nvcc`.
+cuda = ["dep:cudarc"]
+
 [dependencies]
+# `cuda-12000` keeps to the functions that driver 525 has. It can allocate pinned memory that is fast to read since 0.19.10.
+# `nvrtc` is only there for the type that holds PTX. Its library is never loaded.
+cudarc = { version = "0.19.10", optional = true, default-features = false, features = [
+    "std", "driver", "nvrtc", "dynamic-loading", "cuda-12000",
+] }
 rayon = "1.12"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }

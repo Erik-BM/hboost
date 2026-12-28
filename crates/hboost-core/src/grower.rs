@@ -42,13 +42,13 @@ impl Column {
 /// Every column is an (anchor, offset) pair and its bin for row `r` is
 /// `bins[anchors[anchor][r] + offset]`, whatever kind of input it reads.
 pub(crate) struct Table {
-    bins: Vec<u8>,
+    pub bins: Vec<u8>,
     /// Start of each channel in `bins`; `None` when it was not binned.
     past: Vec<Option<usize>>,
     future: Vec<Option<usize>>,
     steps: usize,
     seasons: Vec<u32>,
-    anchors: Vec<Vec<u32>>,
+    pub anchors: Vec<Vec<u32>>,
     n_rows: usize,
     rows_per_window: usize,
     forecasts: Option<Forecasts>,
@@ -75,11 +75,11 @@ const OWN_STEP: usize = 2;
 const OWN_FUTURE: usize = 3;
 const FIRST_SEASON: usize = 4;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) struct Slot {
-    anchor: u32,
+    pub anchor: u32,
     /// Added with wrap-around, so that lags can count backwards.
-    offset: usize,
+    pub offset: usize,
 }
 
 const MAX_STEP_BINS: usize = 254;
@@ -250,7 +250,7 @@ impl Table {
     /// Adds the cell of each of `rows` to the histogram of every column in `group`, which all
     /// share an anchor. Several columns per pass look each row up once, and additions to one
     /// histogram need not wait for those to another.
-    fn fill<const N: usize, const W: usize>(
+    pub fn fill<const N: usize, const W: usize>(
         &self,
         group: &mut [Scanned<W>; N],
         rows: &[u32],
@@ -496,13 +496,13 @@ pub(crate) fn split_inputs(nodes: &[Node]) -> Vec<Vec<Reach>> {
 
 #[derive(Clone, Copy)]
 pub(crate) struct Cell<const W: usize> {
-    g: [f64; W],
-    h: f64,
-    n: f64,
+    pub g: [f64; W],
+    pub h: f64,
+    pub n: f64,
 }
 
 impl<const W: usize> Cell<W> {
-    const ZERO: Self = Self {
+    pub const ZERO: Self = Self {
         g: [0.0; W],
         h: 0.0,
         n: 0.0,
@@ -546,15 +546,15 @@ impl<const W: usize> Cell<W> {
 }
 
 /// Columns whose histograms are built in one pass over the rows.
-const GROUP: usize = 4;
+pub(crate) const GROUP: usize = 4;
 
 /// A column during a scan: where it reads, and the histograms of the scanned leaf and, if it is
 /// wanted, of its sibling.
-struct Scanned<'h, const W: usize> {
-    col: usize,
-    slot: Slot,
-    own: &'h mut [Cell<W>],
-    sibling: Option<&'h mut [Cell<W>]>,
+pub(crate) struct Scanned<'h, const W: usize> {
+    pub col: usize,
+    pub slot: Slot,
+    pub own: &'h mut [Cell<W>],
+    pub sibling: Option<&'h mut [Cell<W>]>,
 }
 
 /// Thresholds whose gains are computed together.

@@ -5,6 +5,8 @@
 
 mod binning;
 mod booster;
+#[cfg(feature = "cuda")]
+mod cuda;
 mod data;
 mod explain;
 mod features;
