@@ -25,6 +25,8 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
         python: ["3.10", "3.14"]
+        exclude:
+          - {os: macos-latest, python: "3.10"}  # macOS runners are scarce, and the other two cover the oldest versions.
         include:
           - python: "3.10"
             numpy: numpy==1.24.*  # The oldest one that pyproject.toml allows.
