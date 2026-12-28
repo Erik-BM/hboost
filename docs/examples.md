@@ -75,6 +75,12 @@ the last one here.
 --8<-- "examples/tuning.py"
 ```
 
+## Explaining forecasts
+
+```python title="examples/explain.py"
+--8<-- "examples/explain.py"
+```
+
 ## The data
 
 ```python title="examples/_data.py"

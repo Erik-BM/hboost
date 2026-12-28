@@ -19,7 +19,8 @@ Parameters go from Python to Rust as JSON, which `Params` in `params.rs` reads. 
 
 `HBoost.fit` in `_model.py` prepares the data in a fixed order: missing values, order of the targets, categorical encoding,
 `transform`, hold-out for early stopping, `normalize`. `predict` applies the same to the inputs, and then
-undoes `normalize` and `transform` in the forecast. A new step needs its place in both.
+undoes `normalize` and `transform` in the forecast. A new step needs its place in both. `explain` shares `_prepared` with
+`predict`, but undoes `normalize` and the order of the targets by itself.
 
 - `HBoostClassifier` extends `HBoost`, and `HBoostExceedance` extends that. They override hooks such as
   `_core_objective`, `_core_start` and `_last_axis`.
@@ -33,6 +34,7 @@ undoes `normalize` and `transform` in the forecast. A new step needs its place i
 
 `fit` in `booster.rs` bins the inputs, finds the constant to start from and runs the boosting rounds. `grower.rs` grows one tree from
 histograms, `objective.rs` holds the losses, and `monotone.rs` corrects finished trees to obey the constraints.
+`explain.rs` computes Shapley values; its `pass_on` must spread the outputs of a tree like `add_stage`.
 
 - `Strategy` decides what a row of a tree is, and so what a leaf holds: a whole horizon (`Trajectory`), one step (`Step`), or one
   step added to all later ones (`Causal`). Most code in `booster.rs` depends on it, so test a change with all three.
