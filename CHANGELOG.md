@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0
 
 The documentation is now at https://hboost.readthedocs.io.
 
