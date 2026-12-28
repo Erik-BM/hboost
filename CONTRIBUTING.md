@@ -76,8 +76,9 @@ Without a toolkit, `.github/cuda-toolkit.sh DIR` unpacks the one that releases a
 The version is in `Cargo.toml` only. To release, set it there, move the "Unreleased" changes in `CHANGELOG.md` under that
 version, and push a tag such as `v0.1.0`. The Release workflow then builds and tests the packages, uploads them to PyPI
 and makes a GitHub release. A version on PyPI cannot be replaced, so run the workflow by hand first: that only builds and
-tests. `hboost-cuda` goes along with the same version, as another project on PyPI that trusts the same workflow. The Nightly
-workflow makes a prerelease of `main` on GitHub after every day with new commits.
+tests. `hboost-cuda` goes along with the same version, as another project on PyPI that trusts the same workflow. Linux builds
+the wheel for Apple silicon, as GitHub has few of those runners. If none is free to test the wheel, the release goes on with
+a warning. The Nightly workflow makes a prerelease of `main` on GitHub after every day with new commits.
 
 [Read the Docs](https://app.readthedocs.org/projects/hboost/) builds the documentation by itself, set up in
 `.readthedocs.yaml`: [`latest`](https://hboost.readthedocs.io/en/latest/) from `main`, and

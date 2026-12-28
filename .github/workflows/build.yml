@@ -26,7 +26,8 @@ jobs:
           - {name: musllinux-aarch64, os: ubuntu-24.04-arm, manylinux: musllinux_1_2}
           - {name: windows-x86_64, os: windows-latest}
           - {name: macos-x86_64, os: macos-15-intel}
-          - {name: macos-aarch64, os: macos-latest}
+          # Runners with Apple silicon are scarce, so Linux builds this one. The workflows that call this one test it.
+          - {name: macos-aarch64, os: ubuntu-latest, target: aarch64-apple-darwin, args: --zig}
     steps:
       - uses: actions/checkout@v7
       - name: Set the version
@@ -40,10 +41,11 @@ jobs:
           python-version: "3.13"
       - uses: PyO3/maturin-action@v1
         with:
-          args: --release --out dist
+          target: ${{ matrix.target }}
+          args: --release --out dist ${{ matrix.args }}
           manylinux: ${{ matrix.manylinux }}
       - name: Test the wheel
-        if: ${{ !startsWith(matrix.name, 'musllinux') }}  # These do not install on the runner.
+        if: ${{ !startsWith(matrix.name, 'musllinux') && !matrix.target }}  # These do not install on the runner.
         shell: bash
         run: |
           pip install dist/*.whl pytest

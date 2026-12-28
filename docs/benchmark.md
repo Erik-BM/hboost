@@ -140,7 +140,8 @@ three setups have linear leaves:
 `benchmarks/summarize.py` prints the tables per market. `benchmarks/forecasts.sh` then saves the
 hourly test-year forecasts, `benchmarks/spikes.py` prints the spike and low results,
 `benchmarks/joint.sh` runs the multi-market test and `benchmarks/variants.sh` the setups above, `benchmarks/residual.sh` the residual-load cases,
-`benchmarks/fourier.py` one case of the CatBoost and Fourier trials, and
+`benchmarks/fourier.py` one case of the CatBoost and Fourier trials, `benchmarks/explained_days.py` the example in
+[Explaining forecasts](explain.md), and
 `benchmarks/report.py` turns everything into a page of charts, `benchmarks/report.html`. There is no script for the classifier
 losses, the spikes with constant leaves, the trials of the signed logarithm and of `combine`, and the
 95% intervals.

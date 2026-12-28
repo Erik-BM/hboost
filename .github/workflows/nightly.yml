@@ -50,8 +50,27 @@ jobs:
     with:
       version: ${{ needs.version.outputs.version }}
 
+  macos:
+    name: test wheel macos-aarch64
+    needs: build
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist-macos-aarch64
+          path: dist
+      - run: pip install dist/*.whl pytest
+      - run: pytest -m "not timing"
+        timeout-minutes: 30  # Fails the job. A job that runs into its own limit counts as cancelled.
+
+  # GitHub cancels a job that gets no runner for 15 minutes. Only a test that fails stops the prerelease.
   publish:
-    needs: [version, build]
+    needs: [version, build, macos]
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.macos.result != 'failure' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
