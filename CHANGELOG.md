@@ -4,7 +4,7 @@
 
 Training with `linear_leaves`, the default, is faster. With 100,000 windows and a horizon of 24 hours, `strategy="trajectory"` trains 1.9 times as fast on 4 cores, or 1.5 times with `objective="l1"`; `"step"` and `"causal"` gain about a tenth. Models and forecasts are the same as before, bit for bit.
 
-In preparation: `HBoost(device="cuda")` trains on an NVIDIA GPU under Linux. It needs the package `hboost-cuda`, which is not released yet; [the documentation](https://hboost.readthedocs.io/en/latest/gpu/) says how to try it. The default stays `"cpu"`, whose models and forecasts are the same as before, bit for bit.
+In preparation: `HBoost(device="cuda")` trains on an NVIDIA GPU under Linux. `strategy` `"trajectory"` and `"causal"` run whole boosting rounds there with `objective` `"l2"` and `"huber"`; everything else uses it for the largest leaves. It needs the package `hboost-cuda`, which is not released yet; [the documentation](https://hboost.readthedocs.io/en/latest/gpu/) says how to try it. The default stays `"cpu"`, whose models and forecasts are the same as before, bit for bit.
 
 ## 0.2.0
 

@@ -41,8 +41,10 @@ histograms, `objective.rs` holds the losses, and `monotone.rs` corrects finished
   step added to all later ones (`Causal`). Most code in `booster.rs` depends on it, so test a change with all three.
 - Splits are searched on a random projection of the gradients, whose width `W` (`sketch_dim`) is a const generic. Leaf
   values use every output.
-- With the feature `cuda`, `Grower::scan` leaves the histograms of large leaves to `cuda/gpu.rs`. Without it, `cuda/absent.rs` stands in, so
-  `grower.rs` has one version of the code. CI has no GPU.
+- With the feature `cuda`, training on the GPU takes one of two ways. If `Model::fits_gpu` says so, `Trainer` in `cuda/train.rs` does whole rounds, and
+  `train.cu` repeats the gradients, split search and leaves of the CPU: change both together. Otherwise `Grower::scan` leaves the histograms of large
+  leaves to `cuda/gpu.rs`. Without the feature, `cuda/absent.rs` stands in for both. CI has no GPU.
+- `Grower` decides which leaves to split through the trait `Place`, which hides whether rows and histograms are on the CPU (`Local`) or the GPU.
 - NaN means missing, and bin 0 holds it. `ensure!` negates its condition on purpose, so that a NaN parameter fails.
 
 ## Adding a parameter

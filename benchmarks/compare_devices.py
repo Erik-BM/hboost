@@ -26,6 +26,7 @@ from hboost import HBoost, make_windows
 
 CASES = {
     "trajectory": {},
+    "trajectory, huber": {"objective": "huber"},
     "trajectory, l1": {"objective": "l1"},
     "trajectory, quantiles": {"objective": "quantile", "quantiles": [0.1, 0.5, 0.9]},
     "symmetric trees": {"grow_policy": "symmetric"},

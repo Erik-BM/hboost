@@ -54,7 +54,7 @@ uv pip install --python .venv/docs -r docs/requirements.txt
 and the CUDA toolkit, on the `PATH` or in `CUDA_HOME`. No toolkit may be newer than the driver:
 
 ```bash
-maturin develop --release -m packages/cuda/pyproject.toml
+(cd packages/cuda && maturin develop --release)
 cargo test --release -p hboost-core --features cuda --lib cuda
 pytest tests/test_device.py tests/test_cuda.py
 python benchmarks/compare_devices.py

@@ -18,12 +18,20 @@ loss, strategy and parameter works.
 
 ## When it pays off
 
-The GPU adds up the gradients of large leaves, and the CPU does everything else: small leaves, comparing splits, the values of
-leaves and preparing the data. So it helps with many windows and many inputs, and a fast CPU still matters. A leaf goes to the GPU if its number of
-windows times the number of inputs, counting every lag, is at least 4 million. With a week of hourly lags of three
-series, those are leaves of about 8000 windows. On smaller data, `device="cuda"` changes nothing.
+How much the GPU does depends on the model:
 
-Training on 100 000 windows of 576 inputs, with a Tesla T4 and the 4 threads of the slow CPU next to it:
+- **Whole rounds:** with `strategy="trajectory"` or `"causal"` and the objective `"l2"` or `"huber"`, the binned inputs, targets and
+  forecasts are copied to the GPU once, and every round runs there. The CPU only chooses among the best splits of each input and puts the
+  trees together. `chain=True` and `line_trim` are the exceptions.
+- **Large leaves only:** with everything else, the GPU adds up the gradients of large leaves, and the CPU does the rest: small leaves, comparing
+  splits and the values of leaves. A fast CPU still matters then. A leaf goes to the GPU if its number of windows times the number of inputs,
+  counting every lag, is at least 4 million. With a week of hourly lags of three series, those are leaves of about 8000 windows.
+
+Preparing the data stays on the CPU, and so does the loss of the data that early stopping watches. With few windows, starting work on the GPU can take
+longer than the work itself, so expect a gain only from tens of thousands of windows on.
+
+Training on 100 000 windows of 576 inputs, with a Tesla T4 and the 4 threads of the slow CPU next to it. In all of these, the GPU only did large
+leaves; whole rounds have not been timed yet:
 
 | Model | CPU | GPU | |
 |---|---|---|---|
@@ -60,6 +68,8 @@ hBoost never changes to the CPU by itself. `fit` raises an error and leaves the 
 - `ImportError` if `hboost-cuda` is missing or has another version than `hboost`. Install both
   from the same nightly build.
 - `RuntimeError` if there is no driver or GPU, or if the GPU fails or runs out of memory during training. It holds the series, one
-  byte per value, and the gradients of all windows, 4 bytes for each of `sketch_dim + 2` numbers.
+  byte per value, and the gradients of all windows, 4 bytes for each of `sketch_dim + 2` numbers. For whole rounds it also holds the targets, their
+  weights, the forecasts and the values of the series, 4 bytes each, and the sums of every leaf of a tree: with 576 inputs and otherwise default
+  parameters, about 2 MB per leaf.
 
 `examples/gpu.py` shows how to use the CPU instead [if there is no GPU](examples.md#training-on-a-gpu).
