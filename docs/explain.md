@@ -14,6 +14,10 @@ e.importance()  # (T_out, K, inputs): the mean size of the contributions, for ev
 changes when the model gets to know an input, averaged over every order in which it could learn about them. An input that
 the model does not know yet is averaged over the training windows, which count as much as they did in training.
 
+The shapes above are those for one forecast per step and target. Quantiles and classes have an axis of their own before
+the inputs, as in what `predict` and `predict_proba` return. For a plain `(N, F)` table with `(N,)` targets, `values` is
+`(N, inputs)` and `importance()` has one number per input.
+
 ## By feature or by lag
 
 - `by="feature"`, the default, has one contribution for every feature of `X`, then one for every feature of `X_future`. With

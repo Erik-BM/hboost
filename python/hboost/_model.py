@@ -81,8 +81,8 @@ class HBoost:
         constant.
     line_trim
         Fraction of a leaf's training rows, counted from either end of the input, for which its line stays
-        flat, such as 0.01. With 0 the line reaches the most extreme row, and a slope fitted to ordinary
-        rows may carry a rare spike far beyond every target.
+        flat, such as 0.01. The number of rows is rounded down. With 0 the line reaches the most extreme row,
+        and a slope fitted to ordinary rows may carry a rare spike far beyond every target.
     monotone, monotone_future
         Inputs of ``X`` and ``X_future`` with which forecasts may only rise (1) or only fall (-1), as one
         entry per feature or ``{feature: direction}``. Every step and quantile obeys. In ``X`` this covers
