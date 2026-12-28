@@ -93,7 +93,15 @@ makes a prerelease of `main` on GitHub after every day with new commits.
 
 `hboost-cuda` is not released yet. The workflows build it, but only the nightly prereleases on GitHub hold it. Do not add an
 extra to `pyproject.toml` that names it before the project exists on PyPI: until then, anyone could upload a package of
-that name. [The plan](design/2026-12-28-cuda-plan.md#5-release) lists what a release takes.
+that name. To release it:
+
+1. Run `compare_devices.py` next to a CPU that people train on. `trajectory` and `step` should be at least 1.5 times as fast.
+2. On PyPI, add `hboost-cuda` as a pending trusted publisher: this repository, the workflow `release.yml` and the environment
+   `pypi`.
+3. In `release.yml`, upload the artifacts `cuda-*` after those of `hboost`, and add them to the GitHub release. Commit `f2bf9cf`
+   has a job for that.
+4. Add the extra `cuda = ["hboost-cuda"]`, and name `pip install "hboost[cuda]"` wherever the package is called unreleased:
+   `_device.py`, the docstring of `device`, `README.md`, `docs/gpu.md`, `packages/cuda/README.md` and `CHANGELOG.md`.
 
 [Read the Docs](https://app.readthedocs.org/projects/hboost/) builds the documentation by itself, set up in
 `.readthedocs.yaml`: [`latest`](https://hboost.readthedocs.io/en/latest/) from `main`, and
