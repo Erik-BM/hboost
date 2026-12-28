@@ -387,7 +387,7 @@ class HBoost:
             return another()
 
         model = train_core(chosen, on_round)
-        # One from the GPU is of another class. JSON keeps every number exactly.
+        # One from the GPU is of another class. JSON keeps every number exactly, but not the starting loss.
         self._model = model if core is _core else _core.Model.from_json(model.to_json())
         if chosen:
             chosen["n_estimators"] = max(len(losses["train"]), 1)
@@ -399,7 +399,7 @@ class HBoost:
         self._sizes = sizes
         self._shape = (horizon, n_targets)
         self.evals_result_ = losses
-        start = self._model.start_loss
+        start = model.start_loss
         self._start_loss = None if start is None else start * units[1]
         self.n_trees_ = self._model.n_trees
         self.n_rounds_ = self._model.n_rounds

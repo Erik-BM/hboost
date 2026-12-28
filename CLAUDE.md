@@ -47,8 +47,10 @@ targets belong to which tree of a round, and `objective.rs` holds the losses.
   step added to all later ones (`Causal`). Most code in `booster.rs` depends on it, so test a change with all three.
 - Splits are searched on a random projection of the gradients, whose width `W` (`sketch_dim`) is a const generic. Leaf
   values use every output.
-- With the feature `cuda`, `Grower::scan` leaves the histograms of large leaves to `cuda/gpu.rs`. Without it, `cuda/absent.rs` stands in, so
-  `grower.rs` has one version of the code. CI has no GPU.
+- With the feature `cuda`, training on the GPU takes one of two ways. If `Model::fits_gpu` says so, `Trainer` in `cuda/train.rs` does whole rounds, and
+  `train.cu` repeats the gradients, split search and leaves of the CPU: change both together. Otherwise `Grower::scan` leaves the histograms of large
+  leaves to `cuda/gpu.rs`. Without the feature, `cuda/absent.rs` stands in for both. CI has no GPU.
+- `Grower` decides which leaves to split through the trait `Place`, which hides whether rows and histograms are on the CPU (`Local`) or the GPU.
 - `leaves.rs` adds up the outputs of a leaf in blocks of eight, but quantiles one by one. How many are in a block must not
   change a sum, bit for bit.
 - Every tree of a round draws from an `Rng::stream` of its own, so that no step depends on how many follow it.

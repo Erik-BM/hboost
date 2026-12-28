@@ -1,9 +1,10 @@
 //! These need an NVIDIA GPU.
 
+use super::clock::{Clock, Cpu};
 use super::*;
-use crate::booster::fit_with;
+use crate::booster::{fit_with, Progress};
 use crate::data::Windows;
-use crate::grower::{Column, Layout, Scanned, Table, GROUP};
+use crate::grower::{Column, Layout, Node, Scanned, Table, GROUP};
 use crate::rng::Rng;
 use crate::{Failure, FitData, GrowPolicy, Model, Objective, Params, Strategy};
 use rayon::prelude::*;
@@ -279,7 +280,9 @@ struct Series {
     x: Windows,
     future: Windows,
     y: Vec<f32>,
+    weight: Option<Vec<f32>>,
     horizon: usize,
+    n_targets: usize,
 }
 
 impl Series {
@@ -307,24 +310,50 @@ impl Series {
             x: Windows::new(past.collect(), 2, n, length, 1).unwrap(),
             future: Windows::new(known.collect(), 1, n, horizon, 1).unwrap(),
             y: y.collect(),
+            weight: None,
             horizon,
+            n_targets: 1,
+        }
+    }
+
+    /// The same with every step split into two targets, some of them missing, and with weights, of
+    /// which some are zero.
+    fn uneven(mut self) -> Self {
+        let mut rng = Rng::new(8);
+        self.horizon /= 2;
+        self.n_targets = 2;
+        let known = self.future.values.clone();
+        let (n, stride) = (self.x.n_samples, 1);
+        let known = known[..(n - 1) * stride + self.horizon].to_vec();
+        self.future = Windows::new(known, 1, n, self.horizon, stride).unwrap();
+        let weight = |_| match rng.below(10) {
+            0 => 0.0,
+            _ => rng.unit() as f32,
+        };
+        self.weight = Some((0..self.y.len()).map(weight).collect());
+        for y in self.y.iter_mut().step_by(7) {
+            *y = f32::NAN;
+        }
+        self
+    }
+
+    fn data(&self) -> FitData<'_> {
+        FitData {
+            x: &self.x,
+            future: Some(&self.future),
+            y: &self.y,
+            weight: self.weight.as_deref(),
+            init: None,
+            horizon: self.horizon,
+            n_targets: self.n_targets,
         }
     }
 
     fn train(&self, params: &Params, gpu: Option<Tuning>) -> Result<(Model, f64), Failure> {
-        let data = FitData {
-            x: &self.x,
-            future: Some(&self.future),
-            y: &self.y,
-            weight: None,
-            init: None,
-            horizon: self.horizon,
-            n_targets: 1,
-        };
         let mut loss = f64::NAN;
         let model = fit_with(
             params,
-            &data,
+            &self.data(),
             None,
             &mut |p| {
                 loss = p.train_loss;
@@ -339,7 +368,9 @@ impl Series {
 /// Gives the GPU all leaves but tiny ones.
 const EAGER: Tuning = Tuning {
     shared: 16 << 10,
+    shared_whole: 8 << 10,
     least: 1000,
+    searchers: 256,
 };
 
 /// One set of parameters for each way that leaves reach the GPU.
@@ -418,6 +449,137 @@ fn the_loss_is_close_to_that_of_the_cpu() {
     }
 }
 
+/// Parameters with which the GPU does whole rounds.
+fn whole() -> Vec<(&'static str, Params)> {
+    let base = Params {
+        n_estimators: 15,
+        learning_rate: 0.2,
+        target_features: vec![0],
+        ..Params::default()
+    };
+    let with = |change: fn(&mut Params)| {
+        let mut params = base.clone();
+        change(&mut params);
+        params
+    };
+    vec![
+        ("plain", base.clone()),
+        ("causal", with(|p| p.strategy = Strategy::Causal)),
+        (
+            "causal, huber",
+            with(|p| (p.strategy, p.objective) = (Strategy::Causal, Objective::Huber(0.5))),
+        ),
+        (
+            "huber, penalties",
+            with(|p| {
+                p.objective = Objective::Huber(0.5);
+                (p.lambda_l1, p.lambda_l2, p.min_leaf_weight) = (3.0, 5.0, 10.0);
+            }),
+        ),
+        ("constant leaves", with(|p| p.linear_leaves = false)),
+        (
+            "lines at the ends, monotone",
+            with(|p| {
+                (p.linear_leaves, p.extrapolate) = (false, true);
+                (p.monotone, p.monotone_future) = (vec![1, 0], vec![-1]);
+            }),
+        ),
+        (
+            "lines beyond the ends, monotone",
+            with(|p| {
+                p.extrapolate = true;
+                (p.monotone, p.monotone_future) = (vec![1, 0], vec![-1]);
+            }),
+        ),
+        (
+            "noise",
+            with(|p| (p.random_strength, p.colsample_split) = (1.0, 0.4)),
+        ),
+        (
+            "symmetric, noise",
+            with(|p| {
+                p.grow_policy = GrowPolicy::Symmetric;
+                (p.random_strength, p.colsample_split) = (1.0, 0.4);
+                p.monotone = vec![1, 0];
+            }),
+        ),
+        (
+            "samples",
+            with(|p| {
+                (p.subsample, p.bagging_temperature) = (0.6, 1.0);
+                (p.colsample, p.colsample_gain) = (0.5, 0.2);
+            }),
+        ),
+        (
+            "tiny leaves",
+            with(|p| (p.min_samples_leaf, p.max_leaves) = (1, 200)),
+        ),
+        (
+            "few levels, one axis",
+            with(|p| (p.max_leaves, p.max_depth, p.sketch_dim) = (0, 3, 1)),
+        ),
+        (
+            "many bins and axes",
+            with(|p| (p.max_bins, p.sketch_dim) = (254, 16)),
+        ),
+    ]
+}
+
+#[test]
+fn whole_rounds_do_the_same_as_the_cpu() {
+    let even = Series::new(3000, 48, 6);
+    // More than one block of rows, whose last one is not full.
+    let long = Series::new(9000, 24, 6);
+    let uneven = Series::new(3000, 48, 6).uneven();
+    let mut parted = 0;
+    for (kind, series) in [("even", even), ("long", long), ("uneven", uneven)] {
+        for (name, params) in whole() {
+            let (cpu_model, cpu) = series.train(&params, None).unwrap();
+            let (gpu_model, gpu) = series.train(&params, Some(Tuning::default())).unwrap();
+            assert!(gpu_model.fits_gpu(), "{name}");
+            let predict = |m: &Model| m.predict(&series.x, Some(&series.future)).unwrap();
+            let (a, b) = (predict(&cpu_model), predict(&gpu_model));
+            let apart = a.iter().zip(&b).map(|(a, b)| f64::from((a - b).abs()));
+            let apart = apart.sum::<f64>() / a.len() as f64;
+            let loss = (gpu / cpu - 1.0).abs();
+            println!("{kind}, {name}: loss {loss:.1e} apart, forecasts {apart:.1e}");
+            assert_eq!(cpu_model.n_trees(), gpu_model.n_trees());
+            assert!(loss < 1e-2, "{kind}, {name}: {gpu} and {cpu}");
+            match parting(&cpu_model, &gpu_model) {
+                None => assert!(apart < 1e-6, "{kind}, {name}: {apart} apart"),
+                Some((tree, [a, b])) => {
+                    println!("  they part in tree {tree}, at gains of {a} and {b}");
+                    assert!((a / b - 1.0).abs() < 1e-4, "{kind}, {name}: {a} and {b}");
+                    parted += 1;
+                }
+            }
+        }
+    }
+    assert!(parted < 5, "{parted} models part from those of the CPU");
+}
+
+/// The first tree in which two models split differently, with the gains of both there. The GPU
+/// rounds gradients, so of two splits that are about as good it may take the other one, and all
+/// that follows is different.
+fn parting(a: &Model, b: &Model) -> Option<(usize, [f64; 2])> {
+    let what = |n: &Node| (n.col, n.threshold, n.missing_left);
+    let trees = a.trees.iter().zip(&b.trees).enumerate();
+    trees
+        .flat_map(|(t, (a, b))| a.nodes.iter().zip(&b.nodes).map(move |pair| (t, pair)))
+        .find(|(_, (a, b))| what(a) != what(b))
+        .map(|(t, (a, b))| (t, [a.gain, b.gain]))
+}
+
+#[test]
+fn whole_rounds_are_the_same_every_time() {
+    let series = Series::new(9000, 24, 6).uneven();
+    for (name, params) in whole() {
+        let tuning = Some(Tuning::default());
+        let run = || series.train(&params, tuning).unwrap().0.to_json();
+        assert!(run() == run(), "{name}");
+    }
+}
+
 #[test]
 fn two_runs_give_the_same_model() {
     let series = Series::new(4000, 48, 6);
@@ -482,6 +644,7 @@ fn time_of_each_part() {
             let tuning = Tuning {
                 shared: kilobytes << 10,
                 least: 0,
+                ..Tuning::default()
             };
             let mut gpu = Gpu::new(&table, 4, n_bins, tuning).unwrap();
             let mut best = [f64::MAX; 5];
@@ -515,5 +678,136 @@ fn time_of_each_part() {
                 cpu / leaf
             );
         }
+    }
+}
+
+/// Milliseconds per round, without the first ones, which also copy the data and reserve memory. The
+/// clock runs in the others if `timed`.
+fn time_of_rounds(series: &Series, params: &Params, gpu: Option<Tuning>, timed: bool) -> Rounds {
+    const FIRST: usize = 2;
+    let (mut done, mut start, mut end) = (0, Instant::now(), Instant::now());
+    let mut on_round = |_: Progress| {
+        end = Instant::now();
+        done += 1;
+        if done == FIRST {
+            if timed {
+                Clock::start();
+            }
+            start = Instant::now();
+        }
+        true
+    };
+    fit_with(params, &series.data(), None, &mut on_round, gpu).unwrap();
+    let rounds = (done - FIRST) as f64;
+    Rounds {
+        total: end.duration_since(start).as_secs_f64() * 1e3 / rounds,
+        rounds,
+        clock: Clock::stop(),
+    }
+}
+
+struct Rounds {
+    total: f64,
+    rounds: f64,
+    clock: Option<Clock>,
+}
+
+impl Rounds {
+    /// Prints where the time goes, and returns how long the GPU was busy.
+    fn print(&self) {
+        let clock = self.clock.as_ref().unwrap();
+        let sum = |times: &mut dyn Iterator<Item = f64>| {
+            let (n, all) = times.fold((0, 0.0), |(n, all), t| (n + 1, all + t));
+            (n as f64 / self.rounds, all / self.rounds)
+        };
+        let line = |name: &str, n: f64, ms: f64| {
+            let share = 100.0 * ms / self.total;
+            println!("    {name:26}{n:8.1}{ms:10.2}{share:8.0}%");
+        };
+        println!("    {:26}{:>8}{:>10}{:>9}", "", "times", "ms", "of round");
+        let gpu = clock.gpu().unwrap();
+        let mut names: Vec<&str> = gpu.iter().map(|g| g.0).collect();
+        names.sort();
+        names.dedup();
+        let of = |name| sum(&mut gpu.iter().filter(|g| g.0 == name).map(|g| g.1));
+        let mut parts: Vec<_> = names.into_iter().map(|name| (name, of(name))).collect();
+        parts.sort_by(|a, b| b.1 .1.total_cmp(&a.1 .1));
+        println!("  GPU");
+        for (name, (n, ms)) in parts {
+            line(name, n, ms);
+        }
+        let busy = sum(&mut gpu.iter().map(|g| g.1)).1;
+        line("nothing to do", 0.0, self.total - busy);
+        println!("  CPU, at the same time");
+        let mut known = 0.0;
+        for (part, name) in [
+            (Cpu::Reserve, "reserving memory"),
+            (Cpu::Send, "copying to the GPU"),
+            (Cpu::Start, "starting work on the GPU"),
+            (Cpu::Wait, "waiting for results"),
+        ] {
+            let (n, ms) = sum(&mut clock.cpu.iter().filter(|c| c.0 == part).map(|c| c.1));
+            line(name, n, ms);
+            known += ms;
+        }
+        line("everything else", 0.0, self.total - known);
+    }
+}
+
+/// Run it alone, with `--release` and `--nocapture`.
+#[test]
+#[ignore = "measures time, so it needs an idle machine"]
+fn time_of_whole_rounds() {
+    let gpu = Some(Tuning::default());
+    let of = |strategy, grow_policy, rounds: usize| Params {
+        strategy,
+        grow_policy,
+        n_estimators: rounds + 2,
+        target_features: vec![0],
+        ..Params::default()
+    };
+    let (leaf, level) = (GrowPolicy::Leafwise, GrowPolicy::Symmetric);
+    let cases = [
+        ("trajectory", of(Strategy::Trajectory, leaf, 20)),
+        ("symmetric trees", of(Strategy::Trajectory, level, 20)),
+        ("causal", of(Strategy::Causal, leaf, 2)),
+    ];
+    let largest: usize = std::env::var("WINDOWS").map_or(100_000, |n| n.parse().unwrap());
+    let threads = rayon::current_num_threads();
+    println!("ms per round, 576 inputs, 24 steps, {threads} threads of the CPU\n");
+    let series = Series::new(largest, 276, 24);
+    for (name, params) in &cases {
+        let plain = time_of_rounds(&series, params, gpu, false).total;
+        let timed = time_of_rounds(&series, params, gpu, true);
+        println!(
+            "{name}, {largest} windows: {plain:.1}, or {:.1} with the clock",
+            timed.total
+        );
+        timed.print();
+        let with = |tuning| time_of_rounds(&series, params, Some(tuning), false).total;
+        print!("  by threads that search a column:");
+        for searchers in [16, 32, 64, 256] {
+            let tuning = Tuning {
+                searchers,
+                ..Tuning::default()
+            };
+            print!("  {searchers}: {:.1}", with(tuning));
+        }
+        print!("\n  by KB that a block of histograms shares:");
+        for kilobytes in [4, 8, 16, 32] {
+            let tuning = Tuning {
+                shared_whole: kilobytes << 10,
+                ..Tuning::default()
+            };
+            print!("  {kilobytes}: {:.1}", with(tuning));
+        }
+        println!("\n");
+    }
+    println!("{:>10}{:>8}{:>8}   trajectory", "windows", "cpu", "gpu");
+    for n in [1000, 4000, 16_000].into_iter().filter(|&n| n < largest) {
+        let series = Series::new(n, 276, 24);
+        let [cpu, gpu] =
+            [None, gpu].map(|on| time_of_rounds(&series, &cases[0].1, on, false).total);
+        println!("{n:10}{cpu:8.1}{gpu:8.1}");
     }
 }

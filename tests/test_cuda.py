@@ -33,7 +33,8 @@ def fit(w, **params):
 @pytest.mark.parametrize("strategy", STRATEGIES)
 def test_forecasts_are_close_to_those_of_the_cpu(windows, strategy):
     cpu, gpu = (fit(windows, strategy=strategy, device=device) for device in ("cpu", "cuda"))
-    assert gpu.evals_result_["train"] == pytest.approx(cpu.evals_result_["train"], rel=1e-3)
+    # Where two splits are almost equally good, the rounding can change the choice, and all trees after it differ.
+    assert gpu.evals_result_["train"] == pytest.approx(cpu.evals_result_["train"], rel=5e-3)
     inputs = windows.X[-500:], windows.X_future[-500:]
     apart = np.abs(gpu.predict(inputs[0], X_future=inputs[1]) - cpu.predict(inputs[0], X_future=inputs[1]))
     assert apart.mean() < 0.02 * windows.y.std()

@@ -1,13 +1,13 @@
 use crate::binning::Binner;
 use crate::channels::{aligned, BinnedChannel, BIN_SAMPLE};
-use crate::cuda::{Gpu, Tuning};
+use crate::cuda::{self, Gpu, Trainer, Tuning};
 use crate::data::Windows;
 use crate::features::{Channel, Stat};
-use crate::grower::{step_bins, Cell, Column, Grower, Grown, Layout, Node, Table, Tree};
+use crate::grower::{step_bins, Cell, Column, Grower, Layout, Node, Table, Tree};
 use crate::leaves::{LeafFit, LeafFitter};
 use crate::monotone::enforce;
 use crate::objective::softmax;
-use crate::params::{Params, Strategy};
+use crate::params::{Objective, Params, Strategy};
 use crate::rng::Rng;
 use crate::sampling::{bag_weights, projection, sample_rows, Candidates, Draw, Gains};
 use crate::targets::Targets;
@@ -647,6 +647,48 @@ impl Model {
         (rows, draw)
     }
 
+    /// Whether the GPU can do whole rounds with these parameters.
+    pub(crate) fn fits_gpu(&self) -> bool {
+        let p = &self.params;
+        p.strategy != Strategy::Step
+            && matches!(p.objective, Objective::L2 | Objective::Huber(_))
+            && !p.chain
+            && p.line_trim == 0.0
+    }
+
+    /// A GPU that does whole rounds.
+    fn trainer(
+        &self,
+        table: &Table,
+        targets: &Targets,
+        hess: &[Vec<f32>],
+        pred: &[f32],
+        width: usize,
+        tuning: Tuning,
+    ) -> std::result::Result<Trainer, String> {
+        let train = &targets.train;
+        let stages = hess.iter().enumerate().map(|(stage, hess)| cuda::Stage {
+            hess,
+            row_weight: train.weight.map_or(vec![], |given| {
+                let rows = (0..table.n_rows()).into_par_iter();
+                rows.map(|r| targets.row_weight(given, r, stage)).collect()
+            }),
+            outputs: targets.outputs[stage].iter().map(|o| o.1 as u32).collect(),
+            first: targets.outputs[stage][0].1,
+        });
+        let start = cuda::Start {
+            table,
+            width,
+            max_bins: self.params.max_bins + 1,
+            objective: &self.params.objective,
+            y: train.y,
+            weight: train.weight,
+            pred,
+            stages: stages.collect(),
+        };
+        Trainer::new(start, tuning)
+    }
+
     /// The gradients of every row, mapped onto the axes of the sketch.
     fn gradients<const W: usize>(
         &self,
@@ -706,11 +748,16 @@ impl Model {
         gains: &mut Gains,
         pool: &mut Vec<Vec<Cell<W>>>,
         gpu: Option<&Mutex<Gpu>>,
+        trainer: Option<&mut Trainer>,
     ) -> Tree {
         let screen = |(keep, seed)| draw.candidates.screen(gains, keep, seed);
         let screened = draw.screen.map(screen);
         let candidates = screened.as_ref().unwrap_or(&draw.candidates);
-        let grad = self.gradients(targets, draw, table.n_rows(), pred);
+        // The GPU has gradients of its own.
+        let grad = match trainer {
+            Some(_) => vec![],
+            None => self.gradients(targets, draw, table.n_rows(), pred),
+        };
         // The scores of a sketch add up the gradients of many outputs, with random signs.
         let sketched = (targets.dims as f64 / W as f64).max(1.0).sqrt();
         let grower = Grower {
@@ -727,30 +774,40 @@ impl Model {
             seed: draw.seed,
             gpu,
         };
-        let grown = grower.grow(rows, pool);
+        let (nodes, leaves, weights) = match trainer {
+            Some(trainer) => {
+                let (projection, bag) = (&draw.projection, &draw.bag);
+                let fitted = trainer.fit_tree(self, &grower, draw.stage, projection, bag, rows);
+                // `boost` gives up after a tree that failed.
+                fitted.unwrap_or_else(|| (vec![], vec![(vec![0.0; targets.dims], None)], vec![0.0]))
+            }
+            None => {
+                let grown = grower.grow(rows, pool);
+                let fitter = LeafFitter::new(self, table, targets, draw.stage, &draw.bag, pred);
+                let weight = |r: &Vec<u32>| r.iter().map(|&r| draw.hess[r as usize] as f64).sum();
+                let weights: Vec<f64> = grown.leaves.iter().map(weight).collect();
+                let leaves = fitter.fit_all(&grown);
+                (grown.nodes, leaves, weights)
+            }
+        };
         if self.params.colsample_gain < 1.0 {
-            for node in &grown.nodes {
+            for node in &nodes {
                 *gains.entry(node.col).or_default() += node.gain;
             }
         }
-        let leaves =
-            LeafFitter::new(self, table, targets, draw.stage, &draw.bag, pred).fit_all(&grown);
-        self.assemble(grown, leaves, &draw.hess)
+        self.assemble(nodes, leaves, &weights)
     }
 
-    /// Puts a grown tree and the fits of its leaves together.
-    fn assemble(&self, grown: Grown, leaves: Vec<LeafFit>, hess: &[f32]) -> Tree {
+    /// Puts a grown tree, the fits of its leaves and the weights of their rows together.
+    fn assemble(&self, nodes: Vec<Node>, leaves: Vec<LeafFit>, weights: &[f64]) -> Tree {
         let (dims, rate) = (self.leaf_outputs(), self.params.learning_rate);
         let mut tree = Tree {
-            nodes: grown.nodes,
+            nodes,
             values: vec![],
             lines: vec![],
             slopes: vec![],
-            weights: vec![],
+            weights: weights.iter().map(|&w| w as f32).collect(),
         };
-        let weight = |rows: &Vec<u32>| rows.iter().map(|&r| hess[r as usize] as f64).sum();
-        let weights: Vec<f64> = grown.leaves.iter().map(weight).collect();
-        tree.weights = weights.iter().map(|&w| w as f32).collect();
         let lines = leaves.iter().any(|l| l.1.is_some());
         for (values, line) in leaves {
             let shrunk = |v: Vec<f32>| v.into_iter().map(|v| v * rate);
@@ -762,7 +819,7 @@ impl Model {
             }
         }
         if self.params.constrained() {
-            enforce(&mut tree, dims, &weights, &|col| self.sign(col));
+            enforce(&mut tree, dims, weights, &|col| self.sign(col));
         }
         tree
     }
@@ -786,11 +843,18 @@ impl Model {
             .map(|stage| targets.hess(stage, table.n_rows()))
             .collect();
 
+        let mut pred = self.start(train.x, train.init);
+        let (whole, part) = match self.fits_gpu() {
+            true => (gpu, None),
+            false => (None, gpu),
+        };
+        let on_gpu = |tuning| self.trainer(&table, &targets, &hess, &pred, W, tuning);
+        // With one, `pred` stays as it is, and its forecasts are the current ones.
+        let mut trainer = whole.map(on_gpu).transpose()?;
         // No input has more bins than this, with the one for missing values.
         let on_gpu = |tuning| Gpu::new(&table, W, params.max_bins + 1, tuning).map(Mutex::new);
-        let gpu = gpu.map(on_gpu).transpose()?;
+        let gpu = part.map(on_gpu).transpose()?;
         let gpu = gpu.as_ref();
-        let mut pred = self.start(train.x, train.init);
         let mut held_out =
             eval.map(|e| (e, self.table(e.x, e.future, None), self.start(e.x, e.init)));
         self.start_loss = held_out.as_ref().map(|(e, _, p)| self.loss(e, p));
@@ -845,24 +909,34 @@ impl Model {
                     for (k, pred) in without.iter_mut().enumerate() {
                         let seen = rows.iter().copied().filter(|&r| fold(r as usize) != k);
                         let (seen, gains) = (seen.collect(), &mut gains_without[k][stage]);
-                        let tree = self
-                            .fit_tree(&table, &targets, &draw, seen, pred, gains, &mut pool, gpu);
+                        let tree = self.fit_tree(
+                            &table, &targets, &draw, seen, pred, gains, &mut pool, gpu, None,
+                        );
                         self.add_stage(&table, &[&tree], stage, pred);
                     }
                     let gains = &mut gains[stage];
-                    let tree =
-                        self.fit_tree(&table, &targets, &draw, rows, &pred, gains, &mut pool, gpu);
+                    let on_gpu = trainer.as_mut();
+                    let tree = self.fit_tree(
+                        &table, &targets, &draw, rows, &pred, gains, &mut pool, gpu, on_gpu,
+                    );
                     grew |= !tree.nodes.is_empty();
                     saw_all &= all;
                     look_again[stage] = tree.nodes.is_empty() && !all;
                     self.trees.push(tree);
                     let tree = [self.trees.last().unwrap()];
-                    self.add_stage(&table, &tree, stage, &mut pred);
+                    match &mut trainer {
+                        Some(trainer) => trainer.add_tree(&table, tree[0], stage),
+                        None => self.add_stage(&table, &tree, stage, &mut pred),
+                    }
                     if let Some((_, table, p)) = &mut held_out {
                         self.add_stage(table, &tree, stage, p);
                     }
                 }
-                let last_loss = std::mem::replace(&mut train_loss, self.loss(train, &pred));
+                let loss = match &mut trainer {
+                    Some(trainer) => trainer.loss(),
+                    None => self.loss(train, &pred),
+                };
+                let last_loss = std::mem::replace(&mut train_loss, loss);
                 let moved = train_loss < last_loss * (1.0 - 1e-6);
                 if !grew && saw_all && exact && !moved {
                     self.trees.truncate((round - 1) * stages);
@@ -881,7 +955,8 @@ impl Model {
                     eval_loss,
                 })
             });
-            if let Some(error) = gpu.and_then(|g| g.lock().unwrap().error()) {
+            let error = gpu.and_then(|g| g.lock().unwrap().error());
+            if let Some(error) = error.or_else(|| trainer.as_ref()?.error()) {
                 return Err(error);
             }
             let go = progress.is_some_and(&mut *on_round);

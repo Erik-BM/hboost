@@ -193,14 +193,7 @@ impl Objective {
                 zz[l] += (w[l] * z * z) as f64;
             }
         }
-        std::array::from_fn(|l| match (total[l] > 0.0, zz[l] > 0.0) {
-            (true, true) => {
-                let slope = pull[l] / zz[l];
-                (slope, slope * pull[l], total[l])
-            }
-            (true, false) => (0.0, 0.0, total[l]),
-            _ => (0.0, 0.0, 0.0),
-        })
+        std::array::from_fn(|l| slope_of(pull[l], zz[l], total[l]))
     }
 
     /// `slopes` of output `d` for the loss of a quantile.
@@ -257,14 +250,7 @@ impl Objective {
                 total[l] += w[l] as f64;
             }
         }
-        std::array::from_fn(|l| match total[l] > 0.0 {
-            true if penalty > 0.0 => (
-                towards_zero(sum[l] / total[l], penalty / total[l]),
-                total[l],
-            ),
-            true => (sum[l] / total[l], total[l]),
-            false => (0.0, 0.0),
-        })
+        std::array::from_fn(|l| level_of(sum[l], total[l], penalty))
     }
 
     /// `best_constant` when its absolute value costs `penalty`, given on the scale of `gradient`.
@@ -356,6 +342,27 @@ pub(crate) fn mode(res: &mut [(f32, f32)]) -> (f64, f64) {
         }
     }
     (best, total)
+}
+
+/// What `slopes` returns for an output, given how strongly its points pull at the slope, how far they
+/// are spread along the line, and their total weight.
+pub(crate) fn slope_of(pull: f64, spread: f64, total: f64) -> (f64, f64, f64) {
+    match (total > 0.0, spread > 0.0) {
+        (true, true) => {
+            let slope = pull / spread;
+            (slope, slope * pull, total)
+        }
+        (true, false) => (0.0, 0.0, total),
+        _ => (0.0, 0.0, 0.0),
+    }
+}
+
+/// What `leaf_values` returns for an output, given the weighted sum of its residuals.
+pub(crate) fn level_of(sum: f64, total: f64, penalty: f64) -> (f64, f64) {
+    match total > 0.0 {
+        true => (towards_zero(sum / total, penalty / total), total),
+        false => (0.0, 0.0),
+    }
 }
 
 /// Weight up to and including the quantile `q`, a little less to allow for rounding.
