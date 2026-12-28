@@ -197,6 +197,29 @@ impl PyModel {
             .map_err(invalid)?;
         Ok(out.into_pyarray(py))
     }
+
+    /// `(base, values, forecast)`
+    #[allow(clippy::too_many_arguments)]
+    fn explain<'py>(
+        &self,
+        py: Python<'py>,
+        x: RawWindows,
+        future: Option<RawWindows>,
+        init: Option<PyReadonlyArray1<'py, f32>>,
+        groups: Vec<Option<usize>>,
+        n_groups: usize,
+        n_jobs: usize,
+    ) -> PyResult<[Bound<'py, PyArray1<f32>>; 3]> {
+        let x = windows(&x)?;
+        let future = future.as_ref().map(windows).transpose()?;
+        let init = optional(&init)?;
+        let (future, init) = (future.as_ref(), init.as_deref());
+        let run = || self.0.explain(&x, future, init, &groups, n_groups);
+        let out = py
+            .detach(|| with_threads(n_jobs, &AtomicBool::new(false), run))?
+            .map_err(invalid)?;
+        Ok([out.base, out.values, out.forecast].map(|v| v.into_pyarray(py)))
+    }
 }
 
 #[pymodule]

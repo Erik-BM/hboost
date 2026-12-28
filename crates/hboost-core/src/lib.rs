@@ -6,6 +6,7 @@
 mod binning;
 mod booster;
 mod data;
+mod explain;
 mod features;
 mod grower;
 mod monotone;
@@ -16,6 +17,7 @@ mod rng;
 pub use binning::Binner;
 pub use booster::{fit, Feature, FitData, Importance, Model, Progress};
 pub use data::Windows;
+pub use explain::Explanation;
 pub use features::{Channel, Stat};
 pub use params::{Baseline, BoostFrom, ClassLoss, GrowPolicy, Objective, Params, Strategy};
 

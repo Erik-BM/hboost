@@ -75,7 +75,7 @@ const OWN_FUTURE: usize = 3;
 const FIRST_SEASON: usize = 4;
 
 #[derive(Clone, Copy)]
-struct Slot {
+pub(crate) struct Slot {
     anchor: u32,
     /// Added with wrap-around, so that lags can count backwards.
     offset: usize,
@@ -194,7 +194,7 @@ impl Table {
         }
     }
 
-    fn slot(&self, col: Column) -> Slot {
+    pub fn slot(&self, col: Column) -> Slot {
         let past = |c: u32| self.past[c as usize].expect("channel is binned");
         let future = |f: u32| self.future[f as usize].expect("feature is binned");
         let (anchor, offset) = match col {
@@ -225,6 +225,19 @@ impl Table {
             anchor: anchor as u32,
             offset,
         }
+    }
+
+    /// Where `row` reads its bin, and its value if those are kept.
+    fn position(&self, slot: Slot, row: usize) -> usize {
+        (self.anchors[slot.anchor as usize][row] as usize).wrapping_add(slot.offset)
+    }
+
+    pub fn bin(&self, slot: Slot, row: usize) -> u8 {
+        self.bins[self.position(slot, row)]
+    }
+
+    pub fn value(&self, slot: Slot, row: usize) -> f32 {
+        self.raw[self.position(slot, row)]
     }
 
     /// Calls `f(k, bin)` for the `k`-th entry of `rows`.
@@ -392,7 +405,7 @@ pub(crate) struct Node {
 
 impl Node {
     #[inline]
-    fn goes_left(&self, bin: u8) -> bool {
+    pub fn goes_left(&self, bin: u8) -> bool {
         if bin == 0 {
             self.missing_left
         } else {
@@ -412,6 +425,9 @@ pub(crate) struct Tree {
     /// Like `values`, per unit of the line's input.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub slopes: Vec<f32>,
+    /// Per leaf how much its training rows count together; empty in models saved before it was kept.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub weights: Vec<f32>,
 }
 
 /// Where a leaf varies with an input instead of being constant.
