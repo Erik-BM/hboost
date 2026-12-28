@@ -1,10 +1,14 @@
 # Changelog
 
-## Unreleased
+## 0.1.0
+
+First release. The rest of this section is for users of earlier builds from source.
 
 Training, data preparation and prediction are faster. Apart from the fixes below, models and forecasts are the same as before, bit for bit.
 
 New: `colsample_gain=0.2` restricts nine of ten rounds to a fifth of the inputs, mostly those that gained the most so far. With hundreds of lags this trains about twice as fast. It is off by default.
+
+New: `boost_from` chooses the constant that training starts from.
 
 Fixes that change results:
 
@@ -17,7 +21,3 @@ Other fixes:
 
 - `Thief`, `Ensembler` and the classifiers stay as they were when a refit fails.
 - `rolling_origin_splits` refuses a number or size of splits below one.
-
-## 0.1.0
-
-First release.

@@ -56,5 +56,6 @@ uv pip install --python .venv/docs -r docs/requirements.txt
 ## Releases
 
 The version is in `Cargo.toml` only. To release, set it there, move the "Unreleased" changes in `CHANGELOG.md` under that
-version, and push a tag such as `v0.1.0`. The Release workflow then builds and tests the packages and makes a GitHub
-release. The Nightly workflow makes a prerelease of `main` after every day with new commits. Nothing goes to PyPI.
+version, and push a tag such as `v0.1.0`. The Release workflow then builds and tests the packages, uploads them to PyPI
+and makes a GitHub release. A version on PyPI cannot be replaced, so run the workflow by hand first: that only builds and
+tests. The Nightly workflow makes a prerelease of `main` on GitHub after every day with new commits.
