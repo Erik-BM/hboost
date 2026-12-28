@@ -30,19 +30,20 @@ How much the GPU does depends on the model:
 Preparing the data stays on the CPU, and so does the loss of the data that early stopping watches. With few windows, starting work on the GPU can take
 longer than the work itself, so expect a gain only from tens of thousands of windows on.
 
-Training on 100 000 windows of 576 inputs, with a Tesla T4 and the 4 threads of the slow CPU next to it. In all of these, the GPU only did large
-leaves; whole rounds have not been timed yet:
+Training on 100 000 windows of 576 inputs, with a Tesla T4 and the 4 threads of the slow CPU next to it:
 
-| Model | CPU | GPU | |
-|---|---|---|---|
-| `trajectory` | 15.6 s | 8.1 s | 1.9 times as fast |
-| `trajectory`, `objective="l1"` | 27.2 s | 19.6 s | 1.4 times |
-| `trajectory`, 3 quantiles | 57.4 s | 50.2 s | 1.1 times |
-| `step` | 47.8 s | 21.3 s | 2.2 times |
-| `step`, `neighbors=1` | 241.9 s | 101.3 s | 2.4 times |
-| `causal`, only 5 rounds | 16.4 s | 8.1 s | 2.0 times |
+| Model | On the GPU | CPU | GPU | |
+|---|---|---|---|---|
+| `trajectory` | whole rounds | 15.6 s | 3.0 s | 5.2 times as fast |
+| `trajectory`, `objective="huber"` | whole rounds | 16.1 s | 3.0 s | 5.3 times |
+| `trajectory`, `grow_policy="symmetric"` | whole rounds | 13.9 s | 3.9 s | 3.5 times |
+| `causal`, only 5 rounds | whole rounds | 16.5 s | 3.3 s | 5.0 times |
+| `trajectory`, `objective="l1"` | large leaves | 26.8 s | 20.6 s | 1.3 times |
+| `trajectory`, 3 quantiles | large leaves | 57.2 s | 53.8 s | 1.1 times |
+| `step` | large leaves | 48.4 s | 21.7 s | 2.2 times |
+| `step`, `neighbors=1` | large leaves | 255.6 s | 99.7 s | 2.6 times |
 
-The times are for 50 rounds, without preparing the data. `"l1"` and quantiles gain less because their leaves need medians, which stay on the CPU.
+The times are for 50 rounds, without preparing the data. `"l1"` and quantiles gain least because their leaves need medians, which stay on the CPU.
 
 A better CPU can make up for the GPU: 4 cores of another server, without any GPU, took about 5 s for `trajectory` and 22 s for `step`.
 To see how much you gain on your machine, run a script from the [repository](https://github.com/Erik-BM/hboost),
