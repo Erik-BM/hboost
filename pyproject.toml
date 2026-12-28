@@ -27,6 +27,7 @@ requires-python = ">=3.10"
 dependencies = ["numpy>=1.24"]
 
 [project.optional-dependencies]
+cuda = ["hboost-cuda"]  # From packages/cuda, released together with hboost.
 tune = ["scikit-learn>=1.2", "optuna>=3"]
 
 [project.urls]
@@ -45,4 +46,7 @@ manifest-path = "crates/hboost-py/Cargo.toml"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-markers = ["timing: measures how long training takes, so it needs an idle machine"]
+markers = [
+    "timing: measures how long training takes, so it needs an idle machine",
+    "gpu: needs hboost-cuda and an NVIDIA GPU",
+]
