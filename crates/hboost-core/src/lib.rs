@@ -6,6 +6,7 @@
 mod binning;
 mod booster;
 mod channels;
+mod cuda;
 mod data;
 mod explain;
 mod features;
@@ -21,6 +22,8 @@ mod targets;
 
 pub use binning::Binner;
 pub use booster::{fit, Feature, FitData, Importance, Model, Progress};
+#[cfg(feature = "cuda")]
+pub use booster::{fit_on_gpu, Failure};
 pub use data::Windows;
 pub use explain::Explanation;
 pub use features::{Channel, Stat};
@@ -43,7 +46,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 macro_rules! ensure {
     ($cond:expr, $($msg:tt)*) => {
         if !$cond {
-            return Err($crate::Error(format!($($msg)*)));
+            return Err($crate::Error(format!($($msg)*)).into());
         }
     };
 }

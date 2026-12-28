@@ -9,6 +9,10 @@ repository.workspace = true
 name = "_core"
 crate-type = ["cdylib"]
 
+[features]
+# Trains on an NVIDIA GPU, for the package hboost-cuda.
+cuda = ["hboost-core/cuda"]
+
 [dependencies]
 hboost-core = { path = "../hboost-core" }
 numpy = "0.30"

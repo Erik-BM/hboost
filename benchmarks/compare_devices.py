@@ -1,0 +1,102 @@
+"""Train the same models on the CPU and on an NVIDIA GPU, and check that they come out the same.
+
+    python benchmarks/compare_devices.py [--windows N] [--rounds R] [--only CASE ...]
+
+Every case trains on synthetic hourly series, as in device.py, and forecasts the latest windows, which training
+did not see. The columns are
+
+    cpu s, gpu s   seconds of all rounds but the first, so without preparing the data
+    faster         how many times as fast the GPU was
+    loss           training loss of the GPU next to that of the CPU, in percent
+    error          the same for the mean absolute error of the forecasts
+    forecasts      mean difference between the two forecasts, in percent of the spread of the target
+
+The two add up gradients with different precision. Now and then that changes a choice between two almost equal
+splits, and then forecasts differ a little while the error stays the same. The script ends with exit code 1 if a
+difference is above its limit, or if the GPU does not give the same model twice. It says nothing about speed there.
+"""
+
+import argparse
+import sys
+import time
+
+import numpy as np
+from device import HORIZON, LOOKBACK, cpu, gpu, series
+from hboost import HBoost, make_windows
+
+CASES = {
+    "trajectory": {},
+    "trajectory, l1": {"objective": "l1"},
+    "trajectory, quantiles": {"objective": "quantile", "quantiles": [0.1, 0.5, 0.9]},
+    "symmetric trees": {"grow_policy": "symmetric"},
+    "random samples": {"subsample": 0.7, "colsample": 0.5, "bagging_temperature": 1.0},
+    "step": {"strategy": "step", "seasonal_lags": [24, 168]},
+    "step, neighbors": {"strategy": "step", "neighbors": 1},
+    "causal": {"strategy": "causal"},
+}
+
+# In percent.
+MAX_LOSS, MAX_ERROR, MAX_FORECASTS = 0.1, 0.5, 2.0
+
+
+def train(params: dict, train_set: tuple, inputs: tuple) -> tuple[float, float, np.ndarray, str]:
+    """Seconds, training loss, forecasts and the trees."""
+    X, y, known = train_set
+    ends: list[float] = []
+    model = HBoost(**params).fit(X, y, X_future=known, callback=lambda *_: ends.append(time.perf_counter()))
+    forecast = model.predict(inputs[0], X_future=inputs[1])
+    return ends[-1] - ends[0], model.evals_result_["train"][-1], forecast, model.__getstate__()["_model"]
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--windows", type=int, default=100_000)
+    parser.add_argument("--rounds", type=int, default=50, help="a tenth of it for causal, which grows 24 trees in each")
+    parser.add_argument("--only", nargs="+", choices=CASES, default=list(CASES), metavar="CASE")
+    args = parser.parse_args()
+    if args.windows < 10_000:
+        parser.error("--windows must be at least 10000: smaller leaves stay on the CPU, so there is nothing to compare")
+    if args.rounds < 20:
+        parser.error("--rounds must be at least 20")
+
+    n_test = args.windows // 10
+    past, known = series(args.windows + HORIZON + n_test)
+    w = make_windows(past, LOOKBACK, HORIZON, targets=[0], future=known)
+    first, last = slice(args.windows), slice(-n_test, None)  # Without targets in common.
+    train_set, inputs = (w.X[first], w.y[first], w.X_future[first]), (w.X[last], w.X_future[last])
+    y = w.y[last][..., 0]
+
+    print(f"{args.windows} windows, {args.rounds} rounds\nCPU: {cpu()}\nGPU: {gpu()}\n")
+    print(f"{'':22}{'cpu s':>8}{'gpu s':>8}{'faster':>8}{'loss':>10}{'error':>10}{'forecasts':>11}")
+    failed = False
+    for name in args.only:
+        params = {"n_estimators": args.rounds, **CASES[name]}
+        if params.get("strategy") == "causal":
+            params["n_estimators"] //= 10
+        cpu_s, cpu_loss, cpu_forecast, _ = train(params, train_set, inputs)
+        gpu_s, gpu_loss, gpu_forecast, trees = train(params | {"device": "cuda"}, train_set, inputs)
+        again = train(params | {"device": "cuda"}, train_set, inputs)[-1]
+
+        def error(forecast: np.ndarray) -> float:
+            middle = forecast[..., forecast.shape[-1] // 2]  # The median of quantiles.
+            return float(np.abs(middle.reshape(y.shape) - y).mean())
+
+        loss = 100 * (gpu_loss / cpu_loss - 1)
+        errors = 100 * (error(gpu_forecast) / error(cpu_forecast) - 1)
+        apart = 100 * float(np.abs(gpu_forecast - cpu_forecast).mean() / y.std())
+        wrong = [
+            *(["loss"] if not abs(loss) <= MAX_LOSS else []),
+            *(["error"] if not abs(errors) <= MAX_ERROR else []),
+            *(["forecasts"] if not apart <= MAX_FORECASTS else []),
+            *(["the GPU gave two different models"] if trees != again else []),
+        ]
+        failed |= bool(wrong)
+        verdict = f"FAILED: {', '.join(wrong)}" if wrong else "ok"
+        times = f"{cpu_s:8.2f}{gpu_s:8.2f}{cpu_s / gpu_s:7.1f}x"
+        print(f"{name:22}{times}{loss:+9.3f}%{errors:+9.3f}%{apart:10.3f}%  {verdict}", flush=True)
+    print("\nFAILED: the GPU does not do the same as the CPU" if failed else "\nThe GPU does the same as the CPU")
+    sys.exit(failed)
+
+
+if __name__ == "__main__":
+    main()

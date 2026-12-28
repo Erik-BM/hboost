@@ -164,10 +164,47 @@ impl Objective {
         }
     }
 
-    /// Slope (before shrinkage) of the residuals in `(residual, z, weight)` with the first-order
-    /// loss it removes and the total weight. Residuals and `z` are centred, so an offset that the
-    /// points share does not tilt the line.
-    pub(crate) fn slope(&self, d: usize, points: &[(f32, f32, f32)]) -> (f64, f64, f64) {
+    /// Slopes (before shrinkage) of the residuals in `(residuals, z, weights)` with the first-order
+    /// loss they remove and the total weights, for several outputs at once. Residuals and `z` are
+    /// centred, so an offset that the points share does not tilt the line. Not for quantiles.
+    ///
+    /// Every output is added up in the order of the points, so its slope does not depend on `L`.
+    pub(crate) fn slopes<const L: usize>(
+        &self,
+        points: impl Iterator<Item = ([f32; L], f32, [f32; L])> + Clone,
+    ) -> [(f64, f64, f64); L] {
+        let bound = self.bound();
+        let (mut total, mut level, mut middle) = ([0.0_f64; L], [0.0_f64; L], [0.0_f64; L]);
+        for (r, z, w) in points.clone() {
+            for l in 0..L {
+                let weight = w[l] as f64;
+                total[l] += weight;
+                level[l] += r[l].clamp(-bound, bound) as f64 * weight;
+                middle[l] += z as f64 * weight;
+            }
+        }
+        let level: [f32; L] = std::array::from_fn(|l| (level[l] / total[l]) as f32);
+        let middle: [f32; L] = std::array::from_fn(|l| (middle[l] / total[l]) as f32);
+        let (mut pull, mut zz) = ([0.0_f64; L], [0.0_f64; L]);
+        for (r, z, w) in points {
+            for l in 0..L {
+                let (r, z) = (r[l] - level[l], z - middle[l]);
+                pull[l] -= (w[l] * z * (0.0 - r).clamp(-bound, bound)) as f64;
+                zz[l] += (w[l] * z * z) as f64;
+            }
+        }
+        std::array::from_fn(|l| match (total[l] > 0.0, zz[l] > 0.0) {
+            (true, true) => {
+                let slope = pull[l] / zz[l];
+                (slope, slope * pull[l], total[l])
+            }
+            (true, false) => (0.0, 0.0, total[l]),
+            _ => (0.0, 0.0, 0.0),
+        })
+    }
+
+    /// `slopes` of output `d` for the loss of a quantile.
+    pub(crate) fn quantile_slope(&self, d: usize, points: &[(f32, f32, f32)]) -> (f64, f64, f64) {
         let total: f64 = points.iter().map(|p| p.2 as f64).sum();
         if total <= 0.0 {
             return (0.0, 0.0, 0.0);
@@ -186,28 +223,48 @@ impl Objective {
         if zz <= 0.0 {
             return (0.0, 0.0, total);
         }
-        let slope = if self.quantile(d).is_some() {
-            // |r - b z| = |z| |r / z - b|, so the best slope is a weighted median of the ratios.
-            // The least-squares slope finds the point that the line turns around.
-            let start = (centred
-                .clone()
-                .map(|(r, z, w)| (w * z * r) as f64)
-                .sum::<f64>()
-                / zz) as f32;
-            let mut level: Vec<(f32, f32)> = centred
-                .clone()
-                .map(|(r, z, w)| (r - start * z, w))
-                .collect();
-            let level = Objective::L1.best_constant(0, &mut level).0 as f32;
-            let mut ratios: Vec<(f32, f32)> = centred
-                .filter(|p| p.1 != 0.0)
-                .map(|(r, z, w)| ((r - level) / z, w * z.abs()))
-                .collect();
-            Objective::L1.best_constant(0, &mut ratios).0
-        } else {
-            pull / zz
-        };
+        // |r - b z| = |z| |r / z - b|, so the best slope is a weighted median of the ratios.
+        // The least-squares slope finds the point that the line turns around.
+        let start = (centred
+            .clone()
+            .map(|(r, z, w)| (w * z * r) as f64)
+            .sum::<f64>()
+            / zz) as f32;
+        let mut level: Vec<(f32, f32)> = centred
+            .clone()
+            .map(|(r, z, w)| (r - start * z, w))
+            .collect();
+        let level = Objective::L1.best_constant(0, &mut level).0 as f32;
+        let mut ratios: Vec<(f32, f32)> = centred
+            .filter(|p| p.1 != 0.0)
+            .map(|(r, z, w)| ((r - level) / z, w * z.abs()))
+            .collect();
+        let slope = Objective::L1.best_constant(0, &mut ratios).0;
         (slope, slope * pull, total)
+    }
+
+    /// `leaf_value` of several outputs at once, for `(residuals, weights)` pairs. Not for quantiles.
+    pub(crate) fn leaf_values<const L: usize>(
+        &self,
+        points: impl Iterator<Item = ([f32; L], [f32; L])>,
+        penalty: f64,
+    ) -> [(f64, f64); L] {
+        let bound = self.bound();
+        let (mut sum, mut total) = ([0.0_f64; L], [0.0_f64; L]);
+        for (r, w) in points {
+            for l in 0..L {
+                sum[l] += r[l].clamp(-bound, bound) as f64 * w[l] as f64;
+                total[l] += w[l] as f64;
+            }
+        }
+        std::array::from_fn(|l| match total[l] > 0.0 {
+            true if penalty > 0.0 => (
+                towards_zero(sum[l] / total[l], penalty / total[l]),
+                total[l],
+            ),
+            true => (sum[l] / total[l], total[l]),
+            false => (0.0, 0.0),
+        })
     }
 
     /// `best_constant` when its absolute value costs `penalty`, given on the scale of `gradient`.
@@ -365,6 +422,29 @@ mod tests {
                 });
                 let got = value_at(&mut res, goal);
                 assert_eq!(got, want.map(|r| r.0 as f64), "{n} values, {share}");
+            }
+        }
+    }
+
+    #[test]
+    fn outputs_fitted_together_are_those_of_each_alone() {
+        const L: usize = 8;
+        let mut rng = crate::rng::Rng::new(2);
+        let mut draw = || std::array::from_fn::<f32, L, _>(|_| rng.normal() as f32);
+        let mut points: Vec<([f32; L], f32, [f32; L])> = (0..1000)
+            .map(|_| (draw(), draw()[0], draw().map(f32::abs)))
+            .collect();
+        points.iter_mut().for_each(|p| p.2[3] = 0.0); // An output without any target.
+        for objective in [Objective::L2, Objective::Huber(0.5)] {
+            let slopes = objective.slopes(points.iter().copied());
+            let pairs = points.iter().map(|&(r, _, w)| (r, w));
+            let values = objective.leaf_values(pairs, 7.0);
+            assert_eq!((slopes[3], values[3]), ((0.0, 0.0, 0.0), (0.0, 0.0)));
+            for l in 0..L {
+                let own = points.iter().map(|&(r, z, w)| ([r[l]], z, [w[l]]));
+                assert_eq!(objective.slopes(own), [slopes[l]]);
+                let mut own: Vec<_> = points.iter().map(|&(r, _, w)| (r[l], w[l])).collect();
+                assert_eq!(objective.leaf_value(l, &mut own, 7.0), values[l]);
             }
         }
     }

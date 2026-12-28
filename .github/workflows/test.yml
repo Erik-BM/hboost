@@ -18,6 +18,19 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --release -p hboost-core
 
+  # The runners have no GPU, so this only compiles what trains on one.
+  cuda:
+    runs-on: ubuntu-24.04
+    env:
+      CUDA_HOME: ${{ github.workspace }}/target/cuda
+      NVCC_PREPEND_FLAGS: -ccbin g++-12  # Toolkit 12.0 does not take newer ones.
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y g++-12
+      - run: .github/cuda-toolkit.sh "$CUDA_HOME"
+      - run: cargo clippy --workspace --all-targets --features hboost-core/cuda,hboost-py/cuda -- -D warnings
+
   python:
     runs-on: ${{ matrix.os }}
     strategy:
@@ -92,13 +105,14 @@ jobs:
   # The only check that main requires, so the jobs above can change without a change to the settings of the
   # repository. List a new job under `needs`, or nothing waits for it.
   tests:
-    needs: [rust, python, macos, examples, lint, docs]
+    needs: [rust, cuda, python, macos, examples, lint, docs]
     if: always()  # A required check that is skipped counts as passed.
     runs-on: ubuntu-latest
     steps:
-      - if: needs.macos.result == 'cancelled'
+      # GitHub shows a job that got no runner as cancelled, but passes its result on as abandoned.
+      - if: contains(fromJSON('["cancelled", "abandoned"]'), needs.macos.result)
         run: echo "::warning::Not tested on macOS, as GitHub had no runner free."
       - name: Every job passed
         env:
           RESULTS: ${{ toJSON(needs) }}
-        run: jq -e '.macos.result |= sub("cancelled"; "success") | all(.result == "success")' <<< "$RESULTS"
+        run: jq -e '.macos.result |= sub("^(cancelled|abandoned)$"; "success") | all(.result == "success")' <<< "$RESULTS"

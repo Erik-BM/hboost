@@ -87,7 +87,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with:
-          pattern: dist-*
+          pattern: dist-*  # Without hboost-cuda, which is not released yet.
           path: dist
           merge-multiple: true
       - env:

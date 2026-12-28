@@ -1,6 +1,10 @@
 //! Thin PyO3 layer; validation of shapes and parameters lives in the core or in Python.
 
-use hboost_core::{fit as core_fit, FitData, Model, Params, Progress, Windows};
+#[cfg(not(feature = "cuda"))]
+use hboost_core::fit as core_fit;
+#[cfg(feature = "cuda")]
+use hboost_core::{fit_on_gpu as core_fit, Failure};
+use hboost_core::{FitData, Model, Params, Progress, Windows};
 use numpy::{IntoPyArray, PyArray1, PyReadonlyArray1};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -10,6 +14,17 @@ use std::time::Duration;
 
 fn invalid(e: impl std::fmt::Display) -> PyErr {
     PyValueError::new_err(e.to_string())
+}
+
+#[cfg(not(feature = "cuda"))]
+use invalid as failed;
+
+#[cfg(feature = "cuda")]
+fn failed(e: Failure) -> PyErr {
+    match e {
+        Failure::Invalid(e) => invalid(e),
+        Failure::Gpu(e) => pyo3::exceptions::PyRuntimeError::new_err(e),
+    }
 }
 
 /// `(values, n_features, n_samples, length, stride)`
@@ -151,7 +166,7 @@ fn fit(
     })?;
     match raised {
         Some(e) => Err(e),
-        None => model.map(PyModel).map_err(invalid),
+        None => model.map(PyModel).map_err(failed),
     }
 }
 

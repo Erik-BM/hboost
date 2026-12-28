@@ -12,6 +12,7 @@ Setup, checks, single tests, pull requests and releases are in the contributing 
 - `crates/hboost-core`: the algorithm, in Rust without Python dependencies.
 - `crates/hboost-py`: a thin PyO3 layer, `hboost._core`. Keep logic and validation out of it.
 - `python/hboost`: the public interface, and everything that happens to the data before and after the trees.
+- `packages/cuda`: the package `hboost-cuda`, which is `hboost-py` with the feature `cuda`. `_device.py` chooses between the two.
 
 Parameters go from Python to Rust as JSON, which `Params` in `params.rs` reads. It refuses unknown fields.
 
@@ -46,8 +47,10 @@ targets belong to which tree of a round, and `objective.rs` holds the losses.
   step added to all later ones (`Causal`). Most code in `booster.rs` depends on it, so test a change with all three.
 - Splits are searched on a random projection of the gradients, whose width `W` (`sketch_dim`) is a const generic. Leaf
   values use every output.
-- `leaves.rs` adds up all outputs row by row, but goes output by output for quantiles and for trees with one output. For the
-  same loss, both ways must give the same sums, bit for bit.
+- With the feature `cuda`, `Grower::scan` leaves the histograms of large leaves to `cuda/gpu.rs`. Without it, `cuda/absent.rs` stands in, so
+  `grower.rs` has one version of the code. CI has no GPU.
+- `leaves.rs` adds up the outputs of a leaf in blocks of eight, but quantiles one by one. How many are in a block must not
+  change a sum, bit for bit.
 - Every tree of a round draws from an `Rng::stream` of its own, so that no step depends on how many follow it.
 - NaN means missing, and bin 0 holds it. `ensure!` negates its condition on purpose, so that a NaN parameter fails.
 

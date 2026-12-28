@@ -14,7 +14,7 @@ from typing import Any
 
 import numpy as np
 
-from . import _budget, _core, _transform
+from . import _budget, _core, _device, _transform
 from ._encode import Categorical, Encoders
 from ._explain import Explanation, grouped
 from ._prepare import Samples, fit_scaler, read, same_length, samples, scaled, translated, windows
@@ -169,6 +169,10 @@ class HBoost:
         out and training windows whose targets overlap it are dropped.
     n_jobs
         Threads for training and forecasting; 0 or -1 uses all cores. The model does not depend on it.
+    device
+        ``"cuda"`` trains on an NVIDIA GPU, which pays off with many windows, and needs the package
+        ``hboost-cuda``, which is not on PyPI yet. Its models can differ slightly from those of ``"cpu"``. Everything
+        else, such as ``predict``, runs on the CPU and does not need the GPU.
 
     Attributes
     ----------
@@ -243,6 +247,7 @@ class HBoost:
         validation_fraction: float = 0.1,
         seed: int = 0,
         n_jobs: int = 0,
+        device: str = "cpu",
     ) -> None:
         values = locals()
         for name in HBoost._defaults():
@@ -311,6 +316,7 @@ class HBoost:
         raise to abort.
         """
         end = None if budget is None else _budget.deadline(budget)
+        core = _device.core(self.device)
         table = np.ndim(X) == 2
         if table and X_future is not None:
             raise ValueError("a table has no X_future; add its columns to X")
@@ -352,7 +358,7 @@ class HBoost:
 
         def train_core(changed: dict[str, Any], on_round: Callable[..., bool]) -> _core.Model:
             shape = (horizon, n_targets)
-            return _core.fit(
+            return core.fit(
                 json.dumps(params | changed), train_set, eval_data, *shape, self._threads(), on_round
             )
 
@@ -380,7 +386,9 @@ class HBoost:
                 callback(round, train_loss, eval_loss)
             return another()
 
-        self._model = train_core(chosen, on_round)
+        model = train_core(chosen, on_round)
+        # One from the GPU is of another class. JSON keeps every number exactly.
+        self._model = model if core is _core else _core.Model.from_json(model.to_json())
         if chosen:
             chosen["n_estimators"] = max(len(losses["train"]), 1)
         self.budget_params_ = chosen or None
@@ -618,7 +626,7 @@ class HBoost:
     def __setstate__(self, state: dict[str, Any]) -> None:
         # Models from before these parameters took every number as it is.
         new = {"missing": None, "balance_targets": False, "target_order": "none"}
-        new |= {"chain_targets": True, "nonnegative_gaps": False, "line_trim": 0.0}
+        new |= {"chain_targets": True, "nonnegative_gaps": False, "line_trim": 0.0, "device": "cpu"}
         state = new | {"boost_from": self._defaults()["boost_from"]} | state
         if "_model" in state:
             state["_model"] = _core.Model.from_json(state["_model"])

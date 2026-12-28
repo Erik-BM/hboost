@@ -28,6 +28,7 @@ nav:
       - combined.md
       - classes.md
       - tuning.md
+      - gpu.md
       - explain.md
   - examples.md
   - benchmark.md

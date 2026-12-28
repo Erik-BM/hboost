@@ -46,4 +46,7 @@ manifest-path = "crates/hboost-py/Cargo.toml"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-markers = ["timing: measures how long training takes, so it needs an idle machine"]
+markers = [
+    "timing: measures how long training takes, so it needs an idle machine",
+    "gpu: needs hboost-cuda and an NVIDIA GPU",
+]
