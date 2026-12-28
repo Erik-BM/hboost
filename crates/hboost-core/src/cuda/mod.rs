@@ -1,96 +1,69 @@
 //! Training on an NVIDIA GPU, with the feature `cuda`.
 //!
-//! `Trainer` does whole boosting rounds, for the parameters that `Model::fits_gpu` lists. For all others,
-//! `Gpu` only does the histograms of large leaves: the bins are copied once, and for every leaf its
-//! windows go over and its histogram comes back. That works for every parameter.
+//! `Trainer` does whole boosting rounds, for every loss, strategy and parameter. The binned inputs, targets and
+//! forecasts are copied once. From then on the CPU only decides: which leaf to split next, among the best
+//! splits of every column, and what leaves hold, from sums over their rows.
 //!
-//! Both add up integers in histograms, whose sum does not depend on the order of the threads. They only
-//! do columns that are constant within a window. `Strategy::Step` has a few others.
+//! Histograms add up integers, whose sum does not depend on the order of the threads, and so do medians.
 
 #[cfg(feature = "cuda")]
 mod clock;
 #[cfg(feature = "cuda")]
-mod gpu;
+mod device;
+#[cfg(feature = "cuda")]
+mod leaves;
 #[cfg(feature = "cuda")]
 mod train;
-#[cfg(feature = "cuda")]
-pub(crate) use gpu::Gpu;
 #[cfg(feature = "cuda")]
 pub(crate) use train::Trainer;
 
 #[cfg(not(feature = "cuda"))]
 mod absent;
 #[cfg(not(feature = "cuda"))]
-pub(crate) use absent::{Gpu, Trainer};
+pub(crate) use absent::Trainer;
 
 #[cfg(all(test, feature = "cuda"))]
 mod tests;
 
-use crate::grower::{Cell, Table};
-use crate::params::Objective;
-
-/// The gradients and weights to add up.
-#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-pub(crate) enum Values<'a, const W: usize> {
-    /// Those of every window of the table, which are the same for all leaves of a tree.
-    OfTree {
-        grad: &'a [[f32; W]],
-        hess: &'a [f32],
-    },
-    /// One cell for each window of the leaf.
-    OfLeaf(&'a [Cell<W>]),
-}
+use crate::booster::Model;
+use crate::grower::Table;
+use crate::targets::Targets;
 
 /// How the GPU does its work.
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Tuning {
-    /// Shared memory of a block in bytes, which decides how many columns it does.
+    /// Shared memory of a block of histograms in bytes, which decides how many columns it does.
     pub shared: usize,
-    /// The same in whole rounds.
-    pub shared_whole: usize,
-    /// Windows times columns of the smallest leaf that is worth the trip.
-    pub least: usize,
     /// The most threads that search the splits of one column. There is never more than one for every bin.
     pub searchers: usize,
+    /// Memory for finding quantiles in bytes. Those that do not fit in come later.
+    pub tallies: usize,
 }
 
 impl Default for Tuning {
     fn default() -> Self {
         Self {
-            shared: 16 << 10,
-            shared_whole: 8 << 10,
-            least: 4_000_000,
+            shared: 8 << 10,
             searchers: 256,
+            tallies: 64 << 20,
         }
     }
 }
 
-/// What whole rounds on the GPU start from.
+/// What training starts from.
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 pub(crate) struct Start<'a> {
+    pub model: &'a Model,
     pub table: &'a Table,
+    pub targets: &'a Targets<'a>,
     /// Of the sketch.
     pub width: usize,
-    /// No column has more.
-    pub max_bins: usize,
-    pub objective: &'a Objective,
-    pub y: &'a [f32],
-    pub weight: Option<&'a [f32]>,
+    /// The weight of every row in the trees of each stage.
+    pub hess: &'a [Vec<f32>],
     pub pred: &'a [f32],
-    /// One for every tree of a round.
-    pub stages: Vec<Stage<'a>>,
-}
-
-/// What the trees of one stage are fitted to.
-#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-pub(crate) struct Stage<'a> {
-    /// The weight of every window.
-    pub hess: &'a [f32],
-    /// The same for the middle of lines, in which missing targets do not count; empty if all are equal.
-    pub row_weight: Vec<f32>,
-    /// Where the outputs of the tree are among those of a window.
-    pub outputs: Vec<u32>,
-    /// The tree adds to the outputs from this one on, over and over.
-    pub first: usize,
+    /// What the loss is divided by.
+    pub total: f64,
+    /// How many models there are besides the one that is wanted, each without a fold of the windows.
+    pub folds: usize,
 }

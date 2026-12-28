@@ -22,30 +22,35 @@ import time
 
 import numpy as np
 from device import HORIZON, LOOKBACK, cpu, gpu, series
-from hboost import HBoost, make_windows
+from hboost import HBoost, HBoostClassifier, make_windows
 
 CASES = {
     "trajectory": {},
     "trajectory, huber": {"objective": "huber"},
     "trajectory, l1": {"objective": "l1"},
+    "trajectory, mape": {"objective": "mape"},
     "trajectory, quantiles": {"objective": "quantile", "quantiles": [0.1, 0.5, 0.9]},
+    "trimmed lines": {"line_trim": 0.01},
     "symmetric trees": {"grow_policy": "symmetric"},
     "random samples": {"subsample": 0.7, "colsample": 0.5, "bagging_temperature": 1.0},
     "step": {"strategy": "step", "seasonal_lags": [24, 168]},
     "step, neighbors": {"strategy": "step", "neighbors": 1},
+    "step, l1": {"strategy": "step", "objective": "l1"},
     "causal": {"strategy": "causal"},
+    "classes": {},  # Whether the target is low, medium or high.
+    "chain of targets": {"target_order": "ascending", "nonnegative_gaps": True},  # The lower of two series first.
 }
 
 # In percent.
 MAX_LOSS, MAX_ERROR, MAX_FORECASTS = 0.1, 0.5, 2.0
 
 
-def train(params: dict, train_set: tuple, inputs: tuple) -> tuple[float, float, np.ndarray, str]:
+def train(kind: type[HBoost], params: dict, train_set: tuple, inputs: tuple) -> tuple[float, float, np.ndarray, str]:
     """Seconds, training loss, forecasts and the trees."""
     X, y, known = train_set
     ends: list[float] = []
-    model = HBoost(**params).fit(X, y, X_future=known, callback=lambda *_: ends.append(time.perf_counter()))
-    forecast = model.predict(inputs[0], X_future=inputs[1])
+    model = kind(**params).fit(X, y, X_future=known, callback=lambda *_: ends.append(time.perf_counter()))
+    forecast = getattr(model, "predict_proba" if kind is HBoostClassifier else "predict")(inputs[0], X_future=inputs[1])
     return ends[-1] - ends[0], model.evals_result_["train"][-1], forecast, model.__getstate__()["_model"]
 
 
@@ -55,17 +60,17 @@ def main() -> None:
     parser.add_argument("--rounds", type=int, default=50, help="a tenth of it for causal, which grows 24 trees in each")
     parser.add_argument("--only", nargs="+", choices=CASES, default=list(CASES), metavar="CASE")
     args = parser.parse_args()
-    if args.windows < 10_000:
-        parser.error("--windows must be at least 10000: smaller leaves stay on the CPU, so there is nothing to compare")
+    if args.windows < 1000:
+        parser.error("--windows must be at least 1000")
     if args.rounds < 20:
         parser.error("--rounds must be at least 20")
 
     n_test = args.windows // 10
     past, known = series(args.windows + HORIZON + n_test)
-    w = make_windows(past, LOOKBACK, HORIZON, targets=[0], future=known)
+    w = make_windows(past, LOOKBACK, HORIZON, targets=[0, 1], future=known)
     first, last = slice(args.windows), slice(-n_test, None)  # Without targets in common.
-    train_set, inputs = (w.X[first], w.y[first], w.X_future[first]), (w.X[last], w.X_future[last])
-    y = w.y[last][..., 0]
+    inputs = w.X[last], w.X_future[last]
+    levels = np.quantile(w.y[first][..., 0], [1 / 3, 2 / 3])
 
     print(f"{args.windows} windows, {args.rounds} rounds\nCPU: {cpu()}\nGPU: {gpu()}\n")
     print(f"{'':22}{'cpu s':>8}{'gpu s':>8}{'faster':>8}{'loss':>10}{'error':>10}{'forecasts':>11}")
@@ -74,12 +79,20 @@ def main() -> None:
         params = {"n_estimators": args.rounds, **CASES[name]}
         if params.get("strategy") == "causal":
             params["n_estimators"] //= 10
-        cpu_s, cpu_loss, cpu_forecast, _ = train(params, train_set, inputs)
-        gpu_s, gpu_loss, gpu_forecast, trees = train(params | {"device": "cuda"}, train_set, inputs)
-        again = train(params | {"device": "cuda"}, train_set, inputs)[-1]
+        kind, targets = HBoost, w.y[..., 0]
+        if name == "classes":
+            kind, targets = HBoostClassifier, np.digitize(targets, levels)
+        elif name == "chain of targets":
+            targets = np.sort(w.y, axis=-1)
+        # The forecasts of classes are their probabilities.
+        y = np.eye(3)[targets[last]] if kind is HBoostClassifier else targets[last]
+        train_set = w.X[first], targets[first], w.X_future[first]
+        cpu_s, cpu_loss, cpu_forecast, _ = train(kind, params, train_set, inputs)
+        gpu_s, gpu_loss, gpu_forecast, trees = train(kind, params | {"device": "cuda"}, train_set, inputs)
+        again = train(kind, params | {"device": "cuda"}, train_set, inputs)[-1]
 
-        def error(forecast: np.ndarray) -> float:
-            middle = forecast[..., forecast.shape[-1] // 2]  # The median of quantiles.
+        def error(forecast: np.ndarray, quantiles: bool = "quantiles" in params, y: np.ndarray = y) -> float:
+            middle = forecast[..., forecast.shape[-1] // 2] if quantiles else forecast
             return float(np.abs(middle.reshape(y.shape) - y).mean())
 
         loss = 100 * (gpu_loss / cpu_loss - 1)

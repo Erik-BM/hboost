@@ -4,8 +4,9 @@ use std::path::PathBuf;
 use std::process::Command;
 
 fn main() {
-    const KERNELS: [&str; 2] = ["histogram", "train"];
+    const KERNELS: [&str; 3] = ["histogram", "train", "leaves"];
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=src/cuda/common.h");
     for name in KERNELS {
         println!("cargo:rerun-if-changed=src/cuda/{name}.cu");
     }

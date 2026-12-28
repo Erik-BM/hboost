@@ -1,14 +1,12 @@
 //! Histogram tree growing over binned, time-indexed inputs.
 
 use crate::binning::Binner;
-use crate::cuda::{Gpu, Values};
 use crate::data::Windows;
 use crate::params::{GrowPolicy, Params};
 use crate::rng::Rng;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
-use std::sync::{Mutex, MutexGuard};
 
 /// Where a split reads its value, relative to the row being routed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -34,7 +32,7 @@ pub(crate) fn seasonal_lag(h: usize, season: usize) -> usize {
 
 impl Column {
     /// Whether all rows of one window share the value.
-    fn per_window(self) -> bool {
+    pub(crate) fn per_window(self) -> bool {
         matches!(self, Column::Past { .. } | Column::Future { .. })
     }
 }
@@ -174,32 +172,35 @@ impl Table {
         self.n_rows
     }
 
+    /// All bins. Training only changes those of the forecasts.
     #[cfg(feature = "cuda")]
-    pub fn rows_per_window(&self) -> usize {
-        self.rows_per_window
+    pub fn bins(&self) -> &[u8] {
+        &self.bins
     }
 
-    /// The bins that columns constant within a window read, which training does not change.
+    /// The values behind the first of the `bins`; empty if they are not kept.
     #[cfg(feature = "cuda")]
-    pub fn window_bins(&self) -> &[u8] {
-        &self.bins[..self.steps]
-    }
-
-    /// The values behind `window_bins`; empty if they are not kept.
-    #[cfg(feature = "cuda")]
-    pub fn window_values(&self) -> &[f32] {
+    pub fn raw(&self) -> &[f32] {
         &self.raw
     }
 
-    /// Where a column that is constant within a window reads the bin of the first window, and how much
-    /// further every next one does.
-    #[cfg(feature = "cuda")]
-    pub fn line(&self, col: Column) -> (usize, usize) {
-        assert!(col.per_window());
+    /// Where a column reads the first row, how much further it does in every next window, and after how
+    /// many steps it begins anew. Step `h` of window `i` reads at `first + i * stride + h % period`.
+    #[cfg(any(test, feature = "cuda"))]
+    pub fn line(&self, col: Column) -> (usize, usize, usize) {
         let slot = self.slot(col);
         let anchor = &self.anchors[slot.anchor as usize];
         let second = anchor.get(self.rows_per_window).unwrap_or(&anchor[0]);
-        (self.position(slot, 0), (second - anchor[0]) as usize)
+        let period = match col {
+            _ if col.per_window() => 1,
+            Column::Seasonal { season, .. } => season as usize,
+            _ => self.rows_per_window,
+        };
+        (
+            self.position(slot, 0),
+            (second - anchor[0]) as usize,
+            period,
+        )
     }
 
     /// Makes `pred`, one value per row and output, the forecast that `Column::Forecast` reads.
@@ -823,16 +824,11 @@ pub(crate) struct Grower<'a, const W: usize> {
     pub noise: f64,
     /// For the draws of this tree.
     pub seed: u64,
-    /// Does large leaves if there is one.
-    pub gpu: Option<&'a Mutex<Gpu>>,
 }
 
 impl<const W: usize> Grower<'_, W> {
     /// `pool` recycles histogram buffers between trees.
     pub fn grow(&self, rows: Vec<u32>, pool: &mut Vec<Vec<Cell<W>>>) -> Grown {
-        if let Some(gpu) = self.gpu {
-            gpu.lock().unwrap().begin_tree();
-        }
         let mut place = Local {
             rows,
             pool,
@@ -1041,46 +1037,22 @@ impl<const W: usize> Grower<'_, W> {
         parent: Option<&mut [Cell<W>]>,
         draws: [Option<Draw>; 2],
     ) -> [Option<Split>; 2] {
-        let steps = self.table.rows_per_window;
-        let windowed_columns = self.cols.iter().filter(|c| c.per_window()).count();
-        // Without other columns, a GPU that gets the leaf needs nothing from this side.
-        let mut gpu = match windowed_columns == self.cols.len() {
-            true if steps == 1 => self.gpu_for(rows.len(), windowed_columns),
-            _ => None,
-        };
-        let by_tree = gpu.is_some();
         // Gather once so that every column reads gradients sequentially.
-        let cells: Vec<Cell<W>> = match by_tree {
-            true => vec![],
-            false => (rows.par_iter().with_min_len(PIECE))
-                .map(|&r| Cell {
-                    g: self.grad[r as usize].map(f64::from),
-                    h: self.hess[r as usize] as f64,
-                    n: 1.0,
-                })
-                .collect(),
-        };
+        let cells: Vec<Cell<W>> = rows
+            .par_iter()
+            .with_min_len(PIECE)
+            .map(|&r| Cell {
+                g: self.grad[r as usize].map(f64::from),
+                h: self.hess[r as usize] as f64,
+                n: 1.0,
+            })
+            .collect();
         // Columns that are constant within a window only need one entry per window.
+        let steps = self.table.rows_per_window;
         let windowed = (steps > 1).then(|| sum_windows(rows, &cells, steps));
         let (window_rows, window_cells) = windowed
             .as_ref()
             .map_or((rows, &cells), |(r, c)| (&r[..], c));
-        if steps > 1 {
-            gpu = self.gpu_for(window_rows.len(), windowed_columns);
-        }
-        if let Some(gpu) = &mut gpu {
-            let columns: Vec<Column> = (self.cols.iter().copied())
-                .filter(|c| c.per_window())
-                .collect();
-            let values = match by_tree {
-                true => Values::OfTree {
-                    grad: self.grad,
-                    hess: self.hess,
-                },
-                false => Values::OfLeaf(window_cells),
-            };
-            gpu.start(self.table, &columns, window_rows, values);
-        }
 
         let mut siblings = parent.map(|p| self.by_column(p).into_iter());
         let mut columns: Vec<_> = (self.cols.iter().zip(self.by_column(hist)).enumerate())
@@ -1096,84 +1068,46 @@ impl<const W: usize> Grower<'_, W> {
             .flat_map(|same| same.chunks_mut(GROUP))
             .collect();
         let min_len = (16384 / GROUP / (rows.len() + 512)).max(1);
-        let count = |group: &mut [Scanned<W>]| {
-            let (rows, cells) = if self.cols[group[0].col].per_window() {
-                (window_rows, window_cells)
-            } else {
-                (rows, &cells)
-            };
-            group.iter_mut().for_each(|c| c.own.fill(Cell::ZERO));
-            match <&mut [_; GROUP]>::try_from(&mut *group) {
-                Ok(group) => self.table.fill(group, rows, cells),
-                Err(_) => group.iter_mut().for_each(|c| {
-                    self.table.fill(std::array::from_mut(c), rows, cells);
-                }),
-            }
-        };
-        let search = |group: &mut [Scanned<W>]| {
-            let mut found = [None; 2];
-            for Scanned {
-                col, own, sibling, ..
-            } in group
-            {
-                let best = |draw: &Option<Draw>, cells: &[Cell<W>]| {
-                    let draw = draw.as_ref()?;
-                    self.best_threshold(*col, cells, draw)
+        groups
+            .into_par_iter()
+            .with_min_len(min_len)
+            .map(|group| {
+                let (rows, cells) = if self.cols[group[0].col].per_window() {
+                    (window_rows, window_cells)
+                } else {
+                    (rows, &cells)
                 };
-                found[0] = better(found[0], best(&draws[0], own));
-                if let Some(sibling) = sibling {
-                    sibling
-                        .iter_mut()
-                        .zip(&**own)
-                        .for_each(|(p, s)| *p = p.minus(s));
-                    found[1] = better(found[1], best(&draws[1], sibling));
+                group.iter_mut().for_each(|c| c.own.fill(Cell::ZERO));
+                match <&mut [_; GROUP]>::try_from(&mut *group) {
+                    Ok(group) => self.table.fill(group, rows, cells),
+                    Err(_) => group.iter_mut().for_each(|c| {
+                        self.table.fill(std::array::from_mut(c), rows, cells);
+                    }),
                 }
-            }
-            found
-        };
-        type Found = [Option<Split>; 2];
-        let merge = |a: Found, b: Found| [better(a[0], b[0]), better(a[1], b[1])];
-        let on_cpu = |groups: Vec<&mut [Scanned<W>]>| {
-            let groups = groups.into_par_iter().with_min_len(min_len);
-            let found = groups.map(|group| {
-                count(group);
-                search(group)
-            });
-            found.reduce(|| [None; 2], merge)
-        };
-        let Some(mut gpu) = gpu else {
-            return on_cpu(groups);
-        };
-        // The CPU does the other columns while the GPU works.
-        let is_windowed = |group: &&mut [Scanned<W>]| self.cols[group[0].col].per_window();
-        let (windowed, others): (Vec<_>, Vec<_>) = groups.into_iter().partition(is_windowed);
-        let found = on_cpu(others);
-        let Some(filled) = gpu.finish() else {
-            // `boost` gives up after this tree.
-            let columns = windowed.into_iter().flatten();
-            columns.for_each(|c| c.own.fill(Cell::ZERO));
-            return [None; 2];
-        };
-        let mut places = vec![0; self.cols.len()];
-        for (place, c) in (0..self.cols.len())
-            .filter(|&c| self.cols[c].per_window())
-            .enumerate()
-        {
-            places[c] = place;
-        }
-        let from_gpu = windowed.into_par_iter().map(|group| {
-            for c in group.iter_mut() {
-                filled.read(places[c.col], c.own);
-            }
-            search(group)
-        });
-        merge(found, from_gpu.reduce(|| [None; 2], merge))
-    }
-
-    /// The GPU, if there is one and a leaf is large enough for it.
-    fn gpu_for(&self, windows: usize, columns: usize) -> Option<MutexGuard<'_, Gpu>> {
-        let gpu = self.gpu?.lock().unwrap();
-        gpu.is_worth(windows, columns).then_some(gpu)
+                let mut found = [None; 2];
+                for Scanned {
+                    col, own, sibling, ..
+                } in group
+                {
+                    let best = |draw: &Option<Draw>, cells: &[Cell<W>]| {
+                        let draw = draw.as_ref()?;
+                        self.best_threshold(*col, cells, draw)
+                    };
+                    found[0] = better(found[0], best(&draws[0], own));
+                    if let Some(sibling) = sibling {
+                        sibling
+                            .iter_mut()
+                            .zip(&**own)
+                            .for_each(|(p, s)| *p = p.minus(s));
+                        found[1] = better(found[1], best(&draws[1], sibling));
+                    }
+                }
+                found
+            })
+            .reduce(
+                || [None; 2],
+                |a, b| [better(a[0], b[0]), better(a[1], b[1])],
+            )
     }
 
     fn by_column<'h>(&self, mut hist: &'h mut [Cell<W>]) -> Vec<&'h mut [Cell<W>]> {
@@ -1514,6 +1448,60 @@ mod tests {
                 want.extend(right);
                 assert_eq!(split_rows(&mut rows, goes_left), left);
                 assert_eq!(rows, want);
+            }
+        }
+    }
+
+    #[test]
+    fn the_place_of_every_bin_follows_from_three_numbers() {
+        let windows = |length: usize, stride: usize| {
+            Windows::new(vec![0.0; 4 * stride + length], 1, 5, length, stride).unwrap()
+        };
+        for (x_stride, stride, seasons, rows_per_window) in [
+            (1, 1, vec![], 1),
+            (3, 7, vec![], 1),
+            (2, 1, vec![1, 3, 24], 10),
+            (24, 10, vec![7, 12], 10),
+        ] {
+            let (x, future) = (windows(30, x_stride), windows(10, stride));
+            let layout = Layout {
+                x: &x,
+                future: Some(&future),
+                horizon: 10,
+                rows_per_window,
+                seasons: &seasons,
+                neighbors: (2, 1),
+                outputs: 2,
+            };
+            let bins = |w: &Windows| vec![Some((vec![0; w.n_rows()], vec![]))];
+            let table = Table::new(layout, bins(&x), bins(&future));
+            let mut cols = vec![
+                Column::Past { channel: 0, lag: 0 },
+                Column::Past {
+                    channel: 0,
+                    lag: 29,
+                },
+                Column::Future {
+                    feature: 0,
+                    step: 4,
+                },
+                Column::FutureAligned { feature: 0 },
+                Column::Step,
+            ];
+            cols.extend(
+                [(0, -2), (1, 1)].map(|(output, offset)| Column::Forecast { output, offset }),
+            );
+            cols.extend(seasons.iter().map(|&s| Column::Seasonal {
+                channel: 0,
+                season: s as u32,
+            }));
+            for col in cols {
+                let (first, stride, period) = table.line(col);
+                for row in 0..table.n_rows() {
+                    let (i, h) = (row / rows_per_window, row % rows_per_window);
+                    let got = first + i * stride + h % period;
+                    assert_eq!(got, table.position(table.slot(col), row), "{col:?}, {row}");
+                }
             }
         }
     }

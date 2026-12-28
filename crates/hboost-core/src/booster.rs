@@ -1,13 +1,13 @@
 use crate::binning::Binner;
 use crate::channels::{aligned, BinnedChannel, BIN_SAMPLE};
-use crate::cuda::{self, Gpu, Trainer, Tuning};
+use crate::cuda::{Start, Trainer, Tuning};
 use crate::data::Windows;
 use crate::features::{Channel, Stat};
 use crate::grower::{step_bins, Cell, Column, Grower, Layout, Node, Table, Tree};
 use crate::leaves::{LeafFit, LeafFitter};
 use crate::monotone::enforce;
 use crate::objective::softmax;
-use crate::params::{Objective, Params, Strategy};
+use crate::params::{Params, Strategy};
 use crate::rng::Rng;
 use crate::sampling::{bag_weights, projection, sample_rows, Candidates, Draw, Gains};
 use crate::targets::Targets;
@@ -16,7 +16,6 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::Mutex;
 
 #[derive(Clone, Copy)]
 pub struct FitData<'a> {
@@ -80,11 +79,19 @@ pub struct Importance {
 /// Blocks of consecutive training windows. The forecasts that `neighbors` read in training leave
 /// out the reader's own block: a forecast fitted to a window gives away part of what the window's
 /// other steps have in common, which it cannot do for new data.
-const FOLDS: usize = 5;
+pub(crate) const FOLDS: usize = 5;
 
 /// With `colsample_gain`, every how many rounds trees may split on all columns again. The first one
 /// is such a round, since nothing is known before it.
 const FULL_ROUND_EVERY: usize = 10;
+
+/// What a tree is fitted with, and the forecasts that it corrects.
+enum Device<'a, const W: usize> {
+    /// Buffers for histograms are recycled between trees.
+    Cpu(&'a [f32], &'a mut Vec<Vec<Cell<W>>>),
+    /// The model that the forecasts are from: 0 is the one that is wanted, the others lack a fold each.
+    Gpu(&'a mut Trainer, usize),
+}
 
 /// Channels that some tree splits on.
 struct Used {
@@ -159,8 +166,7 @@ pub fn fit(
     })
 }
 
-/// Like `fit`, with the histograms of large leaves done by the first NVIDIA GPU. The model may differ
-/// slightly, but is the same every time.
+/// Like `fit`, on the first NVIDIA GPU. The model may differ slightly, but is the same every time.
 #[cfg(feature = "cuda")]
 pub fn fit_on_gpu(
     params: &Params,
@@ -311,13 +317,16 @@ impl Model {
         self.outputs() / self.rows_per_window()
     }
 
-    /// Bin edges for the forecast `pred`, one set per output of a row.
-    fn bin_forecasts(&self, pred: &[f32]) -> Vec<Binner> {
+    /// Bin edges for the forecast `pred`, one set per output of a row, that suit these `rows`.
+    fn bin_forecasts(
+        &self,
+        pred: &[f32],
+        rows: impl Iterator<Item = usize> + Clone,
+    ) -> Vec<Binner> {
         let outputs = self.row_outputs();
-        let rows = forecast_sample(pred.len() / outputs, self.params.seed);
         (0..outputs)
             .map(|o| {
-                let sample = rows.iter().map(|r| pred[r * outputs + o]);
+                let sample = rows.clone().map(|r| pred[r * outputs + o]);
                 Binner::fit(sample.collect(), self.params.max_bins)
             })
             .collect()
@@ -647,46 +656,13 @@ impl Model {
         (rows, draw)
     }
 
-    /// Whether the GPU can do whole rounds with these parameters.
-    pub(crate) fn fits_gpu(&self) -> bool {
-        let p = &self.params;
-        p.strategy != Strategy::Step
-            && matches!(p.objective, Objective::L2 | Objective::Huber(_))
-            && !p.chain
-            && p.line_trim == 0.0
-    }
-
-    /// A GPU that does whole rounds.
-    fn trainer(
-        &self,
-        table: &Table,
-        targets: &Targets,
-        hess: &[Vec<f32>],
-        pred: &[f32],
-        width: usize,
-        tuning: Tuning,
-    ) -> std::result::Result<Trainer, String> {
-        let train = &targets.train;
-        let stages = hess.iter().enumerate().map(|(stage, hess)| cuda::Stage {
-            hess,
-            row_weight: train.weight.map_or(vec![], |given| {
-                let rows = (0..table.n_rows()).into_par_iter();
-                rows.map(|r| targets.row_weight(given, r, stage)).collect()
-            }),
-            outputs: targets.outputs[stage].iter().map(|o| o.1 as u32).collect(),
-            first: targets.outputs[stage][0].1,
-        });
-        let start = cuda::Start {
-            table,
-            width,
-            max_bins: self.params.max_bins + 1,
-            objective: &self.params.objective,
-            y: train.y,
-            weight: train.weight,
-            pred,
-            stages: stages.collect(),
-        };
-        Trainer::new(start, tuning)
+    /// The most bins of a column that varies within a window.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn most_step_bins(&self) -> usize {
+        match self.params.strategy {
+            Strategy::Step => step_bins(self.horizon).max(self.params.max_bins + 1),
+            _ => 0,
+        }
     }
 
     /// The gradients of every row, mapped onto the axes of the sketch.
@@ -736,27 +712,24 @@ impl Model {
             .collect()
     }
 
-    /// The tree that corrects `pred`, fitted to `rows`. `gains` are those of the trees before it.
-    #[allow(clippy::too_many_arguments)]
+    /// The tree that corrects the forecasts of `device`, fitted to `rows`. `gains` are those of the trees
+    /// before it.
     fn fit_tree<const W: usize>(
         &self,
         table: &Table,
         targets: &Targets,
         draw: &Draw<W>,
         rows: Vec<u32>,
-        pred: &[f32],
         gains: &mut Gains,
-        pool: &mut Vec<Vec<Cell<W>>>,
-        gpu: Option<&Mutex<Gpu>>,
-        trainer: Option<&mut Trainer>,
+        device: Device<W>,
     ) -> Tree {
         let screen = |(keep, seed)| draw.candidates.screen(gains, keep, seed);
         let screened = draw.screen.map(screen);
         let candidates = screened.as_ref().unwrap_or(&draw.candidates);
         // The GPU has gradients of its own.
-        let grad = match trainer {
-            Some(_) => vec![],
-            None => self.gradients(targets, draw, table.n_rows(), pred),
+        let grad = match device {
+            Device::Gpu(..) => vec![],
+            Device::Cpu(pred, _) => self.gradients(targets, draw, table.n_rows(), pred),
         };
         // The scores of a sketch add up the gradients of many outputs, with random signs.
         let sketched = (targets.dims as f64 / W as f64).max(1.0).sqrt();
@@ -772,16 +745,14 @@ impl Model {
             l1: self.params.objective.l1_penalty(self.params.lambda_l1) * sketched,
             noise: draw.noise,
             seed: draw.seed,
-            gpu,
         };
-        let (nodes, leaves, weights) = match trainer {
-            Some(trainer) => {
-                let (projection, bag) = (&draw.projection, &draw.bag);
-                let fitted = trainer.fit_tree(self, &grower, draw.stage, projection, bag, rows);
+        let (nodes, leaves, weights) = match device {
+            Device::Gpu(trainer, of) => {
+                let fitted = trainer.fit_tree(self, &grower, draw, of, rows);
                 // `boost` gives up after a tree that failed.
                 fitted.unwrap_or_else(|| (vec![], vec![(vec![0.0; targets.dims], None)], vec![0.0]))
             }
-            None => {
+            Device::Cpu(pred, pool) => {
                 let grown = grower.grow(rows, pool);
                 let fitter = LeafFitter::new(self, table, targets, draw.stage, &draw.bag, pred);
                 let weight = |r: &Vec<u32>| r.iter().map(|&r| draw.hess[r as usize] as f64).sum();
@@ -844,17 +815,24 @@ impl Model {
             .collect();
 
         let mut pred = self.start(train.x, train.init);
-        let (whole, part) = match self.fits_gpu() {
-            true => (gpu, None),
-            false => (None, gpu),
+        let folds = if params.neighbors == (0, 0) { 0 } else { FOLDS };
+        let (sum, total) = self.losses(train, &pred);
+        let mut train_loss = sum / total;
+        // With a GPU, `pred` and `without` stay as they are, and it has the current ones.
+        let on_gpu = |tuning| {
+            let start = Start {
+                model: self,
+                table: &table,
+                targets: &targets,
+                width: W,
+                hess: &hess,
+                pred: &pred,
+                total,
+                folds,
+            };
+            Trainer::new(start, tuning)
         };
-        let on_gpu = |tuning| self.trainer(&table, &targets, &hess, &pred, W, tuning);
-        // With one, `pred` stays as it is, and its forecasts are the current ones.
-        let mut trainer = whole.map(on_gpu).transpose()?;
-        // No input has more bins than this, with the one for missing values.
-        let on_gpu = |tuning| Gpu::new(&table, W, params.max_bins + 1, tuning).map(Mutex::new);
-        let gpu = part.map(on_gpu).transpose()?;
-        let gpu = gpu.as_ref();
+        let mut trainer = gpu.map(on_gpu).transpose()?;
         let mut held_out =
             eval.map(|e| (e, self.table(e.x, e.future, None), self.start(e.x, e.init)));
         self.start_loss = held_out.as_ref().map(|(e, _, p)| self.loss(e, p));
@@ -868,11 +846,10 @@ impl Model {
             && params.bagging_temperature == 0.0
             && params.colsample * params.colsample_split == 1.0;
 
-        let folds = if params.neighbors == (0, 0) { 0 } else { FOLDS };
         let fold = |r: usize| r / steps * FOLDS / train.x.n_samples;
         // Forecasts for all rows by a model that never saw one fold's targets. It needs its own trees:
         // splits chosen with a window's targets give them away as much as leaf values do.
-        let mut without = vec![pred.clone(); folds];
+        let mut without = vec![pred.clone(); if trainer.is_none() { folds } else { 0 }];
         let honest = |without: &[Vec<f32>]| -> Vec<f32> {
             (0..without[0].len())
                 .map(|p| without[fold(p / (dims * stages))][p])
@@ -885,7 +862,6 @@ impl Model {
         // A screened tree that finds no split says nothing about the columns it left out.
         let mut look_again = vec![false; stages];
         let mut pool = vec![];
-        let mut train_loss = self.loss(train, &pred);
         for round in 1..=params.n_estimators {
             // A round makes many short parallel calls. Running it inside the pool spares each of them
             // a hand-over to a sleeping worker thread. `on_round` stays on the caller's thread.
@@ -893,9 +869,19 @@ impl Model {
             let progress = rayon::scope(|_| {
                 let mut binners = vec![];
                 if folds > 0 {
-                    let honest = honest(&without);
-                    binners = self.bin_forecasts(&honest);
-                    table.set_forecasts(&honest, &binners);
+                    let rows = forecast_sample(table.n_rows(), params.seed);
+                    match &mut trainer {
+                        Some(trainer) => {
+                            let sample = trainer.sample_forecasts(&rows).unwrap_or_default();
+                            binners = self.bin_forecasts(&sample, 0..sample.len() / dims / stages);
+                            trainer.set_forecasts(&binners);
+                        }
+                        None => {
+                            let honest = honest(&without);
+                            binners = self.bin_forecasts(&honest, rows.into_iter());
+                            table.set_forecasts(&honest, &binners);
+                        }
+                    }
                 }
                 if let Some((_, table, p)) = &mut held_out {
                     table.set_forecasts(p, &binners);
@@ -906,26 +892,35 @@ impl Model {
                     let (columns, hess, rng) = (&columns[stage], &hess[stage], &mut rngs[stage]);
                     let (rows, draw) =
                         self.draw::<W>(&targets, stage, round, columns, &binners, hess, all, rng);
-                    for (k, pred) in without.iter_mut().enumerate() {
+                    for (k, gains) in gains_without.iter_mut().enumerate() {
                         let seen = rows.iter().copied().filter(|&r| fold(r as usize) != k);
-                        let (seen, gains) = (seen.collect(), &mut gains_without[k][stage]);
-                        let tree = self.fit_tree(
-                            &table, &targets, &draw, seen, pred, gains, &mut pool, gpu, None,
-                        );
-                        self.add_stage(&table, &[&tree], stage, pred);
+                        let (seen, gains) = (seen.collect(), &mut gains[stage]);
+                        match &mut trainer {
+                            Some(trainer) => {
+                                let on = Device::Gpu(trainer, k + 1);
+                                let tree = self.fit_tree(&table, &targets, &draw, seen, gains, on);
+                                trainer.add_tree(&table, &tree, stage, k + 1);
+                            }
+                            None => {
+                                let on = Device::Cpu(&without[k], &mut pool);
+                                let tree = self.fit_tree(&table, &targets, &draw, seen, gains, on);
+                                self.add_stage(&table, &[&tree], stage, &mut without[k]);
+                            }
+                        }
                     }
                     let gains = &mut gains[stage];
-                    let on_gpu = trainer.as_mut();
-                    let tree = self.fit_tree(
-                        &table, &targets, &draw, rows, &pred, gains, &mut pool, gpu, on_gpu,
-                    );
+                    let on = match &mut trainer {
+                        Some(trainer) => Device::Gpu(trainer, 0),
+                        None => Device::Cpu(&pred, &mut pool),
+                    };
+                    let tree = self.fit_tree(&table, &targets, &draw, rows, gains, on);
                     grew |= !tree.nodes.is_empty();
                     saw_all &= all;
                     look_again[stage] = tree.nodes.is_empty() && !all;
                     self.trees.push(tree);
                     let tree = [self.trees.last().unwrap()];
                     match &mut trainer {
-                        Some(trainer) => trainer.add_tree(&table, tree[0], stage),
+                        Some(trainer) => trainer.add_tree(&table, tree[0], stage, 0),
                         None => self.add_stage(&table, &tree, stage, &mut pred),
                     }
                     if let Some((_, table, p)) = &mut held_out {
@@ -955,8 +950,7 @@ impl Model {
                     eval_loss,
                 })
             });
-            let error = gpu.and_then(|g| g.lock().unwrap().error());
-            if let Some(error) = error.or_else(|| trainer.as_ref()?.error()) {
+            if let Some(error) = trainer.as_ref().and_then(Trainer::error) {
                 return Err(error);
             }
             let go = progress.is_some_and(&mut *on_round);
@@ -974,6 +968,12 @@ impl Model {
 
     /// Weighted mean loss over observed targets.
     fn loss(&self, d: &FitData, pred: &[f32]) -> f64 {
+        let (sum, n) = self.losses(d, pred);
+        sum / n
+    }
+
+    /// The weighted loss, and the weights. Those are the same for every `pred`.
+    fn losses(&self, d: &FitData, pred: &[f32]) -> (f64, f64) {
         let (nq, outputs) = (self.n_quantiles(), self.outputs());
         let y_dims = outputs / nq;
         // Collected before summing so that the result does not depend on thread scheduling.
@@ -1000,10 +1000,9 @@ impl Model {
                 })
             })
             .collect();
-        let (sum, n) = parts
+        parts
             .into_iter()
-            .fold((0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1));
-        sum / n
+            .fold((0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1))
     }
 
     pub fn n_trees(&self) -> usize {

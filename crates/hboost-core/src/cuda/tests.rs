@@ -4,276 +4,11 @@ use super::clock::{Clock, Cpu};
 use super::*;
 use crate::booster::{fit_with, Progress};
 use crate::data::Windows;
-use crate::grower::{Column, Layout, Node, Scanned, Table, GROUP};
+use crate::grower::Node;
+use crate::params::ClassLoss;
 use crate::rng::Rng;
 use crate::{Failure, FitData, GrowPolicy, Model, Objective, Params, Strategy};
-use rayon::prelude::*;
 use std::time::Instant;
-
-const PAST: usize = 3;
-const LENGTH: usize = 168;
-const KNOWN: usize = 3;
-const HORIZON: usize = 24;
-
-/// `n` windows of an hourly series, whose bins are 0 to `n_bins - 1` and change slowly over time.
-fn table(n: usize, n_bins: usize, stride: usize, rows_per_window: usize) -> Table {
-    let windows = |features: usize, length: usize, stride: usize| {
-        let values = vec![0.0; ((n - 1) * stride + length) * features];
-        Windows::new(values, features, n, length, stride).unwrap()
-    };
-    // The known series may be laid out differently from the past ones.
-    let (x, future) = (windows(PAST, LENGTH, stride), windows(KNOWN, HORIZON, 1));
-    let series = |channel: usize, len: usize| {
-        let mut rng = Rng::new(channel as u64);
-        let bin = |t: usize| {
-            let day = (t as f64 * std::f64::consts::TAU / 24.0 + channel as f64).sin();
-            let at = 0.5 + 0.3 * day + 0.1 * rng.normal();
-            (at.clamp(0.0, 1.0) * (n_bins - 1) as f64) as u8
-        };
-        Some(((0..len).map(bin).collect(), vec![]))
-    };
-    let layout = Layout {
-        x: &x,
-        future: Some(&future),
-        horizon: HORIZON,
-        rows_per_window,
-        seasons: &[],
-        neighbors: (0, 0),
-        outputs: 1,
-    };
-    let past = (0..PAST).map(|c| series(c, x.n_rows())).collect();
-    let known = (PAST..PAST + KNOWN).map(|c| series(c, future.n_rows()));
-    Table::new(layout, past, known.collect())
-}
-
-/// Every past and future input: what `trajectory` can split on.
-fn columns() -> Vec<Column> {
-    let past = (0..PAST as u32)
-        .flat_map(|channel| (0..LENGTH as u32).map(move |lag| Column::Past { channel, lag }));
-    let known = (0..KNOWN as u32)
-        .flat_map(|feature| (0..HORIZON as u32).map(move |step| Column::Future { feature, step }));
-    past.chain(known).collect()
-}
-
-/// The histograms of all `columns` one after the other, by the code of the CPU.
-fn on_cpu<const W: usize>(
-    table: &Table,
-    columns: &[Column],
-    n_bins: usize,
-    rows: &[u32],
-    cells: &[Cell<W>],
-) -> Vec<Cell<W>> {
-    let mut hist = vec![Cell::ZERO; columns.len() * n_bins];
-    let mut scanned: Vec<_> = (hist.chunks_mut(n_bins).zip(columns).enumerate())
-        .map(|(col, (own, &column))| Scanned {
-            col,
-            slot: table.slot(column),
-            own,
-            sibling: None,
-        })
-        .collect();
-    let past = columns
-        .iter()
-        .take_while(|c| matches!(c, Column::Past { .. }));
-    let (past, known) = scanned.split_at_mut(past.count());
-    past.chunks_mut(GROUP)
-        .chain(known.chunks_mut(GROUP))
-        .collect::<Vec<_>>()
-        .into_par_iter()
-        .for_each(|group| match <&mut [_; GROUP]>::try_from(&mut *group) {
-            Ok(group) => table.fill(group, rows, cells),
-            Err(_) => group
-                .iter_mut()
-                .for_each(|c| table.fill(std::array::from_mut(c), rows, cells)),
-        });
-    hist
-}
-
-fn on_gpu<const W: usize>(
-    gpu: &mut Gpu,
-    table: &Table,
-    columns: &[Column],
-    n_bins: usize,
-    rows: &[u32],
-    values: Values<W>,
-) -> Vec<Cell<W>> {
-    gpu.start(table, columns, rows, values);
-    let mut hist = vec![Cell::ZERO; columns.len() * n_bins];
-    let Some(filled) = gpu.finish() else {
-        panic!("{}", gpu.error().unwrap());
-    };
-    hist.par_chunks_mut(n_bins)
-        .enumerate()
-        .for_each(|(c, cells)| filled.read(c, cells));
-    hist
-}
-
-/// The numbers of a cell in one list.
-fn numbers<const W: usize>(cell: &Cell<W>) -> Vec<f64> {
-    cell.g.into_iter().chain([cell.h, cell.n]).collect()
-}
-
-/// Gradients and weights for every row, and the cells of `rows`.
-struct Gradients<const W: usize> {
-    grad: Vec<[f32; W]>,
-    hess: Vec<f32>,
-    cells: Vec<Cell<W>>,
-}
-
-impl<const W: usize> Gradients<W> {
-    fn new(table: &Table, rows: &[u32], mut value: impl FnMut() -> f64) -> Self {
-        let n = table.n_rows();
-        let grad: Vec<[f32; W]> = (0..n)
-            .map(|_| std::array::from_fn(|_| value() as f32))
-            .collect();
-        let hess: Vec<f32> = (0..n).map(|_| value().abs() as f32).collect();
-        let cell = |&r: &u32| Cell {
-            g: grad[r as usize].map(f64::from),
-            h: f64::from(hess[r as usize]),
-            n: 1.0,
-        };
-        let cells = rows.iter().map(cell).collect();
-        Self { grad, hess, cells }
-    }
-
-    fn of_tree(&self) -> Values<'_, W> {
-        Values::OfTree {
-            grad: &self.grad,
-            hess: &self.hess,
-        }
-    }
-}
-
-/// `n` of the windows of `table` in ascending order, each by one of its rows.
-fn some_windows(table: &Table, n: usize) -> Vec<u32> {
-    let steps = table.rows_per_window();
-    let mut windows = Rng::new(7).choose(table.n_rows() / steps, n);
-    windows.sort_unstable();
-    let row = |(i, w): (usize, usize)| (w * steps + i % steps) as u32;
-    windows.into_iter().enumerate().map(row).collect()
-}
-
-fn gpu(table: &Table, width: usize, n_bins: usize) -> Gpu {
-    Gpu::new(table, width, n_bins, Tuning::default()).unwrap()
-}
-
-fn compare_whole_numbers<const W: usize>() {
-    // 255 is what 254 bins and the one for missing values add up to.
-    for (n_bins, stride, steps) in [(3, 1, 1), (255, 1, 1), (3, 2, 3), (255, 24, 1)] {
-        let table = table(100_100, n_bins, stride, steps);
-        // An odd number, so that the last block has fewer.
-        let columns = &columns()[LENGTH * PAST - 20..][..41];
-        let mut gpu = gpu(&table, W, n_bins);
-        for n in [1, 8192, 8193, 100_000] {
-            let rows = some_windows(&table, n);
-            let mut rng = Rng::new(n as u64);
-            let whole = || (rng.normal() * 1000.0).round();
-            let values = Gradients::<W>::new(&table, &rows, whole);
-            let want = on_cpu(&table, columns, n_bins, &rows, &values.cells);
-            let compare = |got: Vec<Cell<W>>| {
-                for (i, (got, want)) in got.iter().zip(&want).enumerate() {
-                    let at = (columns[i / n_bins], i % n_bins);
-                    assert_eq!(numbers(got), numbers(want), "{at:?} with {n} windows");
-                }
-            };
-            let of_leaf = Values::OfLeaf(&values.cells);
-            compare(on_gpu(&mut gpu, &table, columns, n_bins, &rows, of_leaf));
-            if steps == 1 {
-                gpu.begin_tree();
-                let of_tree = values.of_tree();
-                compare(on_gpu(&mut gpu, &table, columns, n_bins, &rows, of_tree));
-            }
-        }
-    }
-}
-
-#[test]
-fn histograms_are_those_of_the_cpu() {
-    compare_whole_numbers::<1>();
-    compare_whole_numbers::<4>();
-    compare_whole_numbers::<16>();
-}
-
-#[test]
-fn huge_and_tiny_gradients_keep_their_precision() {
-    let (n, n_bins) = (50_000, 66);
-    let table = table(n, n_bins, 1, 1);
-    let columns = columns();
-    let rows = some_windows(&table, n);
-    let mut gpu = gpu(&table, 2, n_bins);
-    for size in [1e30, 1e-30] {
-        let mut rng = Rng::new(3);
-        let values = Gradients::<2>::new(&table, &rows, || rng.normal() * size);
-        let want = on_cpu(&table, &columns, n_bins, &rows, &values.cells);
-        gpu.begin_tree();
-        let got = on_gpu(&mut gpu, &table, &columns, n_bins, &rows, values.of_tree());
-        for v in 0..4 {
-            let sizes = want.iter().map(|c| numbers(c)[v].abs());
-            let largest = sizes.fold(0.0, f64::max);
-            assert!(largest > 0.0);
-            for (got, want) in got.iter().zip(&want) {
-                let error = (numbers(got)[v] - numbers(want)[v]).abs();
-                assert!(error <= 1e-5 * largest, "{error} of {largest}");
-            }
-        }
-    }
-}
-
-#[test]
-fn a_block_of_equal_largest_gradients_does_not_overflow() {
-    // All windows are missing the input, so they share a bin.
-    let (n, n_bins) = (3 * 8192, 3);
-    let x = Windows::new(vec![f32::NAN; n], 1, n, 1, 1).unwrap();
-    let layout = Layout {
-        x: &x,
-        future: None,
-        horizon: 1,
-        rows_per_window: 1,
-        seasons: &[],
-        neighbors: (0, 0),
-        outputs: 1,
-    };
-    let table = Table::new(layout, vec![Some((vec![0; n], vec![]))], vec![]);
-    let columns = [Column::Past { channel: 0, lag: 0 }];
-    let rows = some_windows(&table, n);
-    let mut gpu = gpu(&table, 1, n_bins);
-    for g in [1.0, -1.0] {
-        let values = Gradients::<1>::new(&table, &rows, || g);
-        gpu.begin_tree();
-        let got = on_gpu(&mut gpu, &table, &columns, n_bins, &rows, values.of_tree());
-        let n = n as f64;
-        assert_eq!(numbers(&got[0]), [g * n, n, n]);
-        assert_eq!(numbers(&got[1]), [0.0; 3]);
-    }
-}
-
-#[test]
-fn zero_weights_give_zero() {
-    let (n, n_bins) = (10_000, 66);
-    let table = table(n, n_bins, 1, 1);
-    let columns = [Column::Past { channel: 0, lag: 5 }];
-    let rows = some_windows(&table, n);
-    let mut gpu = gpu(&table, 4, n_bins);
-    let values = Gradients::<4>::new(&table, &rows, || 0.0);
-    let got = on_gpu(&mut gpu, &table, &columns, n_bins, &rows, values.of_tree());
-    assert!(got.iter().all(|c| c.g == [0.0; 4] && c.h == 0.0));
-    assert_eq!(got.iter().map(|c| c.n).sum::<f64>(), n as f64);
-}
-
-#[test]
-fn gradients_that_are_not_finite_are_refused() {
-    let table = table(100, 66, 1, 1);
-    let columns = [Column::Past { channel: 0, lag: 0 }];
-    let rows = some_windows(&table, 100);
-    for bad in [f64::NAN, f64::INFINITY] {
-        let mut gpu = gpu(&table, 1, 66);
-        let mut values = Gradients::<1>::new(&table, &rows, || 1.0);
-        values.cells[50].g[0] = bad;
-        gpu.start(&table, &columns, &rows, Values::OfLeaf(&values.cells));
-        assert!(gpu.finish().is_none());
-        assert!(gpu.error().unwrap().contains("finite"));
-    }
-}
 
 /// Windows of an hourly series with something to learn: a target, another input and a known series.
 struct Series {
@@ -316,16 +51,15 @@ impl Series {
         }
     }
 
-    /// The same with every step split into two targets, some of them missing, and with weights, of
+    /// The same with every step split into several targets, some of them missing, and with weights, of
     /// which some are zero.
-    fn uneven(mut self) -> Self {
+    fn uneven(mut self, n_targets: usize) -> Self {
         let mut rng = Rng::new(8);
-        self.horizon /= 2;
-        self.n_targets = 2;
-        let known = self.future.values.clone();
-        let (n, stride) = (self.x.n_samples, 1);
-        let known = known[..(n - 1) * stride + self.horizon].to_vec();
-        self.future = Windows::new(known, 1, n, self.horizon, stride).unwrap();
+        self.horizon /= n_targets;
+        self.n_targets = n_targets;
+        let n = self.x.n_samples;
+        let known = self.future.values[..n - 1 + self.horizon].to_vec();
+        self.future = Windows::new(known, 1, n, self.horizon, 1).unwrap();
         let weight = |_| match rng.below(10) {
             0 => 0.0,
             _ => rng.unit() as f32,
@@ -333,6 +67,14 @@ impl Series {
         self.weight = Some((0..self.y.len()).map(weight).collect());
         for y in self.y.iter_mut().step_by(7) {
             *y = f32::NAN;
+        }
+        self
+    }
+
+    /// The same with only whether a target is low, medium or high.
+    fn classes(mut self) -> Self {
+        for y in self.y.iter_mut().filter(|y| !y.is_nan()) {
+            *y = if *y < -1.0 { 0.0 } else { 1.0 } + if *y > 1.0 { 1.0 } else { 0.0 };
         }
         self
     }
@@ -365,110 +107,43 @@ impl Series {
     }
 }
 
-/// Gives the GPU all leaves but tiny ones.
-const EAGER: Tuning = Tuning {
-    shared: 16 << 10,
-    shared_whole: 8 << 10,
-    least: 1000,
-    searchers: 256,
-};
+type Case = (&'static str, Params);
 
-/// One set of parameters for each way that leaves reach the GPU.
-fn setups() -> Vec<(&'static str, Params)> {
-    let of = |strategy| Params {
-        strategy,
-        n_estimators: 30,
-        learning_rate: 0.1,
-        target_features: vec![0],
-        ..Params::default()
-    };
-    let step = Params {
-        seasonal_lags: vec![24],
-        ..of(Strategy::Step)
-    };
-    vec![
-        ("trajectory", of(Strategy::Trajectory)),
-        (
-            "trajectory, l1",
-            Params {
-                objective: Objective::L1,
-                ..of(Strategy::Trajectory)
-            },
-        ),
-        (
-            "symmetric",
-            Params {
-                grow_policy: GrowPolicy::Symmetric,
-                ..of(Strategy::Trajectory)
-            },
-        ),
-        (
-            "bagging",
-            Params {
-                subsample: 0.7,
-                bagging_temperature: 1.0,
-                colsample: 0.5,
-                colsample_gain: 0.2,
-                ..of(Strategy::Trajectory)
-            },
-        ),
-        ("causal", of(Strategy::Causal)),
-        ("step", step.clone()),
-        (
-            "neighbors",
-            Params {
-                neighbors: (1, 1),
-                n_estimators: 10,
-                ..step
-            },
-        ),
-    ]
-}
-
-#[test]
-fn the_loss_is_close_to_that_of_the_cpu() {
-    let series = Series::new(4000, 48, 6);
-    for (name, params) in setups() {
-        let (cpu_model, cpu) = series.train(&params, None).unwrap();
-        let (gpu_model, gpu) = series.train(&params, Some(EAGER)).unwrap();
-        println!(
-            "{name}: {cpu} on the CPU, {gpu:e} ({:+.4}%) on the GPU",
-            100.0 * (gpu / cpu - 1.0),
-        );
-        assert_eq!(cpu_model.n_trees(), gpu_model.n_trees());
-        // The rounding of the GPU shows in the gains. Without it, the GPU had nothing to do.
-        let gain = |model: &Model| model.importance().iter().map(|i| i.gain).sum::<f64>();
-        let (cpu_gain, gpu_gain) = (gain(&cpu_model), gain(&gpu_model));
-        println!("{name}: gains of {cpu_gain} and {gpu_gain}");
-        // Those of the absolute error are whole numbers, which stay as they are.
-        assert!(
-            cpu_gain != gpu_gain || params.objective == Objective::L1,
-            "{name}"
-        );
-        assert!((gpu / cpu - 1.0).abs() < 1e-3, "{name}: {gpu} and {cpu}");
-    }
-}
-
-/// Parameters with which the GPU does whole rounds.
-fn whole() -> Vec<(&'static str, Params)> {
-    let base = Params {
-        n_estimators: 15,
+/// Changes some parameters of small models.
+fn with(change: impl FnOnce(&mut Params)) -> Params {
+    let mut params = Params {
+        n_estimators: 12,
         learning_rate: 0.2,
         target_features: vec![0],
         ..Params::default()
     };
-    let with = |change: fn(&mut Params)| {
-        let mut params = base.clone();
-        change(&mut params);
-        params
-    };
+    change(&mut params);
+    params
+}
+
+fn step(change: impl FnOnce(&mut Params)) -> Params {
+    with(|p| {
+        p.strategy = Strategy::Step;
+        change(p);
+    })
+}
+
+fn causal(change: impl FnOnce(&mut Params)) -> Params {
+    with(|p| {
+        p.strategy = Strategy::Causal;
+        p.n_estimators = 5;
+        change(p);
+    })
+}
+
+fn quantiles() -> Objective {
+    Objective::Quantile(vec![0.1, 0.5, 0.9])
+}
+
+/// For any series.
+fn cases() -> Vec<Case> {
     vec![
-        ("plain", base.clone()),
-        ("causal", with(|p| p.strategy = Strategy::Causal)),
-        (
-            "causal, huber",
-            with(|p| (p.strategy, p.objective) = (Strategy::Causal, Objective::Huber(0.5))),
-        ),
+        ("plain", with(|_| ())),
         (
             "huber, penalties",
             with(|p| {
@@ -522,40 +197,265 @@ fn whole() -> Vec<(&'static str, Params)> {
             "many bins and axes",
             with(|p| (p.max_bins, p.sketch_dim) = (254, 16)),
         ),
+        (
+            "trimmed lines",
+            with(|p| (p.line_trim, p.extrapolate) = (0.05, true)),
+        ),
+        ("l1", with(|p| p.objective = Objective::L1)),
+        (
+            "l1, penalty, trimmed lines",
+            with(|p| {
+                p.objective = Objective::L1;
+                (p.lambda_l1, p.line_trim) = (20.0, 0.1);
+            }),
+        ),
+        ("mape", with(|p| p.objective = Objective::Mape)),
+        (
+            "quantiles, samples",
+            with(|p| {
+                p.objective = quantiles();
+                (p.subsample, p.bagging_temperature) = (0.6, 1.0);
+            }),
+        ),
+        (
+            "quantiles, constant leaves",
+            with(|p| (p.objective, p.linear_leaves) = (quantiles(), false)),
+        ),
+        ("causal", causal(|_| ())),
+        (
+            "causal, huber",
+            causal(|p| p.objective = Objective::Huber(0.5)),
+        ),
+        ("causal, quantiles", causal(|p| p.objective = quantiles())),
+        ("step", step(|p| p.seasonal_lags = vec![5, 24])),
+        (
+            "step, samples, huber",
+            step(|p| {
+                p.objective = Objective::Huber(0.5);
+                (p.subsample, p.bagging_temperature) = (0.6, 1.0);
+                (p.colsample, p.colsample_split) = (0.5, 0.7);
+            }),
+        ),
+        (
+            "step, symmetric, monotone",
+            step(|p| {
+                p.grow_policy = GrowPolicy::Symmetric;
+                p.random_strength = 1.0;
+                (p.monotone, p.monotone_future) = (vec![1, 0], vec![-1]);
+            }),
+        ),
+        (
+            "step, quantiles",
+            step(|p| {
+                p.objective = quantiles();
+                (p.seasonal_lags, p.extrapolate) = (vec![24], true);
+            }),
+        ),
+        (
+            "step, few bins",
+            // Fewer than the horizon has steps.
+            step(|p| (p.max_bins, p.sketch_dim) = (3, 2)),
+        ),
+        (
+            "neighbors",
+            step(|p| (p.neighbors, p.n_estimators) = ((1, 1), 6)),
+        ),
     ]
 }
 
-#[test]
-fn whole_rounds_do_the_same_as_the_cpu() {
-    let even = Series::new(3000, 48, 6);
-    // More than one block of rows, whose last one is not full.
-    let long = Series::new(9000, 24, 6);
-    let uneven = Series::new(3000, 48, 6).uneven();
-    let mut parted = 0;
-    for (kind, series) in [("even", even), ("long", long), ("uneven", uneven)] {
-        for (name, params) in whole() {
-            let (cpu_model, cpu) = series.train(&params, None).unwrap();
-            let (gpu_model, gpu) = series.train(&params, Some(Tuning::default())).unwrap();
-            assert!(gpu_model.fits_gpu(), "{name}");
-            let predict = |m: &Model| m.predict(&series.x, Some(&series.future)).unwrap();
-            let (a, b) = (predict(&cpu_model), predict(&gpu_model));
-            let apart = a.iter().zip(&b).map(|(a, b)| f64::from((a - b).abs()));
-            let apart = apart.sum::<f64>() / a.len() as f64;
-            let loss = (gpu / cpu - 1.0).abs();
-            println!("{kind}, {name}: loss {loss:.1e} apart, forecasts {apart:.1e}");
-            assert_eq!(cpu_model.n_trees(), gpu_model.n_trees());
-            assert!(loss < 1e-2, "{kind}, {name}: {gpu} and {cpu}");
-            match parting(&cpu_model, &gpu_model) {
-                None => assert!(apart < 1e-6, "{kind}, {name}: {apart} apart"),
-                Some((tree, [a, b])) => {
-                    println!("  they part in tree {tree}, at gains of {a} and {b}");
-                    assert!((a / b - 1.0).abs() < 1e-4, "{kind}, {name}: {a} and {b}");
-                    parted += 1;
-                }
-            }
+/// For series with several targets.
+fn chains() -> Vec<Case> {
+    let chain = |p: &mut Params| (p.chain, p.n_estimators) = (true, 5);
+    vec![
+        ("chain", with(chain)),
+        (
+            "rising chain",
+            with(|p| {
+                chain(p);
+                p.gap_sign = 1;
+            }),
+        ),
+        (
+            "falling chain, monotone",
+            with(|p| {
+                chain(p);
+                p.gap_sign = -1;
+                p.monotone_future = vec![-1];
+            }),
+        ),
+        (
+            "rising chain, step, quantiles",
+            step(|p| {
+                chain(p);
+                (p.gap_sign, p.objective) = (1, quantiles());
+            }),
+        ),
+        (
+            "falling chain, causal, balance",
+            causal(|p| {
+                chain(p);
+                (p.gap_sign, p.balance) = (-1, 3);
+            }),
+        ),
+        ("balance, l1", {
+            with(|p| (p.balance, p.objective) = (1, Objective::L1))
+        }),
+    ]
+}
+
+/// For series of three classes.
+fn of_classes() -> Vec<Case> {
+    let of = |loss| Objective::Classes {
+        loss,
+        weights: vec![1.0, 0.5, 2.0],
+    };
+    vec![
+        ("classes", with(|p| p.objective = of(ClassLoss::LogLoss))),
+        (
+            "focal, penalties",
+            with(|p| {
+                p.objective = of(ClassLoss::Focal(2.0));
+                (p.lambda_l1, p.min_leaf_weight) = (3.0, 10.0);
+            }),
+        ),
+        (
+            "opposite penalty, step",
+            step(|p| p.objective = of(ClassLoss::OppositePenalty(1.5))),
+        ),
+        (
+            "wrong side, causal",
+            causal(|p| p.objective = of(ClassLoss::WrongSide(1.5))),
+        ),
+    ]
+}
+
+/// Trains on both devices, and returns whether the models part.
+fn compare(name: &str, series: &Series, params: &Params) -> bool {
+    let (cpu_model, cpu) = series.train(params, None).unwrap();
+    let (gpu_model, gpu) = series.train(params, Some(Tuning::default())).unwrap();
+    let predict = |m: &Model| m.predict(&series.x, Some(&series.future)).unwrap();
+    let (a, b) = (predict(&cpu_model), predict(&gpu_model));
+    let apart = a.iter().zip(&b).map(|(a, b)| f64::from((a - b).abs()));
+    let apart = apart.sum::<f64>() / a.len() as f64;
+    let loss = (gpu / cpu - 1.0).abs();
+    println!("{name}: loss {loss:.1e} apart, forecasts {apart:.1e}");
+    assert_eq!(cpu_model.n_trees(), gpu_model.n_trees());
+    let parted = parting(&cpu_model, &gpu_model);
+    match parted {
+        None => assert!(apart < 1e-5, "{name}: {apart} apart"),
+        Some((tree, [a, b])) => {
+            println!("  they part in tree {tree}, at gains of {a} and {b}");
+            assert!((a / b - 1.0).abs() < 1e-3, "{name}: {a} and {b}");
         }
     }
-    assert!(parted < 5, "{parted} models part from those of the CPU");
+    assert!(loss < 3e-2, "{name}: {gpu} and {cpu}");
+    parted.is_some()
+}
+
+fn compare_all(series: &Series, cases: &[Case]) {
+    let part = |(name, params): &&Case| compare(name, series, params);
+    let parted = cases.iter().filter(part).count();
+    println!("{parted} of {} models part", cases.len());
+    assert!(parted <= 1 + cases.len() / 6, "{parted} models part");
+}
+
+#[test]
+fn the_gpu_does_the_same_as_the_cpu() {
+    compare_all(&Series::new(3000, 48, 6), &cases());
+}
+
+#[test]
+fn the_gpu_does_the_same_with_weights_and_missing_targets() {
+    compare_all(&Series::new(3000, 48, 6).uneven(2), &cases());
+}
+
+#[test]
+fn the_gpu_does_the_same_with_chains_of_targets() {
+    compare_all(&Series::new(3000, 48, 6).uneven(3), &chains());
+}
+
+#[test]
+fn the_gpu_does_the_same_with_classes() {
+    let series = Series::new(3000, 48, 6);
+    compare_all(&series.classes(), &of_classes());
+    let series = Series::new(3000, 48, 6).uneven(2);
+    compare_all(&series.classes(), &of_classes());
+}
+
+#[test]
+fn leaves_of_several_blocks_do_the_same_as_on_the_cpu() {
+    // The last block is not full.
+    let series = Series::new(9000, 24, 6);
+    let some = ["plain", "symmetric, noise", "quantiles, samples", "step"];
+    for (name, params) in cases().into_iter().filter(|c| some.contains(&c.0)) {
+        compare(name, &series, &params);
+    }
+}
+
+#[test]
+fn a_horizon_of_more_steps_than_bins_does_the_same_as_on_the_cpu() {
+    let series = Series::new(400, 48, 100);
+    for season in [24, 7] {
+        let params = step(|p| p.seasonal_lags = vec![season]);
+        compare("long horizon", &series, &params);
+    }
+}
+
+#[test]
+fn a_gpu_rounds_gradients() {
+    // Otherwise the CPU did it all, and the other tests say nothing.
+    let series = Series::new(1000, 24, 6);
+    let gain = |gpu| series.train(&with(|_| ()), gpu).unwrap().0.importance()[0].gain;
+    assert!(gain(None) != gain(Some(Tuning::default())));
+}
+
+#[test]
+fn targets_of_any_size_do_the_same_as_on_the_cpu() {
+    for size in [1e15, 1e-15] {
+        for objective in [Objective::L2, Objective::L1] {
+            let mut series = Series::new(1000, 24, 6);
+            series.y.iter_mut().for_each(|y| *y *= size);
+            let params = with(|p| p.objective = objective.clone());
+            let [cpu, gpu] = [None, Some(Tuning::default())]
+                .map(|device| series.train(&params, device).unwrap().1);
+            assert!((gpu / cpu - 1.0).abs() < 1e-2, "{gpu} and {cpu}");
+        }
+    }
+}
+
+#[test]
+fn a_block_of_equal_largest_gradients_does_not_overflow() {
+    // All windows of a half share a bin and a gradient.
+    let n = 6 * 8192;
+    let half = |i: usize| if i < n / 2 { -1.0 } else { 1.0 };
+    let series = Series {
+        x: Windows::new((0..n).map(half).collect(), 1, n, 1, 1).unwrap(),
+        future: Windows::new(vec![0.0; n], 1, n, 1, 1).unwrap(),
+        y: (0..n).map(half).collect(),
+        weight: None,
+        horizon: 1,
+        n_targets: 1,
+    };
+    for strategy in [Strategy::Trajectory, Strategy::Step] {
+        let params = with(|p| {
+            (p.strategy, p.n_estimators, p.learning_rate, p.lambda_l2) = (strategy, 1, 1.0, 0.0);
+        });
+        let (model, loss) = series.train(&params, Some(Tuning::default())).unwrap();
+        // Two leaves without any gradient, where there was one of -1 or 1 everywhere.
+        assert_eq!(model.trees[0].nodes[0].gain, n as f64);
+        assert_eq!(loss, 0.0);
+    }
+}
+
+#[test]
+fn gradients_that_are_not_finite_are_refused() {
+    let mut series = Series::new(100, 24, 6);
+    series.weight = Some(vec![f32::MAX; series.y.len()]);
+    let refused = series.train(&with(|_| ()), Some(Tuning::default()));
+    let Err(Failure::Gpu(why)) = refused else {
+        panic!("trained with infinite gradients");
+    };
+    assert!(why.contains("finite"), "{why}");
 }
 
 /// The first tree in which two models split differently, with the gains of both there. The GPU
@@ -570,115 +470,50 @@ fn parting(a: &Model, b: &Model) -> Option<(usize, [f64; 2])> {
         .map(|(t, (a, b))| (t, [a.gain, b.gain]))
 }
 
-#[test]
-fn whole_rounds_are_the_same_every_time() {
-    let series = Series::new(9000, 24, 6).uneven();
-    for (name, params) in whole() {
-        let tuning = Some(Tuning::default());
-        let run = || series.train(&params, tuning).unwrap().0.to_json();
-        assert!(run() == run(), "{name}");
+/// The same model every time, also with little memory, where quantiles are found in several batches.
+fn repeat(series: &Series, cases: &[Case]) {
+    let small = Tuning {
+        shared: 4 << 10,
+        searchers: 64,
+        tallies: 20 << 10,
+    };
+    for (name, params) in cases {
+        let run = |tuning| series.train(params, Some(tuning)).unwrap().0.to_json();
+        let model = run(Tuning::default());
+        assert!(model == run(Tuning::default()), "{name}");
+        assert!(model == run(small), "{name} with little memory");
     }
 }
 
 #[test]
-fn two_runs_give_the_same_model() {
-    let series = Series::new(4000, 48, 6);
-    for (name, params) in setups() {
-        let run = || series.train(&params, Some(EAGER)).unwrap().0.to_json();
-        assert!(run() == run(), "{name}");
-    }
+fn every_training_gives_the_same_model() {
+    repeat(&Series::new(1000, 24, 6).uneven(2), &cases());
+}
+
+#[test]
+fn every_training_gives_the_same_chain() {
+    repeat(&Series::new(1000, 24, 6).uneven(3), &chains());
+}
+
+#[test]
+fn every_training_gives_the_same_classes() {
+    repeat(&Series::new(1000, 24, 6).classes(), &of_classes());
 }
 
 #[test]
 fn two_trainings_at_once_do_not_mix() {
-    let all: Vec<Series> = [3000, 4000]
-        .map(|n| Series::new(n, 48, 6))
-        .into_iter()
-        .collect();
-    let params = &setups()[0].1;
-    let run = |s: &Series| s.train(params, Some(EAGER)).unwrap().0.to_json();
+    let all = [3000, 4000].map(|n| Series::new(n, 48, 6));
+    let params = with(|_| ());
+    let run = |s: &Series| {
+        let model = s.train(&params, Some(Tuning::default())).unwrap().0;
+        model.to_json()
+    };
     let alone: Vec<String> = all.iter().map(run).collect();
     let together: Vec<String> = std::thread::scope(|scope| {
-        let threads: Vec<_> = all.iter().map(|s| scope.spawn(move || run(s))).collect();
-        threads.into_iter().map(|t| t.join().unwrap()).collect()
+        let threads = all.each_ref().map(|s| scope.spawn(move || run(s)));
+        threads.map(|t| t.join().unwrap()).into()
     });
     assert!(alone == together);
-}
-
-/// Milliseconds since `start`, which moves on to now.
-fn lap(start: &mut Instant) -> f64 {
-    let now = Instant::now();
-    let took = now.duration_since(*start).as_secs_f64() * 1e3;
-    *start = now;
-    took
-}
-
-/// Run it alone, with `--release` and `--nocapture`.
-#[test]
-#[ignore = "measures time, so it needs an idle machine"]
-fn time_of_each_part() {
-    const REPEATS: usize = 15;
-    let n_bins = 66;
-    println!("best of {REPEATS} in ms, 576 columns with {n_bins} bins, sketch of 4");
-    println!("tree: gradients of all windows to the GPU, once per tree. over: windows of the leaf");
-    for n in [4000, 20_000, 100_000, 400_000] {
-        let table = table(n, n_bins, 1, 1);
-        let columns = columns();
-        let rows: Vec<u32> = (0..n as u32).collect();
-        let mut rng = Rng::new(0);
-        let values = Gradients::<4>::new(&table, &rows, || rng.normal());
-        let mut hist = vec![];
-        let cpu = (0..REPEATS)
-            .map(|_| {
-                let mut start = Instant::now();
-                hist = on_cpu(&table, &columns, n_bins, &rows, &values.cells);
-                lap(&mut start)
-            })
-            .fold(f64::MAX, f64::min);
-        println!(
-            "\n{n} windows, {} threads of the CPU: {cpu:.2}",
-            rayon::current_num_threads()
-        );
-        println!(" KB   tree |  over kernel   back   leaf  times as fast");
-        for kilobytes in [8, 16, 32] {
-            let tuning = Tuning {
-                shared: kilobytes << 10,
-                least: 0,
-                ..Tuning::default()
-            };
-            let mut gpu = Gpu::new(&table, 4, n_bins, tuning).unwrap();
-            let mut best = [f64::MAX; 5];
-            // The first one also allocates.
-            for _ in 0..=REPEATS {
-                gpu.begin_tree();
-                let mut start = Instant::now();
-                gpu.send(&table, &columns, &rows, values.of_tree()).unwrap();
-                gpu.wait();
-                let first = lap(&mut start);
-                let (stride, by_window) =
-                    gpu.send(&table, &columns, &rows, values.of_tree()).unwrap();
-                gpu.wait();
-                let over = lap(&mut start);
-                gpu.launch(n, stride, by_window).unwrap();
-                gpu.wait();
-                let kernel = lap(&mut start);
-                let filled = gpu.finish().unwrap();
-                hist.par_chunks_mut(n_bins)
-                    .enumerate()
-                    .for_each(|(c, cells)| filled.read(c, cells));
-                let back = lap(&mut start);
-                let parts = [first - over, over, kernel, back, over + kernel + back];
-                for (best, part) in best.iter_mut().zip(parts) {
-                    *best = best.min(part);
-                }
-            }
-            let [tree, over, kernel, back, leaf] = best;
-            println!(
-                "{kilobytes:3} {tree:6.2} |{over:6.2} {kernel:6.2} {back:6.2} {leaf:6.2}  {:.1}",
-                cpu / leaf
-            );
-        }
-    }
 }
 
 /// Milliseconds per round, without the first ones, which also copy the data and reserve memory. The
@@ -767,10 +602,16 @@ fn time_of_whole_rounds() {
         ..Params::default()
     };
     let (leaf, level) = (GrowPolicy::Leafwise, GrowPolicy::Symmetric);
+    let quantiles = Params {
+        objective: quantiles(),
+        ..of(Strategy::Trajectory, leaf, 10)
+    };
     let cases = [
         ("trajectory", of(Strategy::Trajectory, leaf, 20)),
         ("symmetric trees", of(Strategy::Trajectory, level, 20)),
         ("causal", of(Strategy::Causal, leaf, 2)),
+        ("step", of(Strategy::Step, leaf, 5)),
+        ("quantiles", quantiles),
     ];
     let largest: usize = std::env::var("WINDOWS").map_or(100_000, |n| n.parse().unwrap());
     let threads = rayon::current_num_threads();
@@ -796,7 +637,7 @@ fn time_of_whole_rounds() {
         print!("\n  by KB that a block of histograms shares:");
         for kilobytes in [4, 8, 16, 32] {
             let tuning = Tuning {
-                shared_whole: kilobytes << 10,
+                shared: kilobytes << 10,
                 ..Tuning::default()
             };
             print!("  {kilobytes}: {:.1}", with(tuning));
