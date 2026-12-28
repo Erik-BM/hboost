@@ -87,9 +87,10 @@ jobs:
     if: always()  # A required check that is skipped counts as passed.
     runs-on: ubuntu-latest
     steps:
-      - if: needs.macos.result == 'cancelled'
+      # GitHub shows a job that got no runner as cancelled, but passes its result on as abandoned.
+      - if: contains(fromJSON('["cancelled", "abandoned"]'), needs.macos.result)
         run: echo "::warning::Not tested on macOS, as GitHub had no runner free."
       - name: Every job passed
         env:
           RESULTS: ${{ toJSON(needs) }}
-        run: jq -e '.macos.result |= sub("cancelled"; "success") | all(.result == "success")' <<< "$RESULTS"
+        run: jq -e '.macos.result |= sub("^(cancelled|abandoned)$"; "success") | all(.result == "success")' <<< "$RESULTS"
