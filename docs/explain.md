@@ -31,6 +31,38 @@ sum over a feature is more reliable than a single lag. Results by lag can also t
 The forecast step is never an input, although the trees of `strategy="step"` can split on it. Every number is for a given step,
 and `base` differs between steps.
 
+## An example: a normal day and a price spike
+
+Two days of German day-ahead prices from the test year of the [benchmark](benchmark.md), forecast by `strategy="step"` with
+the L1 loss. The inputs are the past week of prices, the day-ahead forecasts of load and of wind and solar for that week and
+for the day itself, and the weekday. The spike day has the highest price of the test year, and the normal day is the
+weekday closest to the median profile of that year. By feature, for every hour:
+
+![Hourly forecasts of 23 March and 24 January 2017, split into what past prices, load, wind and solar, and the weekday added to the base](images/explain_features.svg)
+
+The bars start at the base: what raises the forecast is above it, and what lowers it is below. The scales of the two days
+differ. By lag, at the hour with the highest price of each day:
+
+![Contributions by lag at 19:00 on the normal day and at 7:00 on the spike day](images/explain_lags.svg)
+
+| Euros per MWh | Normal day, 19:00 | Spike day, 7:00 |
+|---|---|---|
+| Base | 35.2 | 34.6 |
+| Past prices | +4.5 | +34.7 |
+| Load | +2.6 | +4.7 |
+| Wind and solar | +2.0 | +7.7 |
+| Weekday | +0.2 | +0.7 |
+| Forecast | 44.5 | 82.5 |
+| Actual price | 42.8 | 163.5 |
+
+- On the spike day the model mostly follows prices that were already high, above all those of the same hour on the days before.
+  The forecast of little wind and sun for the hour itself adds 8.4.
+- It reaches only half of the actual price. The contributions explain the forecast, not the spike: they cannot show what
+  the model missed.
+
+[`benchmarks/explained_days.py`](https://github.com/Erik-BM/hboost/blob/main/benchmarks/explained_days.py) trains the model,
+picks the days and draws the figures.
+
 ## What adds up
 
 | Setting | `base` plus the contributions is |
