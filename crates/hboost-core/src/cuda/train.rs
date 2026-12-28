@@ -228,16 +228,22 @@ pub(crate) struct Trainer {
     error: Option<String>,
 }
 
-/// Starts blocks of `THREADS`. The arguments follow the kernel.
+/// Starts blocks of `THREADS`, or of as many threads as given. The arguments follow the kernel.
 macro_rules! launch {
-    ($stream:expr, $kernel:expr, $grid:expr, $($arg:expr),+ $(,)?) => {
-        launch!($stream, $kernel, $grid, shared 0, $($arg),+)
+    ($stream:expr, $kernel:expr, $grid:expr, shared $shared:expr, $($arg:expr),+ $(,)?) => {
+        launch!($stream, $kernel, $grid, THREADS, $shared; $($arg),+)
     };
-    ($stream:expr, $kernel:expr, $grid:expr, shared $shared:expr, $($arg:expr),+ $(,)?) => {{
+    ($stream:expr, $kernel:expr, $grid:expr, threads $threads:expr, $($arg:expr),+ $(,)?) => {
+        launch!($stream, $kernel, $grid, $threads, 0; $($arg),+)
+    };
+    ($stream:expr, $kernel:expr, $grid:expr, $($arg:expr),+ $(,)?) => {
+        launch!($stream, $kernel, $grid, THREADS, 0; $($arg),+)
+    };
+    ($stream:expr, $kernel:expr, $grid:expr, $threads:expr, $shared:expr; $($arg:expr),+) => {{
         let (x, y): (usize, usize) = $grid;
         let config = LaunchConfig {
             grid_dim: (x as u32, y as u32, 1),
-            block_dim: (THREADS, 1, 1),
+            block_dim: ($threads as u32, 1, 1),
             shared_mem_bytes: $shared as u32,
         };
         clock::span(&$stream, Cpu::Start, Some(stringify!($kernel)), || {
@@ -631,7 +637,8 @@ impl Trainer {
         launch!(
             self.stream,
             self.kernels.search,
-            blocks(n),
+            (n.div_ceil(self.tuning.searchers), 1),
+            threads self.tuning.searchers,
             &search,
             own,
             &parent,
@@ -720,7 +727,8 @@ impl Trainer {
         launch!(
             self.stream,
             self.kernels.question,
-            blocks(n),
+            (n.div_ceil(self.tuning.searchers), 1),
+            threads self.tuning.searchers,
             &search,
             &addresses,
             &(leaves.len() as u32),
@@ -746,7 +754,8 @@ impl Trainer {
         launch!(
             self.stream,
             self.kernels.gains,
-            blocks(leaves.len()),
+            (leaves.len().div_ceil(self.tuning.searchers), 1),
+            threads self.tuning.searchers,
             &self.search,
             &addresses,
             &(leaves.len() as u32),

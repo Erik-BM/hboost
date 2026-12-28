@@ -7,7 +7,6 @@ use crate::data::Windows;
 use crate::grower::{Column, Layout, Node, Scanned, Table, GROUP};
 use crate::rng::Rng;
 use crate::{Failure, FitData, GrowPolicy, Model, Objective, Params, Strategy};
-use cudarc::driver::{sys, CudaContext};
 use rayon::prelude::*;
 use std::time::Instant;
 
@@ -370,6 +369,7 @@ impl Series {
 const EAGER: Tuning = Tuning {
     shared: 16 << 10,
     least: 1000,
+    searchers: 8,
 };
 
 /// One set of parameters for each way that leaves reach the GPU.
@@ -643,6 +643,7 @@ fn time_of_each_part() {
             let tuning = Tuning {
                 shared: kilobytes << 10,
                 least: 0,
+                ..Tuning::default()
             };
             let mut gpu = Gpu::new(&table, 4, n_bins, tuning).unwrap();
             let mut best = [f64::MAX; 5];
@@ -752,33 +753,10 @@ impl Rounds {
     }
 }
 
-/// Lets the driver keep memory that is free instead of returning it whenever the CPU waits for the
-/// GPU, or stops that again. False if this GPU has no pool of memory.
-fn keep_memory(context: &CudaContext, keep: bool) -> bool {
-    if !context.has_async_alloc() {
-        return false;
-    }
-    let mut limit: u64 = if keep { u64::MAX } else { 0 };
-    let mut pool = std::ptr::null_mut();
-    // SAFETY: the pool of a device always exists, and this attribute is a u64.
-    unsafe {
-        sys::cuDeviceGetDefaultMemPool(&mut pool, context.cu_device())
-            .result()
-            .unwrap();
-        let attribute = sys::CUmemPool_attribute::CU_MEMPOOL_ATTR_RELEASE_THRESHOLD;
-        sys::cuMemPoolSetAttribute(pool, attribute, (&raw mut limit).cast())
-            .result()
-            .unwrap();
-    }
-    true
-}
-
 /// Run it alone, with `--release` and `--nocapture`.
 #[test]
 #[ignore = "measures time, so it needs an idle machine"]
 fn time_of_whole_rounds() {
-    // The driver may forget what it was told once nothing uses the GPU.
-    let context = super::gpu::connect().unwrap();
     let gpu = Some(Tuning::default());
     let of = |strategy, grow_policy, rounds: usize| Params {
         strategy,
@@ -805,11 +783,16 @@ fn time_of_whole_rounds() {
             timed.total
         );
         timed.print();
-        if keep_memory(&context, true) {
-            let kept = time_of_rounds(&series, params, gpu, false).total;
-            println!("  {kept:.1} if the driver keeps free memory");
-            keep_memory(&context, false);
+        print!("  by threads of a block that searches:");
+        for searchers in [2, 4, 8, 16, 32, 256] {
+            let tuning = Some(Tuning {
+                searchers,
+                ..Tuning::default()
+            });
+            let total = time_of_rounds(&series, params, tuning, false).total;
+            print!(" {searchers}: {total:.1}");
         }
+        println!();
         println!();
     }
     println!("{:>10}{:>8}{:>8}   trajectory", "windows", "cpu", "gpu");

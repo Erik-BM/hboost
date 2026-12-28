@@ -49,6 +49,9 @@ pub(crate) struct Tuning {
     pub shared: usize,
     /// Windows times columns of the smallest leaf that is worth the trip.
     pub least: usize,
+    /// Threads of the blocks that search splits, one for each column. A block stays on one processor of the GPU,
+    /// so many small ones keep all of them busy.
+    pub searchers: usize,
 }
 
 impl Default for Tuning {
@@ -56,6 +59,7 @@ impl Default for Tuning {
         Self {
             shared: 16 << 10,
             least: 4_000_000,
+            searchers: 8,
         }
     }
 }
