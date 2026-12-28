@@ -15,7 +15,8 @@ import numpy as np
 from . import _budget, _metrics
 from ._classifier import HBoostClassifier
 from ._exceedance import HBoostExceedance
-from ._model import HBoost, _plain, _same_length
+from ._model import HBoost, _plain
+from ._prepare import same_length
 from ._windows import overlap
 
 _METHODS = ("tpe", "random", "grid")
@@ -139,7 +140,7 @@ def tune(
     X, y = np.asarray(X), np.asarray(y)
     data = {"X_future": X_future, "sample_weight": sample_weight}
     data = {k: None if a is None else np.asarray(a) for k, a in data.items()}
-    _same_length(X=X, y=y, **data)
+    same_length(X=X, y=y, **data)
     ranges = _ranges(model, method, space)
     metrics = _named_metrics(model, scoring)
     if scoring is None:
@@ -179,7 +180,9 @@ def tune(
             values = {}
             for name, metric in metrics.items():
                 if metric is None:
-                    values[name] = min(trial.evals_result_["eval"])
+                    # Early stopping keeps no tree at all if none of them helps.
+                    losses, last = trial.evals_result_["eval"], trial.n_rounds_ - 1
+                    values[name] = losses[last] if last >= 0 else trial._start_loss
                 elif isinstance(metric, str):
                     values[name] = _metrics.score(metric, trial, inputs, y[test], weight)
                 else:

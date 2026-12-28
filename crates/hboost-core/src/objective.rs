@@ -104,6 +104,14 @@ impl Objective {
         }
     }
 
+    /// Errors pull with at most this force, for losses whose optimum is a mean.
+    pub(crate) fn bound(&self) -> f32 {
+        match self {
+            Objective::Huber(delta) => *delta,
+            _ => f32::INFINITY,
+        }
+    }
+
     /// What the error at a target counts, next to its weight.
     pub(crate) fn importance(&self, y: f32) -> f32 {
         match self {
@@ -209,7 +217,7 @@ impl Objective {
             return (v, total);
         }
         let Some(q) = self.quantile(d) else {
-            return (v.signum() * (v.abs() - penalty / total).max(0.0), total);
+            return (towards_zero(v, penalty / total), total);
         };
         // The penalty pulls towards zero from both sides, which moves the level of the quantile.
         let mut at = |goal| value_at(res, goal);
@@ -267,6 +275,11 @@ impl Objective {
         }
         (center, total)
     }
+}
+
+/// `v` moved towards zero by `far`, but not past it.
+pub(crate) fn towards_zero(v: f64, far: f64) -> f64 {
+    v.signum() * (v.abs() - far).max(0.0)
 }
 
 /// The value with the most weight among `(value, weight)` pairs, with the total weight. Of several

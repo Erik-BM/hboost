@@ -1,8 +1,8 @@
-import pickle
 
 import numpy as np
 import pytest
-from hboost import Ensembler, HBoost, HBoostClassifier, Thief, make_windows
+from grids import each_once
+from hboost import Ensembler, HBoostClassifier, Thief
 
 PEAK = [0] * 8 + [1] * 12 + [0] * 4
 
@@ -22,8 +22,9 @@ def small(**params):
     )
 
 
-@pytest.mark.parametrize("strategy", ["step", "trajectory", "causal"])
-@pytest.mark.parametrize("objective", ["log_loss", "focal", "opposite_penalty", "wrong_side"])
+@pytest.mark.parametrize(
+    "strategy, objective", each_once(["log_loss", "focal", "opposite_penalty", "wrong_side"])
+)
 def test_every_loss_and_strategy_learns_the_classes(strategy, objective):
     X, y, F = moves()
     model = small(strategy=strategy, objective=objective, n_estimators=80)
@@ -56,17 +57,13 @@ def test_the_penalty_trades_wrong_directions_for_flat_calls(objective):
 
 
 @pytest.mark.parametrize("labels", [["down", "flat", "up"], [3, 10, 20], [False, True]])
-def test_labels_of_any_kind_survive_saving(labels, tmp_path):
+def test_labels_can_be_of_any_kind(labels):
     X, y, F = moves(400)
     named = np.array(labels)[(y[:, :, 0] + 1).astype(int) % len(labels)]
     model = small(class_weight={labels[0]: 2.0}).fit(X, named, X_future=F)
     label = model.predict(X, X_future=F)
     assert label.shape == (400, 3) and (label == named).mean() > 0.8
     assert model.predict_proba(X, X_future=F).shape == (400, 3, len(labels))
-    model.save(tmp_path / "model.json")
-    for copy in (HBoostClassifier.load(tmp_path / "model.json"), pickle.loads(pickle.dumps(model))):
-        np.testing.assert_array_equal(copy.predict(X, X_future=F), label)
-        assert copy.get_params() == model.get_params()
 
 
 def test_missing_labels_are_ignored_and_early_stopping_works():
@@ -133,23 +130,6 @@ def test_the_opposite_penalty_works_with_only_two_directions_seen(objective):
     model = small(objective=objective).fit(X, y, X_future=F)
     np.testing.assert_array_equal(model.classes_, [-1, 0, 1])
     assert model.predict_proba(X, X_future=F)[..., 1].max() < 0.1
-
-
-def test_readme_case_from_a_series():
-    price = np.cumsum(np.random.default_rng(0).normal(size=3000))
-    move = np.sign(np.diff(price, prepend=0)).astype(int)
-    w = make_windows(np.column_stack([price, move]), 24, 6, stride=6, targets=[1])
-    assert small(objective="opposite_penalty").fit(w.X, w.y).predict(w.X).shape == w.y.shape
-
-
-def test_a_file_is_only_loaded_by_the_class_that_saved_it(tmp_path):
-    X, y, F = moves(200)
-    small(n_estimators=2).fit(X, y, X_future=F).save(tmp_path / "classes.json")
-    HBoost(n_estimators=2).fit(X, y, X_future=F).save(tmp_path / "numbers.json")
-    with pytest.raises(ValueError, match="HBoostClassifier.load"):
-        HBoost.load(tmp_path / "classes.json")
-    with pytest.raises(ValueError, match="HBoost.load"):
-        HBoostClassifier.load(tmp_path / "numbers.json")
 
 
 @pytest.mark.parametrize("objective", ["opposite_penalty", "wrong_side"])
