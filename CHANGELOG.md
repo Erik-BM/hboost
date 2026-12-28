@@ -4,6 +4,8 @@
 
 New: `explain` splits the forecasts of `HBoost` and the classifiers into what every feature or lag contributed, and `importance()` of its result tells which inputs matter for which steps. Models trained before this forecast as before, but have to be trained again to be explained. Saved models hold one more number per leaf.
 
+Training with `objective` `"l1"`, `"mape"` or `"quantile"` is faster, most of all with many windows. Models and forecasts are the same as before, bit for bit.
+
 ## 0.1.0
 
 First release. The rest of this section is for users of earlier builds from source.
