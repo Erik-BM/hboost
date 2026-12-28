@@ -41,6 +41,10 @@ run `pip install .` in a clone of the repository.
 ## How it uses the time axis
 
 <!-- --8<-- [start:time] -->
+![A table that repeats the same past in every row, next to one stored series with overlapping windows](https://raw.githubusercontent.com/Erik-BM/hboost/main/docs/images/one_series.svg)
+
+*The same data twice, with a lookback of 14 steps and a horizon of 4. Darker cells are higher values.*
+
 - **Splits know about time.** A split reads a feature at a lag, a rolling statistic at a lag, a
   known future input, the forecast step, or the latest value at the same phase of a season.
 - **One tree covers the horizon.** With `strategy="trajectory"` each leaf stores a whole
@@ -56,6 +60,10 @@ run `pip install .` in a clone of the repository.
   deviation from a simple forecast, since trees alone cannot extrapolate.
 - **Targets can be transformed.** `transform=(function, inverse)` trains on any rising function of the
   target and turns the forecast back.
+
+![Errors of 24 hours are mixed into 4 numbers, splits are searched on those, and each leaf holds a 24-hour curve](https://raw.githubusercontent.com/Erik-BM/hboost/main/docs/images/boosting_round.svg)
+
+*One boosting round with `strategy="trajectory"`. The random mixtures are drawn anew for every tree.*
 <!-- --8<-- [end:time] -->
 
 ## Choosing a strategy
@@ -131,6 +139,14 @@ then refitted once. Numbers are the error relative to the naive forecast, averag
 | | CatBoost `MultiRMSE` | **0.808** | **0.790** | n/a | n/a |
 | | XGBoost `multi_output_tree` | 0.850 | 0.817 | 0.781 | 0.768 |
 | | LightGBM, 24 models | 0.833 | 0.807 | 0.799 | 0.783 |
+
+<img src="https://raw.githubusercontent.com/Erik-BM/hboost/main/docs/images/error.svg" width="49%" alt="Error relative to the naive forecast by market. Average: hBoost 0.682, CatBoost 0.708, LightGBM 0.735, XGBoost 0.751."> <img src="https://raw.githubusercontent.com/Erik-BM/hboost/main/docs/images/training_time.svg" width="49%" alt="Training time in seconds. One row per hour: hBoost 2.7, LightGBM 3.9, XGBoost 5.4, CatBoost 9.9. One row per day: hBoost 0.8, CatBoost 6.7, LightGBM 12.5, XGBoost 20.7.">
+
+*Left: one row per (day, hour), L1 loss, hBoost `step` with linear leaves. Right: L2 loss, 1,456 days and up to 32 leaves. LightGBM\* is 24 models, one per hour.*
+
+![Hourly German prices for 16 to 22 October 2017 with the hBoost forecast and the naive forecast](https://raw.githubusercontent.com/Erik-BM/hboost/main/docs/images/week.svg)
+
+*A week of the test year, picked because its error relative to the naive forecast (0.48) equals that of the full year.*
 <!-- --8<-- [end:benchmark] -->
 
 With constant leaves hBoost is on par with the established libraries. With linear leaves, the default, and the L1
