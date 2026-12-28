@@ -22,6 +22,10 @@ Parameters go from Python to Rust as JSON, which `Params` in `params.rs` reads. 
 undoes `normalize` and `transform` in the forecast. A new step needs its place in both. `explain` shares `_prepared` with
 `predict`, but undoes `normalize` and the order of the targets by itself.
 
+The steps are in `_prepare.py`, which `HBoost`, `Thief` and `Ensembler` share: `read` checks what the user gives and makes
+`Samples` of it, `translated` encodes and transforms, `Samples.hold_out` splits and `scaled` normalises. `Thief` does all of
+it once, so the models of its levels must not repeat it; `whole` in `_new_models` turns it off for them.
+
 - `HBoostClassifier` extends `HBoost`, and `HBoostExceedance` extends that. They override hooks such as
   `_core_objective`, `_core_start` and `_last_axis`.
 - `Thief` and `Ensembler` are not subclasses. They train several `HBoost` models and take no classifiers.
@@ -32,14 +36,19 @@ undoes `normalize` and `transform` in the forecast. A new step needs its place i
 
 ## Rust core
 
-`fit` in `booster.rs` bins the inputs, finds the constant to start from and runs the boosting rounds. `grower.rs` grows one tree from
-histograms, `objective.rs` holds the losses, and `monotone.rs` corrects finished trees to obey the constraints.
+`fit` in `booster.rs` bins the inputs (`channels.rs`), finds the constant to start from (`start.rs`) and runs the boosting
+rounds. For every tree, `sampling.rs` draws rows and columns, `grower.rs` finds the splits from histograms, `leaves.rs` fits
+the values and lines of the leaves, and `monotone.rs` corrects the result to obey the constraints. `targets.rs` knows which
+targets belong to which tree of a round, and `objective.rs` holds the losses.
 `explain.rs` computes Shapley values; its `pass_on` must spread the outputs of a tree like `add_stage`.
 
 - `Strategy` decides what a row of a tree is, and so what a leaf holds: a whole horizon (`Trajectory`), one step (`Step`), or one
   step added to all later ones (`Causal`). Most code in `booster.rs` depends on it, so test a change with all three.
 - Splits are searched on a random projection of the gradients, whose width `W` (`sketch_dim`) is a const generic. Leaf
   values use every output.
+- `leaves.rs` adds up all outputs row by row, but goes output by output for quantiles and for trees with one output. For the
+  same loss, both ways must give the same sums, bit for bit.
+- Every tree of a round draws from an `Rng::stream` of its own, so that no step depends on how many follow it.
 - NaN means missing, and bin 0 holds it. `ensure!` negates its condition on purpose, so that a NaN parameter fails.
 
 ## Adding a parameter

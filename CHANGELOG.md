@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+Training with `strategy="trajectory"` and squared errors is faster, by about a tenth for a horizon of 24 steps and a third for one of 168. Apart from the fixes below, models and forecasts are the same as before, bit for bit.
+
+Fixes that change results:
+
+- The trees of a round draw their random numbers independently of each other. They used to share most of them, so with `strategy="causal"` or several targets in a chain, neighbouring steps or targets got nearly the same sample of windows and inputs. Forecasts of these models change if they use `subsample`, `colsample` or another random parameter, or if a tree has more outputs than `sketch_dim`.
+- `Thief` holds out windows for early stopping once for all levels. Each level used to do that by itself, without knowing how the windows overlap: with a horizon of several days, some levels trained on a window that overlaps the held-out ones, and with `normalize`, others dropped far more windows than needed. Forecasts change with `early_stopping_rounds` and no `eval_set`. `levels` no longer takes a `validation_fraction`; set it on the model.
+- `neighbors` with more than 200,000 rows, one per window and step, finds the bins of the forecasts nearby from rows drawn at random. It used to take rows at regular distances, which could all be of the same few steps.
+- `tune` without `scoring` scores the model that a trial keeps. It used to give the loss of the best round even if early stopping kept no tree at all, because every round made the forecast worse.
+- `"brier"` and `"log_loss"` in `tune` treat a target that equals a threshold as passing it, as training does, also in single precision.
+
+Other fixes:
+
+- Category codes of 2^24 (16,777,216) and more are refused. Different ones could silently become the same category. Saved models are not affected.
+- `save` works for models with NumPy integers as keys in `monotone`, `categorical` and similar parameters.
+- `load` says which class reads a file of another kind of model, now also for `Thief` and `Ensembler`.
+- `HBoostExceedance` stays as it was if `fit` fails.
+
 ## 0.2.0
 
 The documentation is now at https://hboost.readthedocs.io.
