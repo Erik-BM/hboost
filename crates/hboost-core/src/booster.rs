@@ -1,4 +1,5 @@
 use crate::binning::Binner;
+use crate::cuda::{Gpu, Tuning};
 use crate::data::Windows;
 use crate::features::{Channel, Stat};
 use crate::grower::{
@@ -14,6 +15,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::Mutex;
 
 #[derive(Clone, Copy)]
 pub struct FitData<'a> {
@@ -216,6 +218,31 @@ pub struct Model {
     sizes: Vec<f32>,
 }
 
+/// Why there is no model.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Failure {
+    Invalid(Error),
+    /// No GPU can be used, or it failed during training.
+    Gpu(String),
+}
+
+impl From<Error> for Failure {
+    fn from(e: Error) -> Self {
+        Self::Invalid(e)
+    }
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid(e) => e.fmt(f),
+            Self::Gpu(e) => f.write_str(e),
+        }
+    }
+}
+
+impl std::error::Error for Failure {}
+
 /// Train a model. `on_round` runs after every round; returning `false` stops training.
 pub fn fit(
     params: &Params,
@@ -223,6 +250,32 @@ pub fn fit(
     eval: Option<&FitData>,
     on_round: &mut dyn FnMut(Progress) -> bool,
 ) -> Result<Model> {
+    fit_with(params, train, eval, on_round, None).map_err(|e| match e {
+        Failure::Invalid(e) => e,
+        Failure::Gpu(e) => Error(e),
+    })
+}
+
+/// Like `fit`, with the histograms of large leaves done by the first NVIDIA GPU. The model may differ
+/// slightly, but is the same every time.
+#[cfg(feature = "cuda")]
+pub fn fit_on_gpu(
+    params: &Params,
+    train: &FitData,
+    eval: Option<&FitData>,
+    on_round: &mut dyn FnMut(Progress) -> bool,
+) -> std::result::Result<Model, Failure> {
+    fit_with(params, train, eval, on_round, Some(Tuning::default()))
+}
+
+/// Trains on the GPU if it is told how to use it.
+pub(crate) fn fit_with(
+    params: &Params,
+    train: &FitData,
+    eval: Option<&FitData>,
+    on_round: &mut dyn FnMut(Progress) -> bool,
+    gpu: Option<Tuning>,
+) -> std::result::Result<Model, Failure> {
     params.validate(train)?;
     let mut model = Model::prepare(params, train)?;
     if let Some(e) = eval {
@@ -259,12 +312,13 @@ pub fn fit(
         .sketch_dim
         .min(model.leaf_outputs().next_power_of_two())
     {
-        1 => model.boost::<1>(train, eval, on_round),
-        2 => model.boost::<2>(train, eval, on_round),
-        4 => model.boost::<4>(train, eval, on_round),
-        8 => model.boost::<8>(train, eval, on_round),
-        _ => model.boost::<16>(train, eval, on_round),
+        1 => model.boost::<1>(train, eval, on_round, gpu),
+        2 => model.boost::<2>(train, eval, on_round, gpu),
+        4 => model.boost::<4>(train, eval, on_round, gpu),
+        8 => model.boost::<8>(train, eval, on_round, gpu),
+        _ => model.boost::<16>(train, eval, on_round, gpu),
     }
+    .map_err(Failure::Gpu)?;
     Ok(model)
 }
 
@@ -1014,6 +1068,7 @@ impl Model {
         pred: &[f32],
         gains: &mut Gains,
         pool: &mut Vec<Vec<Cell<W>>>,
+        gpu: Option<&Mutex<Gpu>>,
     ) -> Tree {
         let screen = |(keep, seed)| draw.candidates.screen(gains, keep, seed);
         let screened = draw.screen.map(screen);
@@ -1033,6 +1088,7 @@ impl Model {
             l1: self.params.objective.l1_penalty(self.params.lambda_l1) * sketched,
             noise: draw.noise,
             seed: draw.seed,
+            gpu,
         };
         let grown = grower.grow(rows, pool);
         if self.params.colsample_gain < 1.0 {
@@ -1079,7 +1135,8 @@ impl Model {
         train: &FitData,
         eval: Option<&FitData>,
         on_round: &mut dyn FnMut(Progress) -> bool,
-    ) {
+        gpu: Option<Tuning>,
+    ) -> std::result::Result<(), String> {
         let params = self.params.clone();
         let mut table = self.table(train.x, train.future, None);
         let targets = Targets::new(self, train);
@@ -1092,6 +1149,10 @@ impl Model {
             .map(|stage| targets.hess(stage, table.n_rows()))
             .collect();
 
+        // No input has more bins than this, with the one for missing values.
+        let on_gpu = |tuning| Gpu::new(&table, W, params.max_bins + 1, tuning).map(Mutex::new);
+        let gpu = gpu.map(on_gpu).transpose()?;
+        let gpu = gpu.as_ref();
         let mut pred = self.start(train.x, train.init);
         let mut held_out =
             eval.map(|e| (e, self.table(e.x, e.future, None), self.start(e.x, e.init)));
@@ -1152,13 +1213,13 @@ impl Model {
                     for (k, pred) in without.iter_mut().enumerate() {
                         let seen = rows.iter().copied().filter(|&r| fold(r as usize) != k);
                         let (seen, gains) = (seen.collect(), &mut gains_without[k][stage]);
-                        let tree =
-                            self.fit_tree(&table, &targets, &draw, seen, pred, gains, &mut pool);
+                        let tree = self
+                            .fit_tree(&table, &targets, &draw, seen, pred, gains, &mut pool, gpu);
                         self.add_stage(&table, &[&tree], stage, pred);
                     }
                     let gains = &mut gains[stage];
                     let tree =
-                        self.fit_tree(&table, &targets, &draw, rows, &pred, gains, &mut pool);
+                        self.fit_tree(&table, &targets, &draw, rows, &pred, gains, &mut pool, gpu);
                     grew |= !tree.nodes.is_empty();
                     saw_all &= all;
                     look_again[stage] = tree.nodes.is_empty() && !all;
@@ -1188,6 +1249,9 @@ impl Model {
                     eval_loss,
                 })
             });
+            if let Some(error) = gpu.and_then(|g| g.lock().unwrap().error()) {
+                return Err(error);
+            }
             let go = progress.is_some_and(&mut *on_round);
             let patience = params.early_stopping_rounds;
             if !go || (patience > 0 && round - best.0 >= patience) {
@@ -1198,6 +1262,7 @@ impl Model {
             self.trees.truncate(best.0 * stages);
             self.forecast_bins.truncate(best.0);
         }
+        Ok(())
     }
 
     /// Weighted mean loss over observed targets.
