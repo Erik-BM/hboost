@@ -1,5 +1,6 @@
 import numpy as np
 import pytest
+from grids import each_once
 from hboost import Ensembler, HBoost, HBoostClassifier, Thief
 
 PEAK = [0] * 8 + [1] * 12 + [0] * 4
@@ -29,17 +30,16 @@ def forecast(model, size):
     return out.reshape(100, 24, 2, -1) / np.array([size, 1])[:, None]
 
 
-@pytest.mark.parametrize("strategy", ["step", "trajectory", "causal"])
 @pytest.mark.parametrize(
-    "params",
-    [
+    "strategy, params",
+    each_once([
         dict(objective="l2"),
         dict(objective="l2", baseline="last"),
         dict(objective="l2", normalize="mean"),
         dict(objective="l1"),
         dict(objective="l1", baseline="mean"),
         dict(objective="quantile", quantiles=[0.2, 0.6]),
-    ],
+    ]),
 )
 def test_the_units_of_a_target_do_not_matter(strategy, params):
     same, other = (small(strategy=strategy, early_stopping_rounds=5, **params) for _ in range(2))
@@ -109,14 +109,6 @@ def test_blocks_keep_the_weight_that_their_size_gives_them():
     y = y[:, :, :1] * np.where(PEAK, 10, 1)[:, None]
     fit = lambda b: Thief(small(balance_targets=b), PEAK).fit(X, y, X_future=F).predict(X, X_future=F)  # noqa: E731
     np.testing.assert_allclose(fit(True), fit(False), rtol=1e-4, atol=1e-4)
-
-
-def test_a_saved_model_keeps_the_units(tmp_path):
-    X, y, F = data(1024)
-    model = small().fit(X, y, X_future=F)
-    model.save(tmp_path / "model.json")
-    loaded = HBoost.load(tmp_path / "model.json")
-    np.testing.assert_array_equal(loaded.predict(X, X_future=F), model.predict(X, X_future=F))
 
 
 def test_balance_needs_targets_with_a_size():

@@ -15,6 +15,9 @@ _POWER = {"l2": 2, "l1": 1, "quantile": 1, "classes": 0}
 
 KINDS = ("none", "mean", "median")
 
+Levels = tuple[np.ndarray, np.ndarray]
+"""Center and scale of every window and past feature."""
+
 
 @dataclass
 class Scaler:
@@ -40,7 +43,8 @@ class Scaler:
         future: Mapping[int, int] | None,
         objective: str,
         fixed: Sequence[int] = (),
-    ) -> Scaler:
+    ) -> tuple[Scaler, Levels]:
+        """The scaler for these windows, and their levels."""
         if objective not in _POWER:
             raise ValueError(
                 f"normalize does not work with objective {objective!r}, whose loss depends on the scale"
@@ -53,23 +57,26 @@ class Scaler:
                 f"normalize_future must map features of X_future ({n_future}) to features of X ({n_past}), got {future}"
             )
         center, spread = _summary(X, kind)
-        spread[~(spread > 0)] = np.nan  # A constant window says nothing about the usual spread.
-        return cls(
+        # A constant window says nothing about the usual spread.
+        usual = np.where(spread > 0, spread, np.nan)
+        scaler = cls(
             kind,
             _typical(center, 0.0),
-            _typical(spread, 1.0),
+            _typical(usual, 1.0),
             [int(f) for f in targets],
             [[int(a), int(b)] for a, b in future.items()],
             n_future,
             _POWER[objective],
             list(fixed),
         )
+        return scaler, scaler._levels(center, spread)
 
-    def levels(self, X: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        """Center and scale of every window and past feature."""
+    def levels(self, X: np.ndarray) -> Levels:
         if X.shape[2] != len(self.spread):
             raise ValueError(f"X has {X.shape[2]} features, expected {len(self.spread)}")
-        center, spread = _summary(X, self.kind)
+        return self._levels(*_summary(X, self.kind))
+
+    def _levels(self, center: np.ndarray, spread: np.ndarray) -> Levels:
         typical = np.array(self.spread)
         center[:, self.fixed], spread[:, self.fixed] = 0, typical[self.fixed]
         center = np.where(np.isnan(center), self.center, center)
@@ -77,11 +84,11 @@ class Scaler:
         # A quiet past must not blow up what follows it.
         return center, np.maximum(spread, 0.05 * typical) / typical
 
-    def past(self, X: np.ndarray, levels: tuple[np.ndarray, np.ndarray]) -> np.ndarray:
+    def past(self, X: np.ndarray, levels: Levels) -> np.ndarray:
         center, scale = levels
         return ((X - center[:, None]) / scale[:, None]).astype(np.float32)
 
-    def ahead(self, X_future: np.ndarray | None, levels: tuple[np.ndarray, np.ndarray], horizon: int) -> Any:
+    def ahead(self, X_future: np.ndarray | None, levels: Levels, horizon: int) -> Any:
         """The future inputs, those with a past on its scale."""
         got = None if X_future is None else X_future.shape[1:]
         if got != ((horizon, self.n_future) if self.n_future else None):
@@ -99,7 +106,7 @@ class Scaler:
     def with_levels(
         self,
         X_future: np.ndarray | None,
-        levels: tuple[np.ndarray, np.ndarray],
+        levels: Levels,
         horizon: int,
         every_step: bool,
     ) -> np.ndarray:
@@ -111,20 +118,20 @@ class Scaler:
         extra[:, : horizon if every_step else 1] = flat[:, None]
         return extra if X_future is None else np.concatenate([X_future, extra], axis=2)
 
-    def shrink(self, y: np.ndarray, levels: tuple[np.ndarray, np.ndarray]) -> np.ndarray:
+    def shrink(self, y: np.ndarray, levels: Levels) -> np.ndarray:
         """``(N, T, K)`` targets, or ``(N, T, K, Q)`` forecasts of quantiles, on the common scale."""
         shape = (len(y), 1, len(self.targets)) + (1,) * (y.ndim - 3)
         center, scale = (a[:, self.targets].reshape(shape) for a in levels)
         return ((y - center) / scale).astype(np.float32)
 
-    def restore(self, forecast: np.ndarray, levels: tuple[np.ndarray, np.ndarray]) -> np.ndarray:
+    def restore(self, forecast: np.ndarray, levels: Levels) -> np.ndarray:
         """Undo ``shrink`` for ``(N, T, K)``, or ``(N, T, K, Q)`` for quantiles."""
         shape = (len(forecast), 1, len(self.targets)) + (1,) * (forecast.ndim - 3)
         center, scale = (a[:, self.targets].reshape(shape) for a in levels)
         return (forecast * scale + center).astype(np.float32)
 
     def weigh(
-        self, weight: np.ndarray | None, y: np.ndarray, levels: tuple[np.ndarray, np.ndarray]
+        self, weight: np.ndarray | None, y: np.ndarray, levels: Levels
     ) -> tuple[np.ndarray, float]:
         """Weights of the ``(N, T, K)`` targets ``y`` that turn the scaled loss into the original one,
         and the factor between the two averages."""

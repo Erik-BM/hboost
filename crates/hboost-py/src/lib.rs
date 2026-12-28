@@ -195,6 +195,11 @@ impl PyModel {
         self.0.n_rounds()
     }
 
+    #[getter]
+    fn start_loss(&self) -> Option<f64> {
+        self.0.start_loss()
+    }
+
     fn predict<'py>(
         &self,
         py: Python<'py>,

@@ -1,9 +1,9 @@
-import pickle
 
 import numpy as np
 import pytest
-from hboost import Ensembler, HBoost, HBoostClassifier, Thief, make_windows
+from hboost import HBoost, HBoostClassifier, make_windows
 from hboost._encode import Encoders
+from hboost._prepare import Samples
 from hboost._windows import compact
 
 PEAK = [0] * 8 + [1] * 12 + [0] * 4
@@ -96,9 +96,9 @@ def test_encoded_columns_are_not_normalised():
     model = small(**both("onehot", normalize="median"))
     model.fit(X, y, X_future=F)
     X2, F2 = model._encoders.apply(X, F)
-    scaled, _ = model._scaled_inputs(model._scaler, model._scaler.levels(X2), X2, F2, 24)
-    np.testing.assert_array_equal(scaled[:, :, 1:], X2[:, :, 1:])
-    assert not np.allclose(scaled[:, :, 0], X2[:, :, 0])
+    scaled, _ = model._scaled(model._scaler, model._scaler.levels(X2), Samples(X2, y, F2), 24)
+    np.testing.assert_array_equal(scaled.X[:, :, 1:], X2[:, :, 1:])
+    assert not np.allclose(scaled.X[:, :, 0], X2[:, :, 0])
 
 
 def test_overlapping_windows_stay_shared():
@@ -110,18 +110,6 @@ def test_overlapping_windows_stay_shared():
     model = small(categorical=[1], early_stopping_rounds=5).fit(w.X, w.y)
     # Copies hide their spacing, which would drop 23 windows.
     assert model.n_train_ == len(w.X) - model.n_validation_ - 3
-
-
-@pytest.mark.parametrize("wrap", [lambda m: m, lambda m: Thief(m, PEAK), lambda m: Ensembler(m, PEAK)])
-def test_wrappers_saving_and_pickling(wrap, tmp_path):
-    X, y, F = shops(300)
-    for how in ("fourier", np.negative):
-        model = wrap(small(**both(how, n_estimators=10))).fit(X, y, X_future=F)
-        want = model.predict(X, X_future=F)
-        assert want.shape == y.shape
-        model.save(tmp_path / "model.json")
-        for copy in (type(model).load(tmp_path / "model.json"), pickle.loads(pickle.dumps(model))):
-            np.testing.assert_array_equal(copy.predict(X, X_future=F), want)
 
 
 def test_the_classifier_takes_categories_too():
@@ -155,6 +143,19 @@ def test_settings_that_do_not_fit_are_rejected(params, message):
         small(**params).fit(X, y, X_future=F)
     with pytest.raises(ValueError, match="expected 2"):
         small(categorical=[1]).fit(X, y).predict(X[:, :, :1])
+
+
+@pytest.mark.parametrize("name", ["categorical", "categorical_future"])
+@pytest.mark.parametrize("sign", [-1, 1])
+def test_codes_that_would_become_the_same_number_are_refused(name, sign):
+    X, y, F = (a.astype(float) for a in shops(100))
+    codes = (X if name == "categorical" else F)[:, :, 1]
+    codes += 2**24 - 30
+    codes *= sign
+    model = small(**{name: [1]}).fit(X, y, X_future=F)
+    codes += sign
+    with pytest.raises(ValueError, match=f"{name} feature 1 holds the code {sign * 2**24}, .* smaller numbers"):
+        model.fit(X, y, X_future=F)
 
 
 def test_constraints_may_be_an_array():

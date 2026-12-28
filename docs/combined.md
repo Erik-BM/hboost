@@ -21,6 +21,9 @@ model.fit(w.X[:-30], w.y[:-30], X_future=w.X_future[:-30])
 Quantiles, baselines, monotonic constraints and a `target_order` do not carry over from the levels to
 their sum, so `Thief` refuses them.
 
+With `early_stopping_rounds` and no `eval_set`, `Thief` holds out the latest windows once, as `HBoost` does: all levels train
+on the same windows and stop on the same later ones. So `validation_fraction` belongs on the model and not in `levels`.
+
 ## Everything at once
 
 `Ensembler` combines the settings that lowered the error in the price benchmark: linear leaves, two `Thief` models,

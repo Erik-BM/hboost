@@ -22,10 +22,13 @@ The Test workflow runs these on every pull request, with the Python tests on Lin
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --release -p hboost-core
-pytest -m "not timing"
+ruff check
+pytest -m "not timing" --ignore tests/test_examples.py
+pytest tests/test_examples.py
 ```
 
-The Python tests take several minutes, so start with the ones that your change touches:
+The last one runs every script in `examples/`. That takes about twice as long as all other Python tests, so only one
+job does it. The version of ruff is pinned in `pyproject.toml`. Start with the tests that your change touches:
 
 ```bash
 pytest tests/test_thief.py
@@ -71,6 +74,8 @@ Without a toolkit, `.github/cuda-toolkit.sh DIR` unpacks the one that releases a
 - Branch from `main` and open the pull request against it.
 - @Erik-BM maintains the project and reviews every pull request.
 - Add tests for new behaviour: in `tests/` for the Python interface, in `crates/hboost-core/tests/` for the core.
+  To test settings with every strategy, use `each_once` from `tests/grids.py` rather than all combinations. A new kind of
+  model, or a parameter that is saved in a way of its own, needs a line in `MODELS` in `tests/test_save.py`.
 - Describe what users will notice under "Unreleased" in `CHANGELOG.md`. Say so if forecasts change, or if saved models
   behave differently.
 - If a change is only meant to be faster, forecasts should stay the same bit for bit. Say in the pull request how you

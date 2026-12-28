@@ -49,7 +49,7 @@ jobs:
           name: dist-${{ matrix.name }}
           path: dist
       - run: pip install dist/*.whl pytest
-      - run: pytest -m "not timing"
+      - run: pytest -m "not timing" --ignore tests/test_examples.py
         timeout-minutes: 30  # Fails the job. A job that runs into its own limit counts as cancelled.
 
   # GitHub cancels a job that gets no runner for 15 minutes. Only a test that fails stops the release.

@@ -8,12 +8,13 @@ from typing import Any
 
 import numpy as np
 
-from ._windows import compact
+from ._windows import compact, cut
 
 Encoding = str | Callable[[np.ndarray], Any]
 Categorical = Sequence[int] | Mapping[int, Encoding]
 
 NAMES = ("fourier", "onehot", "ordinal", "count")
+_LARGEST = 2**24  # Below it, single precision holds every whole number.
 
 
 @dataclass
@@ -107,6 +108,12 @@ def _table(X: np.ndarray, feature: int, how: Encoding, model: Any, side: int) ->
     n = len(values)
     if not n:
         raise ValueError(f"categorical feature {feature} has no values")
+    if np.abs(values).max() >= _LARGEST:
+        name = ("categorical", "categorical_future")[side]
+        raise ValueError(
+            f"{name} feature {feature} holds the code {values[np.abs(values).argmax()]:.0f}, but from {_LARGEST} on "
+            "different codes can become the same 32-bit number; give the categories smaller numbers"
+        )
     if callable(how):
         table = np.asarray(how(values.astype(float)), float)
         if table.ndim not in (1, 2) or len(table) != n or table.size == 0:
@@ -152,4 +159,4 @@ def _encoded(X: np.ndarray, tables: Sequence[Mapping[str, Any]]) -> np.ndarray:
         out[:, t["feature"]] = numbers[:, 0]
         out[:, at : at + table.shape[1] - 1] = numbers[:, 1:]
         at += table.shape[1] - 1
-    return np.lib.stride_tricks.sliding_window_view(out, length, axis=0)[::stride].swapaxes(1, 2)
+    return cut(out, length, stride)

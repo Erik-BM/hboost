@@ -1,4 +1,3 @@
-import pickle
 
 import numpy as np
 import pytest
@@ -81,18 +80,13 @@ def test_fewer_than_two_known_series_leave_nothing_to_combine(mapping):
     assert model.predict(w.X, X_future=w.X_future).shape == (len(w.X), 24)
 
 
-def test_several_targets_get_a_combination_each_and_survive_saving(tmp_path):
+def test_several_targets_get_a_combination_each():
     w = market(150)
     y = np.concatenate([w.y, -w.y], axis=2)
     X = np.concatenate([w.X[:, :, :1], -w.X[:, :, :1], w.X[:, :, 1:]], axis=2)
     model = Ensembler(small(normalize_future={0: 2, 1: 3}), PEAK).fit(X, y, X_future=w.X_future)
     np.testing.assert_allclose(model.weights_, [[1, -0.4], [-1, 0.4]], atol=0.03)
-    want = model.predict(X, X_future=w.X_future)
-    assert want.shape == y.shape
-    model.save(tmp_path / "ensembler.json")
-    for copy in (Ensembler.load(tmp_path / "ensembler.json"), pickle.loads(pickle.dumps(model))):
-        np.testing.assert_array_equal(copy.predict(X, X_future=w.X_future), want)
-        assert copy.rounds_ == model.rounds_
+    assert model.predict(X, X_future=w.X_future).shape == y.shape
 
 
 def fitted(**params):

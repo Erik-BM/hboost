@@ -1,4 +1,3 @@
-import json
 import time
 
 import numpy as np
@@ -140,11 +139,3 @@ def test_thief_and_ensembler_share_the_budget_among_their_models():
     both.rounds = both.rounds_
     with pytest.raises(ValueError, match="rounds"):
         both.fit(X, y, X_future=future, budget=6)
-
-
-def test_the_chosen_parameters_are_saved(tmp_path):
-    X, y, _ = windows(300)
-    model = HBoost().fit(X, y, budget=0.3)
-    model.save(tmp_path / "model.json")
-    assert HBoost.load(tmp_path / "model.json").budget_params_ == model.budget_params_
-    assert json.dumps(model.budget_params_)

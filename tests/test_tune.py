@@ -12,6 +12,7 @@ from hboost import (
     rolling_origin_splits,
     tune,
 )
+from hboost._metrics import score
 
 model_selection = pytest.importorskip("sklearn.model_selection")
 HORIZON = 6
@@ -280,6 +281,26 @@ def test_metrics_of_thresholds():
         "log_loss": -np.log(np.where(passed, p, 1 - p)).mean(),
     }
     assert result.trials_[0]["scores"] == pytest.approx(expected, rel=1e-5)
+
+
+def test_a_target_equal_to_a_threshold_passes_it_in_the_metrics_too():
+    # Stored in single precision, 0.7 is a little less than the threshold.
+    X, y = np.zeros((40, 4, 1)), np.resize(np.float32([0.7, 0.1, 0.1, 0.1]), 40)[:, None]
+    model = HBoostExceedance([0.7], n_estimators=1).fit(X, y)
+    np.testing.assert_allclose(model.predict(X), 0.25, atol=1e-3)
+    assert score("brier", model, {"X": X}, y, None) == pytest.approx(0.25 * 0.75, abs=1e-3)
+
+
+def test_the_default_score_is_the_loss_of_the_model_that_is_kept():
+    rng = np.random.default_rng(1)
+    X, y = rng.normal(size=(300, 6, 1)), rng.normal(size=(300, 1))
+    # Trees only fit noise here, and the first one may already make the forecast worse.
+    given = dict(method="grid", space={"max_leaves": [4]}, cv=3, refit=False)
+    for normalize in ("none", "mean"):
+        model = small(learning_rate=1.0, min_samples_leaf=2, normalize=normalize)
+        own, mse = (tune(model, X, y, scoring=how, **given) for how in (None, "mse"))
+        assert 0 in own.trials_[0]["rounds"]
+        np.testing.assert_allclose(scores(own), scores(mse), rtol=1e-5)
 
 
 def test_the_first_score_is_minimised_and_the_others_reported():
