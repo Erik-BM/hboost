@@ -8,7 +8,7 @@ from typing import Any
 import numpy as np
 
 from ._classifier import _NUMBERS, HBoostClassifier
-from ._model import HBoost, _plain
+from ._model import HBoost, _keeps_state_on_error, _plain
 
 
 class HBoostExceedance(HBoostClassifier):
@@ -50,6 +50,7 @@ class HBoostExceedance(HBoostClassifier):
         rest = "".join(f", {k}={v!r}" for k, v in changed.items())
         return f"HBoostExceedance({list(self.thresholds)!r}{rest})"
 
+    @_keeps_state_on_error
     def fit(
         self,
         X: np.ndarray,

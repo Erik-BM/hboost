@@ -41,19 +41,21 @@ def make_windows(
     if len(series) < input_length + horizon:
         raise ValueError(f"series of {len(series)} steps is too short for {input_length} + {horizon}")
 
-    def cut(a: np.ndarray, length: int) -> np.ndarray:
-        return sliding_window_view(a, length, axis=0)[::stride].swapaxes(1, 2)
-
-    X = cut(series[:-horizon], input_length)
+    X = cut(series[:-horizon], input_length, stride)
     y_source = series if targets is None else series[:, list(targets)]
-    y = cut(y_source[input_length:], horizon)
+    y = cut(y_source[input_length:], horizon, stride)
     X_future = None
     if future is not None:
         future = _as_2d(future, "future")
         if len(future) != len(series):
             raise ValueError(f"future has {len(future)} steps but series has {len(series)}")
-        X_future = cut(future[input_length:], horizon)
+        X_future = cut(future[input_length:], horizon, stride)
     return WindowSet(X, y, X_future, input_length + stride * np.arange(len(X)))
+
+
+def cut(series: np.ndarray, length: int, stride: int) -> np.ndarray:
+    """Windows ``(N, length, F)`` of a ``(T, F)`` series, as views of it."""
+    return sliding_window_view(series, length, axis=0)[::stride].swapaxes(1, 2)
 
 
 def rolling_origin_splits(
@@ -123,7 +125,7 @@ def without(a: np.ndarray, missing: float | None) -> np.ndarray:
     if not bad.any():
         return a
     series = np.where(bad, np.float32(np.nan), values).reshape(-1, n_features)
-    return sliding_window_view(series, length, axis=0)[::stride].swapaxes(1, 2)
+    return cut(series, length, stride)
 
 
 def _as_2d(a: np.ndarray, name: str) -> np.ndarray:

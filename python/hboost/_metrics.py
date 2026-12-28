@@ -42,6 +42,7 @@ def score(
     """The metric ``name`` of a fitted model. Missing targets do not count, and ``weight`` is laid out like
     ``y`` or has one number per window."""
     labels = isinstance(model, HBoostClassifier) and not isinstance(model, HBoostExceedance)
+    precision = y.dtype if y.dtype.kind == "f" else float
     if labels:
         known = ~model._absent(y)
     else:
@@ -68,7 +69,8 @@ def score(
         return mean(model.classes_[p.argmax(axis=-1)] != y)
     forecast = np.asarray(model.predict(**inputs)[known], float)
     if isinstance(model, HBoostExceedance):
-        cuts = np.asarray(model.thresholds, float)
+        # In the precision that the targets came in, as in training, or some equal to a threshold would miss it.
+        cuts = np.asarray(model.thresholds, float).astype(precision)
         passed = np.where(cuts > 0, y[:, None] >= cuts, y[:, None] <= cuts)
         if name == "brier":
             return mean(((forecast - passed) ** 2).mean(axis=-1))

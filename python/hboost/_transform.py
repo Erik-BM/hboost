@@ -7,7 +7,7 @@ from typing import Any
 
 import numpy as np
 
-from ._windows import compact
+from ._windows import compact, cut
 
 Transform = tuple[Callable[[np.ndarray], Any], Callable[[np.ndarray], Any]]
 
@@ -53,7 +53,7 @@ def history(transform: Transform, X: np.ndarray, features: Sequence[int]) -> np.
     series = values.reshape(-1, n_features).copy()
     own = list(features)
     series[:, own] = apply(transform[0], series[:, own], "transform")
-    return np.lib.stride_tricks.sliding_window_view(series, length, axis=0)[::stride].swapaxes(1, 2)
+    return cut(series, length, stride)
 
 
 def restore(transform: Transform, forecast: np.ndarray) -> np.ndarray:
