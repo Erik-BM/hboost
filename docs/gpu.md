@@ -23,9 +23,20 @@ leaves and preparing the data. So it helps with many windows and many inputs, an
 windows times the number of inputs, counting every lag, is at least 4 million. With a week of hourly lags of three
 series, those are leaves of about 8000 windows. On smaller data, `device="cuda"` changes nothing.
 
-In a first measurement, a Tesla T4 added up a leaf of 100 000 windows with 576 inputs 12 times as fast as the 4 threads of the
-CPU next to it, and 3.6 times as fast as 4 cores of a newer server. A whole training gains less than that. To see how much
-on your machine, run a script from the [repository](https://github.com/Erik-BM/hboost), which also compares the forecasts:
+Training on 100 000 windows of 576 inputs, with a Tesla T4 and the 4 threads of the slow CPU next to it:
+
+| Model | CPU | GPU | |
+|---|---|---|---|
+| `trajectory` | 30.6 s | 22.0 s | 1.4 times as fast |
+| `trajectory`, `objective="l1"` | 42.2 s | 32.2 s | 1.3 times |
+| `trajectory`, 3 quantiles | 105.6 s | 92.0 s | 1.1 times |
+| `step` | 56.0 s | 29.4 s | 1.9 times |
+| `step`, `neighbors=1` | 286.5 s | 124.7 s | 2.3 times |
+| `causal`, only 5 rounds | 18.2 s | 9.6 s | 1.9 times |
+
+The times are for 50 rounds, without preparing the data. `trajectory` gains less because fitting its leaves, lines above all, takes about half of the time
+and stays on the CPU. To see how much you gain on your machine, run a script from the [repository](https://github.com/Erik-BM/hboost),
+which also compares the forecasts:
 
 ```bash
 python benchmarks/compare_devices.py --windows 100000
