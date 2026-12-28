@@ -6,6 +6,11 @@ By default (`linear_leaves=True`), every leaf gets a slope in one past or future
 those the leaf was split on, that fits best. The line ends where the leaf's training data does, unless
 `extrapolate` is on as well. `linear_leaves=False` keeps leaves constant.
 
+With `objective="l1"` a slope follows the ordinary rows and hardly notices a few spikes, yet the line reaches as far as the
+largest of them. An input that spikes again can then send the forecast far beyond every target seen, above all when a
+`transform` such as a logarithm is undone afterwards. `line_trim=0.01` keeps every line flat for the outermost 1% of its
+leaf's rows on either side, and fits the slope as if those rows were no further out. It is off by default.
+
 ## Beyond the training range
 
 With `extrapolate=True`, a leaf that reaches the outermost bin of an input it was split on follows a

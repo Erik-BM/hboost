@@ -1388,3 +1388,77 @@ fn rounds_without_splits_still_move_the_forecast() {
     let pred = m.predict_from(&x, None, Some(&init)).unwrap();
     assert_close(&pred, &y, 0.01);
 }
+
+#[test]
+fn trimmed_lines_go_flat_before_the_most_extreme_rows() {
+    let raw = noise(400, 108);
+    let y: Vec<f32> = raw.iter().map(|v| 10.0 * v).collect();
+    let mut sorted = raw.clone();
+    sorted.sort_by(f32::total_cmp);
+    let at = |line_trim: f64, v: f32| {
+        let p = Params {
+            linear_leaves: true,
+            line_trim,
+            max_leaves: 2,
+            min_samples_leaf: 10,
+            ..one_tree()
+        };
+        let m = fit(&p, &data(&ending_in(&raw, 109), &y, 1), None, &mut quiet()).unwrap();
+        m.predict(&ending_in(&[v], 110), None).unwrap()[0]
+    };
+    // The outer leaves hold at least 10 rows, so a tenth of their rows is more than one.
+    let (low, high) = (sorted[0], sorted[399]);
+    assert!(at(0.0, high) > at(0.0, sorted[398]) && at(0.0, low) < at(0.0, sorted[1]));
+    assert_eq!(at(0.1, high), at(0.1, sorted[398]));
+    assert_eq!(at(0.1, low), at(0.1, sorted[1]));
+    // In between the line is as steep as before.
+    assert!((at(0.1, 0.5) - 5.0).abs() < 0.5, "{}", at(0.1, 0.5));
+    let rise = at(0.1, high) - at(0.1, low);
+    assert!((7.0..9.99).contains(&rise), "{rise}");
+}
+
+#[test]
+fn trimmed_lines_do_not_carry_an_ordinary_slope_to_rare_spikes() {
+    // Two spikes, too few to have a leaf of their own or to tilt a line, where the target rises no further.
+    let mut raw = noise(400, 111);
+    let mut y: Vec<f32> = raw.iter().map(|v| 10.0 * v).collect();
+    for i in [100, 300] {
+        (raw[i], y[i]) = (5.0, 10.0);
+    }
+    let at_spike = |line_trim: f64| {
+        let p = Params {
+            objective: Objective::L1,
+            linear_leaves: true,
+            line_trim,
+            max_leaves: 2,
+            min_samples_leaf: 100,
+            ..one_tree()
+        };
+        let m = fit(&p, &data(&ending_in(&raw, 112), &y, 1), None, &mut quiet()).unwrap();
+        m.predict(&ending_in(&[5.0], 113), None).unwrap()[0]
+    };
+    assert!(at_spike(0.0) > 40.0, "{}", at_spike(0.0));
+    assert!((9.0..11.0).contains(&at_spike(0.1)), "{}", at_spike(0.1));
+}
+
+#[test]
+fn line_trim_must_leave_a_line() {
+    let raw = noise(50, 114);
+    let fitted = |line_trim| {
+        let p = Params {
+            line_trim,
+            ..one_tree()
+        };
+        fit(
+            &p,
+            &data(&ending_in(&raw, 115), &raw, 1),
+            None,
+            &mut quiet(),
+        )
+    };
+    for wrong in [-0.1, 0.5, f64::NAN] {
+        let error = fitted(wrong).expect_err("must be refused").to_string();
+        assert!(error.contains("line_trim"), "{error}");
+    }
+    assert!(fitted(0.49).is_ok());
+}
