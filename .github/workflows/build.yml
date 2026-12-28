@@ -1,4 +1,5 @@
-# Builds and tests the wheels and the source distribution for the Release and Nightly workflows.
+# Builds and tests the wheels and the source distribution for the Release and Nightly workflows. Those of hboost are
+# artifacts named dist-*, and those of hboost-cuda cuda-*.
 name: Build
 
 on:
@@ -50,6 +51,35 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: dist-${{ matrix.name }}
+          path: dist
+
+  cuda:
+    name: hboost-cuda linux-x86_64
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Set the version
+        if: inputs.version
+        env:
+          VERSION: ${{ inputs.version }}
+        run: sed -i.bak "s/^version = .*/version = \"$VERSION\"/" Cargo.toml
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: .github/cuda-toolkit.sh "$PWD/target/cuda"
+      - uses: PyO3/maturin-action@v1
+        with:
+          working-directory: packages/cuda
+          args: --release --out ../../dist
+          manylinux: "2014"  # Its compiler is old enough for this toolkit.
+          docker-options: -e CUDA_HOME=${{ github.workspace }}/target/cuda
+      - name: Test the wheel, as far as that works without a GPU
+        run: |
+          pip install . dist/*.whl pytest
+          pytest -m "not gpu" tests/test_device.py tests/test_cuda.py
+      - uses: actions/upload-artifact@v7
+        with:
+          name: cuda-linux-x86_64
           path: dist
 
   sdist:

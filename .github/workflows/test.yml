@@ -18,6 +18,18 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --release -p hboost-core
 
+  # The runners have no GPU, so this only compiles what trains on one.
+  cuda:
+    runs-on: ubuntu-latest
+    env:
+      CUDA_HOME: ${{ github.workspace }}/target/cuda
+      NVCC_PREPEND_FLAGS: -ccbin g++-12  # Toolkit 12.0 does not take newer ones.
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+      - run: .github/cuda-toolkit.sh "$CUDA_HOME"
+      - run: cargo clippy --workspace --all-targets --features hboost-core/cuda,hboost-py/cuda -- -D warnings
+
   python:
     runs-on: ${{ matrix.os }}
     strategy:

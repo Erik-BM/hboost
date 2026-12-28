@@ -58,7 +58,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with:
-          pattern: dist-*
+          pattern: "{dist,cuda}-*"
           path: dist
           merge-multiple: true
       - env:
