@@ -369,7 +369,7 @@ impl Series {
 const EAGER: Tuning = Tuning {
     shared: 16 << 10,
     least: 1000,
-    searchers: 8,
+    searchers: 256,
 };
 
 /// One set of parameters for each way that leaves reach the GPU.
@@ -783,17 +783,24 @@ fn time_of_whole_rounds() {
             timed.total
         );
         timed.print();
-        print!("  by threads of a block that searches:");
-        for searchers in [2, 4, 8, 16, 32, 256] {
-            let tuning = Some(Tuning {
+        let with = |tuning| time_of_rounds(&series, params, Some(tuning), false).total;
+        print!("  by threads that search a column:");
+        for searchers in [16, 32, 64, 256] {
+            let tuning = Tuning {
                 searchers,
                 ..Tuning::default()
-            });
-            let total = time_of_rounds(&series, params, tuning, false).total;
-            print!(" {searchers}: {total:.1}");
+            };
+            print!("  {searchers}: {:.1}", with(tuning));
         }
-        println!();
-        println!();
+        print!("\n  by KB that a block of histograms shares:");
+        for kilobytes in [4, 8, 16, 32] {
+            let tuning = Tuning {
+                shared: kilobytes << 10,
+                ..Tuning::default()
+            };
+            print!("  {kilobytes}: {:.1}", with(tuning));
+        }
+        println!("\n");
     }
     println!("{:>10}{:>8}{:>8}   trajectory", "windows", "cpu", "gpu");
     for n in [1000, 4000, 16_000].into_iter().filter(|&n| n < largest) {

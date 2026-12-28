@@ -24,6 +24,10 @@ use std::sync::Arc;
 const PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/train.ptx"));
 const HISTOGRAM: &str = include_str!(concat!(env!("OUT_DIR"), "/histogram.ptx"));
 
+/// Threads of a block that computes what leaves gain, one for each. A block stays on one processor of the
+/// GPU, so small ones keep more of them busy.
+const ANSWERERS: usize = 8;
+
 /// `LANES` in train.cu.
 const LANES: usize = 4;
 
@@ -232,6 +236,9 @@ pub(crate) struct Trainer {
 macro_rules! launch {
     ($stream:expr, $kernel:expr, $grid:expr, shared $shared:expr, $($arg:expr),+ $(,)?) => {
         launch!($stream, $kernel, $grid, THREADS, $shared; $($arg),+)
+    };
+    ($stream:expr, $kernel:expr, $grid:expr, threads $threads:expr, shared $shared:expr, $($arg:expr),+ $(,)?) => {
+        launch!($stream, $kernel, $grid, $threads, $shared; $($arg),+)
     };
     ($stream:expr, $kernel:expr, $grid:expr, threads $threads:expr, $($arg:expr),+ $(,)?) => {
         launch!($stream, $kernel, $grid, $threads, 0; $($arg),+)
@@ -613,6 +620,15 @@ impl Trainer {
         Ok(sums)
     }
 
+    /// The threads of a block that searches splits, and the bytes that they share.
+    fn searchers(&self) -> (usize, usize) {
+        let numbers = (self.width + 6) * self.max_bins + 2;
+        (
+            self.max_bins.min(self.tuning.searchers),
+            numbers * size_of::<f64>(),
+        )
+    }
+
     /// Finds the best splits of a leaf and, given the histogram of its parent, of its sibling, which
     /// that histogram becomes.
     fn search(
@@ -634,11 +650,13 @@ impl Trainer {
         let parent = parent.map_or(0, |p| address(p, &self.stream));
         // SAFETY: only what the kernel writes is read, as `wanted` says.
         let mut found = unsafe { room::<Found>(&self.stream, 2 * n) }?;
+        let (threads, shared) = self.searchers();
         launch!(
             self.stream,
             self.kernels.search,
-            (n.div_ceil(self.tuning.searchers), 1),
-            threads self.tuning.searchers,
+            (n, 1),
+            threads threads,
+            shared shared,
             &search,
             own,
             &parent,
@@ -717,24 +735,20 @@ impl Trainer {
             seed: [draw.seed, 0],
             ..self.search
         };
-        // SAFETY: the kernel writes both before it or anything else reads them.
-        let (mut scratch, mut found) = unsafe {
-            (
-                room::<f64>(&self.stream, 3 * n * self.max_bins)?,
-                room::<Found>(&self.stream, n)?,
-            )
-        };
+        // SAFETY: the kernel writes all of it.
+        let mut found = unsafe { room::<Found>(&self.stream, n) }?;
+        let (threads, shared) = self.searchers();
         launch!(
             self.stream,
             self.kernels.question,
-            (n.div_ceil(self.tuning.searchers), 1),
-            threads self.tuning.searchers,
+            (n, 1),
+            threads threads,
+            shared shared,
             &search,
             &addresses,
             &(leaves.len() as u32),
             &columns.n_bins,
             &columns.signs,
-            &mut scratch,
             &mut found
         )?;
         let found = download(&self.stream, &found)?;
@@ -754,8 +768,8 @@ impl Trainer {
         launch!(
             self.stream,
             self.kernels.gains,
-            (leaves.len().div_ceil(self.tuning.searchers), 1),
-            threads self.tuning.searchers,
+            (leaves.len().div_ceil(ANSWERERS), 1),
+            threads ANSWERERS,
             &self.search,
             &addresses,
             &(leaves.len() as u32),

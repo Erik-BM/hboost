@@ -185,6 +185,10 @@ struct Found {
 struct Rng {
     u64 state;
 
+    // Moves on as if it had given this many normal numbers.
+    __device__ __forceinline__ void skip(u64 normals) {
+        state += 2 * normals * 0x9E3779B97F4A7C15ull;
+    }
     __device__ __forceinline__ double unit() {
         state += 0x9E3779B97F4A7C15ull;
         u64 z = state;
@@ -213,6 +217,12 @@ struct Cell {
     __device__ __forceinline__ void add(const i64 *o) {
         for (int k = 0; k < W + 2; k++) {
             v[k] += o[k];
+        }
+    }
+    // Reads one of `n` cells whose sums of the same kind are next to each other.
+    __device__ __forceinline__ void read(const i64 *cells, u32 n, u32 cell) {
+        for (int k = 0; k < W + 2; k++) {
+            v[k] = cells[k * n + cell];
         }
     }
     __device__ __forceinline__ Cell plus(const Cell &o) const {
@@ -268,118 +278,176 @@ static __device__ __forceinline__ bool against(const Search &s, int sign, const 
            sign * (higher.average(s) - lower.average(s)) < 0.0;
 }
 
-// Keeps a split if it is the best one so far.
-static __device__ __forceinline__ void consider(const Search &s, double parent, double noise, Rng &rng,
-                                                double gain, u32 threshold, bool missing_left, u32 left,
-                                                Found &best) {
-    if (!(gain > s.min_gain)) {
-        return;
-    }
-    double key = gain;
-    if (noise > 0.0) {
-        const double reached = parent + gain;
-        key = sqrt(reached > 0.0 ? reached : 0.0) + noise * rng.normal();
-    }
-    if (!best.is_split || key > best.key) {
-        best.gain = gain;
-        best.key = key;
-        best.left = left;
-        best.threshold = threshold;
-        best.missing_left = missing_left;
-        best.is_split = 1;
-    }
-}
-
 static __device__ __forceinline__ Found nothing() {
     const Found none = {0.0, 0.0, 0, 0, 0, 0};
     return none;
 }
 
+// The search does one column per block, with a thread for every bin or for several. They share the sums
+// of a leaf over the bins up to each one, the sums of the same kind next to each other. Bin 0 has the
+// missing values, which the others do not count. Behind that are what the splits after every bin gain,
+// two numbers for each, and a few more; see `best_threshold` and `question`. `Trainer::searchers` in
+// train.rs has the size.
+extern __shared__ i64 room[];
+
+#define IMPOSSIBLE (-1.0 / 0.0)
+
+// Puts the sums of a leaf there, and its score.
+template <int W>
+static __device__ __forceinline__ void add_up(const Search &s, const i64 *cells, u32 n_bins, double *score) {
+    const u32 V = W + 2, n = s.max_bins;
+    for (u32 b = threadIdx.x; b < n_bins; b += blockDim.x) {
+        for (u32 k = 0; k < V; k++) {
+            room[k * n + b] = cells[b * V + k];
+        }
+    }
+    __syncthreads();
+    for (u32 k = threadIdx.x; k < V; k += blockDim.x) {
+        i64 sum = 0;
+        for (u32 b = 1; b < n_bins; b++) {
+            sum += room[k * n + b];
+            room[k * n + b] = sum;
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        Cell<W> missing, present;
+        missing.read(room, n, 0);
+        present.clear();
+        if (n_bins > 1) {
+            present.read(room, n, n_bins - 1);
+        }
+        *score = present.plus(missing).score(s);
+    }
+    __syncthreads();
+}
+
+// The first of the splits that are best, two for each bin, or 0. Only the first thread gets it. `keys`
+// has room for as many numbers as `gains`.
+static __device__ __forceinline__ u32 choose(const Search &s, const double *gains, double *keys, u32 n_bins,
+                                             double before, double noise, u64 seed, double *key) {
+    const u32 n = 2 * n_bins;
+    if (noise > 0.0) {
+        // Every split that gains enough draws a number, one after the other.
+        u64 *ranks = (u64 *)keys;
+        if (threadIdx.x == 0) {
+            u64 rank = 0;
+            for (u32 i = 2; i < n; i++) {
+                ranks[i] = rank;
+                rank += gains[i] > s.min_gain;
+            }
+        }
+        __syncthreads();
+        for (u32 i = threadIdx.x; i < n; i += blockDim.x) {
+            if (i >= 2 && gains[i] > s.min_gain) {
+                Rng rng = {seed};
+                rng.skip(ranks[i]);
+                const double reached = before + gains[i];
+                keys[i] = sqrt(reached > 0.0 ? reached : 0.0) + noise * rng.normal();
+            }
+        }
+        __syncthreads();
+    }
+    u32 best = 0;
+    if (threadIdx.x == 0) {
+        const double *by = noise > 0.0 ? keys : gains;
+        for (u32 i = 2; i < n; i++) {
+            if (gains[i] > s.min_gain && (best == 0 || by[i] > *key)) {
+                best = i;
+                *key = by[i];
+            }
+        }
+    }
+    return best;
+}
+
 // `best_threshold` in grower.rs.
 template <int W>
-static __device__ Found best_threshold(const Search &s, const i64 *cells, u32 n_bins, int sign, double noise,
-                                       u64 seed) {
-    const int V = W + 2;
-    Cell<W> missing, present, left;
-    missing.clear();
-    present.clear();
-    left.clear();
-    missing.add(cells);
-    for (u32 b = 1; b < n_bins; b++) {
-        present.add(cells + b * V);
-    }
-    const double parent = present.plus(missing).score(s);
+static __device__ void best_threshold(const Search &s, const i64 *cells, u32 n_bins, int sign, double noise,
+                                      u64 seed, Found *found) {
+    const u32 V = W + 2, n = s.max_bins;
+    double *gains = (double *)room + V * n, *keys = gains + 2 * n, *score = keys + 2 * n;
+    add_up<W>(s, cells, n_bins, score);
+    const double parent = *score;
+    const i64 *counts = room + (W + 1) * n;
+    Cell<W> missing;
+    missing.read(room, n, 0);
     const bool has_missing = missing.v[W + 1] > 0;
-    Rng rng = {seed};
-    Found best = nothing();
-    for (u32 b = 1; b < n_bins; b++) {
-        const i64 *cell = cells + b * V;
-        if (cell[W + 1] == 0) {
+    for (u32 b = threadIdx.x; b < n_bins; b += blockDim.x) {
+        gains[2 * b] = gains[2 * b + 1] = IMPOSSIBLE;
+        if (b == 0 || counts[b] == (b > 1 ? counts[b - 1] : 0)) {
             continue;  // Same partition as the previous threshold.
         }
-        left.add(cell);
+        Cell<W> left, present;
+        left.read(room, n, b);
+        present.read(room, n, n_bins - 1);
         const Cell<W> right = present.minus(left);
-        if (left.n(s) + missing.n(s) < s.min_n) {
-            continue;
-        }
-        if (right.n(s) + missing.n(s) < s.min_n) {
-            break;
-        }
-        if (against(s, sign, left, right)) {
+        if (left.n(s) + missing.n(s) < s.min_n || right.n(s) + missing.n(s) < s.min_n ||
+            against(s, sign, left, right)) {
             continue;
         }
         if (has_missing) {
             const Cell<W> more = left.plus(missing), rest = right.plus(missing);
             if (more.is_allowed(s) && right.is_allowed(s)) {
-                consider(s, parent, noise, rng, more.score(s) + right.score(s) - parent, b, true,
-                         (u32)more.n(s), best);
+                gains[2 * b] = more.score(s) + right.score(s) - parent;
             }
             if (left.is_allowed(s) && rest.is_allowed(s)) {
-                consider(s, parent, noise, rng, left.score(s) + rest.score(s) - parent, b, false,
-                         (u32)left.n(s), best);
+                gains[2 * b + 1] = left.score(s) + rest.score(s) - parent;
             }
         } else if (left.is_allowed(s) && right.is_allowed(s)) {
+            gains[2 * b] = left.score(s) + right.score(s) - parent;
+        }
+    }
+    __syncthreads();
+    double key = 0.0;
+    const u32 best = choose(s, gains, keys, n_bins, parent, noise, seed, &key);
+    if (threadIdx.x == 0) {
+        Found out = nothing();
+        if (best) {
+            const u32 from = best / 2;
+            i64 left = counts[from];
             // Nothing missing here in training: send later gaps to the larger side.
-            consider(s, parent, noise, rng, left.score(s) + right.score(s) - parent, b,
-                     left.v[W + 1] >= right.v[W + 1], (u32)left.n(s), best);
+            out.missing_left = has_missing ? best % 2 == 0 : left >= counts[n_bins - 1] - left;
+            left += out.missing_left ? missing.v[W + 1] : 0;
+            out.gain = gains[best];
+            out.key = key;
+            out.left = (u32)(left * s.unit[W + 1]);
+            out.is_split = 1;
+            // `middle_of_gap` in grower.rs.
+            u32 next = from + 1;
+            while (next < n_bins && counts[next] == counts[from]) {
+                next++;
+            }
+            out.threshold = next < n_bins ? from + (next - from - 1) / 2 : n_bins - 1;
         }
+        *found = out;
     }
-    if (best.is_split) {
-        // `middle_of_gap` in grower.rs.
-        const u32 from = best.threshold;
-        u32 next = from + 1;
-        while (next < n_bins && cells[next * V + W + 1] == 0) {
-            next++;
-        }
-        best.threshold = next < n_bins ? from + (next - from - 1) / 2 : n_bins - 1;
-    }
-    return best;
+    __syncthreads();
 }
 
-// The best split of every column of a leaf. Given the histogram of its parent, also turns that into the
-// one of its sibling, whose splits come after those of the leaf.
+// The best split of a column of a leaf. Given the histogram of its parent, also turns that into the one of
+// its sibling, whose splits come after those of the leaf.
 template <int W>
 static __device__ __forceinline__ void search(const Search &s, const i64 *own, i64 *parent, const u32 *n_bins,
                                               const int *signs, Found *found) {
-    const u32 col = blockIdx.x * blockDim.x + threadIdx.x;
-    if (col >= s.columns) {
-        return;
-    }
-    const u32 size = s.max_bins * (W + 2);
-    own += (u64)col * size;
+    const u32 col = blockIdx.x, V = W + 2;
+    const u64 first = (u64)col * s.max_bins * V;
+    own += first;
     if (parent) {
-        parent += (u64)col * size;
-        for (u32 i = 0; i < size; i++) {
-            parent[i] -= own[i];
+        parent += first;
+        for (u32 b = threadIdx.x; b < s.max_bins; b += blockDim.x) {
+            for (u32 k = 0; k < V; k++) {
+                parent[b * V + k] -= own[b * V + k];
+            }
         }
+        __syncthreads();
     }
     if (s.wanted[0]) {
-        found[col] =
-            best_threshold<W>(s, own, n_bins[col], signs[col], s.noise[0], s.seed[0] + col + 1);
+        best_threshold<W>(s, own, n_bins[col], signs[col], s.noise[0], s.seed[0] + col + 1, found + col);
     }
     if (s.wanted[1]) {
-        found[s.columns + col] =
-            best_threshold<W>(s, parent, n_bins[col], signs[col], s.noise[1], s.seed[1] + col + 1);
+        best_threshold<W>(s, parent, n_bins[col], signs[col], s.noise[1], s.seed[1] + col + 1,
+                          found + s.columns + col);
     }
 }
 
@@ -390,83 +458,87 @@ static __device__ __forceinline__ double gain_or_zero(const Search &s, const Cel
     return left.is_allowed(s) && right.is_allowed(s) ? left.score(s) + right.score(s) - parent : 0.0;
 }
 
-// `best_common_threshold` in grower.rs: for every column the split that gains the most over several
-// leaves. `scratch` has three numbers per column and bin.
+// `best_common_threshold` in grower.rs: the split of a column that gains the most over several leaves.
 template <int W>
 static __device__ __forceinline__ void question(const Search &s, const i64 *const *leaves, u32 n_leaves,
-                                                const u32 *n_bins, const int *signs, double *scratch,
-                                                Found *found) {
-    const u32 col = blockIdx.x * blockDim.x + threadIdx.x;
-    if (col >= s.columns) {
-        return;
-    }
-    const int V = W + 2;
+                                                const u32 *n_bins, const int *signs, Found *found) {
+    const u32 col = blockIdx.x, V = W + 2, n = s.max_bins;
     const u32 bins = n_bins[col];
-    // Per threshold the gain with missing values on the right and on the left, and the rows in its bin.
-    scratch += (u64)col * s.max_bins * 3;
-    for (u32 i = 0; i < bins * 3; i++) {
-        scratch[i] = 0.0;
+    double *gains = (double *)room + V * n, *rows = gains + 2 * n, *score = rows + n, *parents = score + 1;
+    const i64 *counts = room + (W + 1) * n;
+    for (u32 b = threadIdx.x; b < bins; b += blockDim.x) {
+        gains[2 * b] = gains[2 * b + 1] = rows[b] = 0.0;
     }
-    double parents = 0.0;
+    if (threadIdx.x == 0) {
+        *parents = 0.0;
+    }
+    __syncthreads();
     for (u32 l = 0; l < n_leaves; l++) {
-        const i64 *cells = leaves[l] + (u64)col * s.max_bins * V;
-        Cell<W> missing, present, left;
-        missing.clear();
-        present.clear();
-        left.clear();
-        missing.add(cells);
-        for (u32 b = 1; b < bins; b++) {
-            present.add(cells + b * V);
+        add_up<W>(s, leaves[l] + (u64)col * n * V, bins, score);
+        const double parent = *score;
+        Cell<W> missing;
+        missing.read(room, n, 0);
+        if (threadIdx.x == 0) {
+            *parents += parent;
         }
-        const double parent = present.plus(missing).score(s);
-        parents += parent;
-        scratch[2] += missing.n(s);
-        double own[2] = {0.0, 0.0};
-        for (u32 b = 1; b < bins; b++) {
-            const i64 *cell = cells + b * V;
-            if (cell[W + 1] > 0) {
-                left.add(cell);
-                const Cell<W> right = present.minus(left);
-                if (against(s, signs[col], left, right)) {
-                    own[0] = own[1] = 0.0;
-                } else {
-                    own[0] = gain_or_zero(s, left, right.plus(missing), parent);
-                    own[1] = gain_or_zero(s, left.plus(missing), right, parent);
-                }
+        for (u32 b = threadIdx.x; b < bins; b += blockDim.x) {
+            if (b == 0) {
+                rows[0] += missing.n(s);
+                continue;
             }
-            scratch[b * 3] += own[0];
-            scratch[b * 3 + 1] += own[1];
-            scratch[b * 3 + 2] += cell[W + 1] * s.unit[W + 1];
+            rows[b] += (counts[b] - (b > 1 ? counts[b - 1] : 0)) * s.unit[W + 1];
+            if (counts[b] == 0) {
+                continue;
+            }
+            Cell<W> left, present;
+            left.read(room, n, b);
+            present.read(room, n, bins - 1);
+            const Cell<W> right = present.minus(left);
+            if (!against(s, signs[col], left, right)) {
+                gains[2 * b] += gain_or_zero(s, left.plus(missing), right, parent);
+                gains[2 * b + 1] += gain_or_zero(s, left, right.plus(missing), parent);
+            }
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        // From here on, `rows` adds up. Splits behind an empty bin are the same as before it.
+        double total = 0.0, seen = 0.0;
+        for (u32 b = 1; b < bins; b++) {
+            total += rows[b];
+        }
+        for (u32 b = 1; b < bins; b++) {
+            seen += rows[b];
+            if (rows[b] == 0.0) {
+                gains[2 * b] = gains[2 * b + 1] = IMPOSSIBLE;
+            } else if (rows[0] == 0.0) {
+                gains[2 * b] = 2.0 * seen >= total ? gains[2 * b] : gains[2 * b + 1];
+                gains[2 * b + 1] = IMPOSSIBLE;
+            }
+            rows[b] = seen;
         }
     }
-    double total = 0.0, seen = 0.0;
-    for (u32 b = 1; b < bins; b++) {
-        total += scratch[b * 3 + 2];
-    }
-    Rng rng = {s.seed[0] + col + 1};
-    Found best = nothing();
-    for (u32 b = 1; b < bins; b++) {
-        if (scratch[b * 3 + 2] == 0.0) {
-            continue;
+    __syncthreads();
+    // The sums of the last leaf are not needed any more.
+    double key = 0.0;
+    const u32 best =
+        choose(s, gains, (double *)room, bins, *parents, s.noise[0], s.seed[0] + col + 1, &key);
+    if (threadIdx.x == 0) {
+        Found out = nothing();
+        if (best) {
+            const u32 from = best / 2;
+            out.gain = gains[best];
+            out.key = key;
+            out.missing_left = rows[0] > 0.0 ? best % 2 == 0 : 2.0 * rows[from] >= rows[bins - 1];
+            out.is_split = 1;
+            u32 next = from + 1;
+            while (next < bins && rows[next] == rows[from]) {
+                next++;
+            }
+            out.threshold = next < bins ? from + (next - from - 1) / 2 : bins - 1;
         }
-        seen += scratch[b * 3 + 2];
-        if (scratch[2] > 0.0) {
-            consider(s, parents, s.noise[0], rng, scratch[b * 3 + 1], b, true, 0, best);
-            consider(s, parents, s.noise[0], rng, scratch[b * 3], b, false, 0, best);
-        } else {
-            const bool larger = 2.0 * seen >= total;
-            consider(s, parents, s.noise[0], rng, scratch[b * 3 + larger], b, larger, 0, best);
-        }
+        found[col] = out;
     }
-    if (best.is_split) {
-        const u32 from = best.threshold;
-        u32 next = from + 1;
-        while (next < bins && scratch[next * 3 + 2] == 0.0) {
-            next++;
-        }
-        best.threshold = next < bins ? from + (next - from - 1) / 2 : bins - 1;
-    }
-    found[col] = best;
 }
 
 // What each of several leaves gains from the same split, which is none where it is not allowed.
@@ -807,9 +879,8 @@ extern "C" __global__ void loss(const float *y, const float *pred, const float *
         search<W>(s, own, parent, n_bins, signs, found);                                                     \
     }                                                                                                        \
     extern "C" __global__ void question_##W(Search s, const i64 *const *leaves, u32 n_leaves,                \
-                                            const u32 *n_bins, const int *signs, double *scratch,            \
-                                            Found *found) {                                                  \
-        question<W>(s, leaves, n_leaves, n_bins, signs, scratch, found);                                     \
+                                            const u32 *n_bins, const int *signs, Found *found) {             \
+        question<W>(s, leaves, n_leaves, n_bins, signs, found);                                              \
     }                                                                                                        \
     extern "C" __global__ void gains_##W(Search s, const i64 *const *leaves, u32 n_leaves, u32 col,          \
                                          u32 bins, int sign, u32 threshold, u32 missing_left,                \
