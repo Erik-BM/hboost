@@ -24,8 +24,8 @@ jobs:
           - {name: musllinux-x86_64, os: ubuntu-latest, manylinux: musllinux_1_2}
           - {name: musllinux-aarch64, os: ubuntu-24.04-arm, manylinux: musllinux_1_2}
           - {name: windows-x86_64, os: windows-latest}
-          - {name: macos-x86_64, os: macos-15-intel}
-          # Runners with Apple silicon are scarce, so Linux builds this one. The workflows that call this one test it.
+          # macOS runners are scarce, so Linux builds these two. The workflows that call this one test them.
+          - {name: macos-x86_64, os: ubuntu-latest, target: x86_64-apple-darwin, args: --zig}
           - {name: macos-aarch64, os: ubuntu-latest, target: aarch64-apple-darwin, args: --zig}
     steps:
       - uses: actions/checkout@v7

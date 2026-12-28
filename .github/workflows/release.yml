@@ -26,9 +26,15 @@ jobs:
     uses: ./.github/workflows/build.yml
 
   macos:
-    name: test wheel macos-aarch64
+    name: test wheel ${{ matrix.name }}
     needs: build
-    runs-on: macos-latest
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: macos-x86_64, os: macos-15-intel}
+          - {name: macos-aarch64, os: macos-latest}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -36,7 +42,7 @@ jobs:
           python-version: "3.13"
       - uses: actions/download-artifact@v8
         with:
-          name: dist-macos-aarch64
+          name: dist-${{ matrix.name }}
           path: dist
       - run: pip install dist/*.whl pytest
       - run: pytest -m "not timing"
@@ -49,7 +55,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - if: needs.macos.result != 'success'
-        run: echo "::warning::No macOS runner was free, so the wheel for Apple silicon is not tested."
+        run: echo "::warning::Not every wheel for macOS was tested, as too few runners were free."
 
   pypi:
     needs: ready
