@@ -148,6 +148,9 @@ pub struct Params {
     pub extrapolate: bool,
     /// Give every leaf a slope in one of the inputs it was split on.
     pub linear_leaves: bool,
+    /// Fraction of a leaf's rows, at either end of its input, that a line stays flat for.
+    #[serde(default)]
+    pub line_trim: f64,
     /// Per input feature, whether forecasts may only rise (1) or only fall (-1) with it; 0 leaves
     /// it free. Empty means no constraints.
     pub monotone: Vec<i8>,
@@ -205,6 +208,7 @@ impl Default for Params {
             neighbors: (0, 0),
             extrapolate: false,
             linear_leaves: true,
+            line_trim: 0.0,
             monotone: vec![],
             monotone_future: vec![],
             baseline: Baseline::None,
@@ -296,6 +300,10 @@ impl Params {
         ensure!(
             self.colsample_gain > 0.0 && self.colsample_gain <= 1.0,
             "colsample_gain must be in (0, 1]"
+        );
+        ensure!(
+            (0.0..0.5).contains(&self.line_trim),
+            "line_trim must be in [0, 0.5)"
         );
         ensure!(
             matches!(self.sketch_dim, 1 | 2 | 4 | 8 | 16),

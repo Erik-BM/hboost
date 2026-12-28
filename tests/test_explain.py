@@ -34,6 +34,7 @@ def softmax(scores):
         {},
         dict(linear_leaves=False),
         dict(linear_leaves=False, extrapolate=True),
+        dict(line_trim=0.1, extrapolate=True),
         dict(objective="quantile", quantiles=[0.4, 0.5, 0.6]),
         dict(target_order="ascending"),
         dict(target_order="ascending", chain_targets=False),

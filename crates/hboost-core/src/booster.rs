@@ -744,11 +744,22 @@ impl Model {
             line.from = self.outermost(input.col, above)?;
         }
         let covered = || values.iter().copied().filter(|&v| line.applies(v));
-        if covered().count() < MIN_LINE_ROWS {
+        let n = covered().count();
+        if n < MIN_LINE_ROWS {
             return None;
         }
-        let low = covered().fold(f32::MAX, f32::min);
-        let high = covered().fold(f32::MIN, f32::max);
+        // The line reaches the most extreme rows that are not trimmed.
+        let (low, high) = match (n as f64 * self.params.line_trim) as usize {
+            0 => (
+                covered().fold(f32::MAX, f32::min),
+                covered().fold(f32::MIN, f32::max),
+            ),
+            trimmed => {
+                let mut covered: Vec<f32> = covered().collect();
+                let mut nth = |i| *covered.select_nth_unstable_by(i, f32::total_cmp).1;
+                (nth(trimmed), nth(n - 1 - trimmed))
+            }
+        };
         let beyond = |v: f32, above: bool, open: bool| {
             let from = self.outermost(input.col, above);
             let from = from.filter(|&e| self.params.extrapolate && open && (v > e) == above);
@@ -1686,6 +1697,7 @@ impl<'a> LeafFitter<'a> {
             .copied()
             .zip(values)
             .filter(|&(_, v)| line.applies(v))
+            .map(|(r, v)| (r, v.max(line.range.0).min(line.range.1)))
             .collect();
         let (mut sum, mut total) = (0.0, 0.0);
         for &(r, v) in &z {

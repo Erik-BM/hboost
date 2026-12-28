@@ -4,6 +4,8 @@
 
 The documentation is now at https://hboost.readthedocs.io.
 
+New: `line_trim=0.01` keeps the lines of `linear_leaves` flat for the outermost 1% of a leaf's rows on either side, so that a rare spike in an input does not send the forecast far beyond every target seen. It is off by default.
+
 With `strategy="step"` and 100,000 windows or more, training on several cores takes about a tenth less time. Models and forecasts are the same as before, bit for bit.
 
 New: `explain` splits the forecasts of `HBoost` and the classifiers into what every feature or lag contributed, and `importance()` of its result tells which inputs matter for which steps. Models trained before this forecast as before, but have to be trained again to be explained. Saved models hold one more number per leaf.
