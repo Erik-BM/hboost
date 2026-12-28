@@ -35,6 +35,11 @@ cargo test --release -p hboost-core --test boosting missing_targets_and_zero_wei
 
 Tests marked `timing` measure how long training takes. They need an idle machine and do not run in CI.
 
+`main` requires one check, `tests`, which passes when every other job of the workflow did. GitHub has too few runners
+for macOS and cancels a job that gets none within 15 minutes. `tests` accepts that with a warning, but not a test that
+fails there. The macOS job runs on an Intel Mac, as jobs for Apple silicon are the ones that get no runner. Once they
+do again, set `runs-on` of that job to `macos-latest`, and list `macos-aarch64` in the Release and Nightly workflows.
+
 The workflow also builds the documentation, where any warning is an error. Use Python 3.13 in an environment of its own:
 
 ```bash
@@ -76,8 +81,10 @@ Without a toolkit, `.github/cuda-toolkit.sh DIR` unpacks the one that releases a
 The version is in `Cargo.toml` only. To release, set it there, move the "Unreleased" changes in `CHANGELOG.md` under that
 version, and push a tag such as `v0.1.0`. The Release workflow then builds and tests the packages, uploads them to PyPI
 and makes a GitHub release. A version on PyPI cannot be replaced, so run the workflow by hand first: that only builds and
-tests. Linux builds the wheels for macOS, as GitHub has few of those runners. If none is free to test a wheel, the release
-goes on with a warning. The Nightly workflow makes a prerelease of `main` on GitHub after every day with new commits.
+tests. Tick "Also test the wheel for Apple silicon" there: a release by tag only tests the wheel for Intel Macs, as
+GitHub often has no runner for the other. If the job gets none, run it again later. Linux builds both wheels for
+macOS. If no runner is free to test the one for Intel Macs, the release goes on with a warning. The Nightly workflow
+makes a prerelease of `main` on GitHub after every day with new commits.
 
 `hboost-cuda` goes along with the same version, as another project on PyPI that trusts the same workflow.
 

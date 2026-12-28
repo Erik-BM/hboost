@@ -36,10 +36,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-latest]
         python: ["3.10", "3.14"]
-        exclude:
-          - {os: macos-latest, python: "3.10"}  # macOS runners are scarce, and the other two cover the oldest versions.
         include:
           - python: "3.10"
             numpy: numpy==1.24.*  # The oldest one that pyproject.toml allows.
@@ -54,6 +52,24 @@ jobs:
       - run: pip install ".[tune]" pytest "${{ matrix.numpy }}"
       - run: pytest -m "not timing"
 
+  # GitHub has too few runners for macOS, and cancels a job that gets none within 15 minutes. That says nothing about
+  # the code, so this job stands apart from the matrix above, and `tests` below accepts that it was cancelled.
+  #
+  # Apple silicon (macos-latest) is what most users have, but in December 2026 more than half of those jobs got no
+  # runner, against none on Intel. GitHub expects to have enough of them again in February 2027:
+  # https://github.com/orgs/community/discussions/211885
+  macos:
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - uses: Swatinem/rust-cache@v2
+      - run: pip install ".[tune]" pytest
+      - run: pytest -m "not timing"
+        timeout-minutes: 30  # Fails the job. A job that runs into its own limit counts as cancelled.
+
   docs:
     runs-on: ubuntu-latest
     steps:
@@ -63,3 +79,17 @@ jobs:
           python-version: "3.13"
       - run: pip install -r docs/requirements.txt
       - run: mkdocs build --strict
+
+  # The only check that main requires, so the jobs above can change without a change to the settings of the
+  # repository. List a new job under `needs`, or nothing waits for it.
+  tests:
+    needs: [rust, python, macos, docs]
+    if: always()  # A required check that is skipped counts as passed.
+    runs-on: ubuntu-latest
+    steps:
+      - if: needs.macos.result == 'cancelled'
+        run: echo "::warning::Not tested on macOS, as GitHub had no runner free."
+      - name: Every job passed
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: jq -e '.macos.result |= sub("cancelled"; "success") | all(.result == "success")' <<< "$RESULTS"
