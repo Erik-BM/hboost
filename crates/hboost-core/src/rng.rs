@@ -6,6 +6,15 @@ impl Rng {
         Self(seed)
     }
 
+    /// The `k`-th of several streams with the same seed; the first one is that of `new`. All streams
+    /// walk the same circle of states, so each has to start at an unrelated place on it.
+    pub fn stream(seed: u64, k: u64) -> Self {
+        match k {
+            0 => Self::new(seed),
+            _ => Self(Self(seed ^ k.wrapping_mul(0xD6E8_FEB8_6659_FD93)).next()),
+        }
+    }
+
     pub fn next(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = self.0;
@@ -39,5 +48,22 @@ impl Rng {
         idx.truncate(k);
         idx.sort_unstable();
         idx
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streams_do_not_repeat_each_other() {
+        for seed in [0, 1, 42] {
+            let mut seen = std::collections::HashSet::new();
+            for k in 0..200 {
+                let mut rng = Rng::stream(seed, k);
+                assert!((0..1000).all(|_| seen.insert(rng.next())), "stream {k}");
+            }
+        }
+        assert_eq!(Rng::stream(7, 0).next(), Rng::new(7).next());
     }
 }
