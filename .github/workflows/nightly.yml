@@ -51,9 +51,15 @@ jobs:
       version: ${{ needs.version.outputs.version }}
 
   macos:
-    name: test wheel macos-aarch64
+    name: test wheel ${{ matrix.name }}
     needs: build
-    runs-on: macos-latest
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: macos-x86_64, os: macos-15-intel}
+          - {name: macos-aarch64, os: macos-latest}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -61,7 +67,7 @@ jobs:
           python-version: "3.13"
       - uses: actions/download-artifact@v8
         with:
-          name: dist-macos-aarch64
+          name: dist-${{ matrix.name }}
           path: dist
       - run: pip install dist/*.whl pytest
       - run: pytest -m "not timing"
