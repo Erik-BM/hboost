@@ -27,8 +27,8 @@ How much the GPU does depends on the model:
   splits and the values of leaves. A fast CPU still matters then. A leaf goes to the GPU if its number of windows times the number of inputs,
   counting every lag, is at least 4 million. With a week of hourly lags of three series, those are leaves of about 8000 windows.
 
-Preparing the data stays on the CPU, and so does the loss of the data that early stopping watches. With few windows, starting work on the GPU can take
-longer than the work itself, so expect a gain only from tens of thousands of windows on.
+Preparing the data stays on the CPU, and so does the loss of the data that early stopping watches. On the machine below, whole rounds
+of `trajectory` were faster on the GPU from 1000 windows on. Next to a faster CPU, small data may train faster without it.
 
 Training on 100 000 windows of 576 inputs, with a Tesla T4 and the 4 threads of the slow CPU next to it:
 

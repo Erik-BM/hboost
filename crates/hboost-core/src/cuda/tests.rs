@@ -368,6 +368,7 @@ impl Series {
 /// Gives the GPU all leaves but tiny ones.
 const EAGER: Tuning = Tuning {
     shared: 16 << 10,
+    shared_whole: 8 << 10,
     least: 1000,
     searchers: 256,
 };
@@ -795,7 +796,7 @@ fn time_of_whole_rounds() {
         print!("\n  by KB that a block of histograms shares:");
         for kilobytes in [4, 8, 16, 32] {
             let tuning = Tuning {
-                shared: kilobytes << 10,
+                shared_whole: kilobytes << 10,
                 ..Tuning::default()
             };
             print!("  {kilobytes}: {:.1}", with(tuning));

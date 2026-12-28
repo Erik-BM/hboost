@@ -47,6 +47,8 @@ pub(crate) enum Values<'a, const W: usize> {
 pub(crate) struct Tuning {
     /// Shared memory of a block in bytes, which decides how many columns it does.
     pub shared: usize,
+    /// The same in whole rounds.
+    pub shared_whole: usize,
     /// Windows times columns of the smallest leaf that is worth the trip.
     pub least: usize,
     /// The most threads that search the splits of one column. There is never more than one for every bin.
@@ -57,6 +59,7 @@ impl Default for Tuning {
     fn default() -> Self {
         Self {
             shared: 16 << 10,
+            shared_whole: 8 << 10,
             least: 4_000_000,
             searchers: 256,
         }

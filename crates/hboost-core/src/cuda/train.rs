@@ -596,7 +596,7 @@ impl Trainer {
         clock::span(&self.stream, Cpu::Start, Some("set to zero"), zero)?;
         // As in gpu.rs.
         let column = self.max_bins * values * size_of::<u32>();
-        let per_block = self.tuning.shared.min(self.max_shared) / column;
+        let per_block = self.tuning.shared_whole.min(self.max_shared) / column;
         let per_block = per_block.clamp(1, n_columns);
         let view: CudaView<u32> = self.rows.slice(rows.clone());
         launch!(
