@@ -8,6 +8,8 @@
 //! do columns that are constant within a window. `Strategy::Step` has a few others.
 
 #[cfg(feature = "cuda")]
+mod clock;
+#[cfg(feature = "cuda")]
 mod gpu;
 #[cfg(feature = "cuda")]
 mod train;

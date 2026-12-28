@@ -4,6 +4,7 @@
 //! leaf to split next, among the best splits of every column, and what leaves hold, from the sums over
 //! their rows.
 
+use super::clock::{self, Cpu};
 use super::gpu::{connect, failed, scale, DeviceSlot, CHUNK, THREADS};
 use super::{Start, Tuning};
 use crate::booster::{best_line, LeafFit, Model, MIN_LINE_ROWS};
@@ -27,7 +28,7 @@ const HISTOGRAM: &str = include_str!(concat!(env!("OUT_DIR"), "/histogram.ptx"))
 const LANES: usize = 4;
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Question {
     slot: DeviceSlot,
     threshold: u32,
@@ -92,7 +93,7 @@ struct Job {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Unit {
     job: u32,
     start: u32,
@@ -100,7 +101,7 @@ struct Unit {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct DeviceNode {
     question: Question,
     left: i32,
@@ -239,9 +240,11 @@ macro_rules! launch {
             block_dim: (THREADS, 1, 1),
             shared_mem_bytes: $shared as u32,
         };
-        // SAFETY: the arguments are those of the kernel in train.cu or histogram.cu. It stays within
-        // the buffers because windows, columns, bins and leaves are those of the table and the tree.
-        unsafe { $stream.launch_builder(&$kernel)$(.arg($arg))+.launch(config) }.map(|_| ())
+        clock::span(&$stream, Cpu::Start, Some(stringify!($kernel)), || {
+            // SAFETY: the arguments are those of the kernel in train.cu or histogram.cu. It stays within
+            // the buffers because windows, columns, bins and leaves are those of the table and the tree.
+            unsafe { $stream.launch_builder(&$kernel)$(.arg($arg))+.launch(config) }.map(|_| ())
+        })
     }};
 }
 
@@ -250,15 +253,41 @@ fn blocks(n: usize) -> (usize, usize) {
     (n.div_ceil(THREADS as usize), 1)
 }
 
+/// A buffer for `n` numbers.
+///
+/// # Safety
+///
+/// They have to be written before anything reads them.
+unsafe fn room<T: DeviceRepr>(
+    stream: &Arc<CudaStream>,
+    n: usize,
+) -> Result<CudaSlice<T>, DriverError> {
+    clock::span(stream, Cpu::Reserve, None, || unsafe { stream.alloc(n) })
+}
+
 /// Copies numbers to the GPU. There is always at least one, as buffers cannot be empty.
 fn upload<T: DeviceRepr + Default>(
     stream: &Arc<CudaStream>,
     from: &[T],
 ) -> Result<CudaSlice<T>, DriverError> {
-    match from.is_empty() {
-        true => stream.clone_htod(&[T::default()]),
-        false => stream.clone_htod(from),
-    }
+    let nothing = [T::default()];
+    let from = if from.is_empty() { &nothing } else { from };
+    // SAFETY: written on the next line.
+    let mut to = unsafe { room(stream, from.len()) }?;
+    clock::span(stream, Cpu::Send, Some("copy there"), || {
+        stream.memcpy_htod(from, &mut to)
+    })?;
+    Ok(to)
+}
+
+/// Waits for the GPU, and copies numbers back.
+fn download<T: DeviceRepr>(
+    stream: &Arc<CudaStream>,
+    from: &CudaSlice<T>,
+) -> Result<Vec<T>, DriverError> {
+    clock::span(stream, Cpu::Wait, Some("copy back"), || {
+        stream.clone_dtoh(from)
+    })
 }
 
 /// The address of a buffer. It stays the same while the buffer lives, and there is only one stream.
@@ -339,12 +368,12 @@ impl Trainer {
             pred: upload(&stream, start.pred)?,
             stages: stages.collect::<Result<_, DriverError>>()?,
             // SAFETY: all of these are written before anything reads them.
-            grad: unsafe { stream.alloc(n * (width + 1)) }?,
-            values: unsafe { stream.alloc(n * (width + 2)) }?,
-            rows: unsafe { stream.alloc(n) }?,
-            moved: unsafe { stream.alloc(n) }?,
-            counts: unsafe { stream.alloc(n.div_ceil(CHUNK)) }?,
-            device_first_rows: unsafe { stream.alloc(n) }?,
+            grad: unsafe { room(&stream, n * (width + 1)) }?,
+            values: unsafe { room(&stream, n * (width + 2)) }?,
+            rows: unsafe { room(&stream, n) }?,
+            moved: unsafe { room(&stream, n) }?,
+            counts: unsafe { room(&stream, n.div_ceil(CHUNK)) }?,
+            device_first_rows: unsafe { room(&stream, n) }?,
             first_rows: vec![],
             bag: None,
             columns: None,
@@ -423,7 +452,8 @@ impl Trainer {
         };
         if self.first_rows != rows {
             let mut to = self.device_first_rows.slice_mut(..rows.len());
-            stream.memcpy_htod(&rows, &mut to).map_err(wrong)?;
+            let copy = || stream.memcpy_htod(&rows, &mut to);
+            clock::span(stream, Cpu::Send, Some("copy there"), copy).map_err(wrong)?;
             self.first_rows = rows;
         }
         let n_rows = self.first_rows.len();
@@ -432,7 +462,9 @@ impl Trainer {
             return Ok(());
         }
         let from = self.device_first_rows.slice(..n_rows);
-        (stream.memcpy_dtod(&from, &mut self.rows.slice_mut(..n_rows))).map_err(wrong)?;
+        let mut to = self.rows.slice_mut(..n_rows);
+        let copy = || stream.memcpy_dtod(&from, &mut to);
+        clock::span(stream, Cpu::Start, Some("copy within"), copy).map_err(wrong)?;
         if self.columns.as_ref().is_none_or(|c| c.cols != tree.cols) {
             let slots: Vec<DeviceSlot> = tree.cols.iter().map(|&c| slot(tree.table, c)).collect();
             let n_bins: Vec<u32> = tree.n_bins.iter().map(|&n| n as u32).collect();
@@ -461,7 +493,7 @@ impl Trainer {
 
         let (chunks, chunk) = (n_rows.div_ceil(CHUNK), CHUNK as u32);
         // SAFETY: the kernel writes all of it.
-        let mut out = unsafe { stream.alloc::<f64>(chunks * (W + 3)) }.map_err(wrong)?;
+        let mut out = unsafe { room::<f64>(stream, chunks * (W + 3)) }.map_err(wrong)?;
         launch!(
             stream,
             self.kernels.measure,
@@ -474,7 +506,7 @@ impl Trainer {
             &mut out
         )
         .map_err(wrong)?;
-        let parts = stream.clone_dtoh(&out).map_err(wrong)?;
+        let parts = download(stream, &out).map_err(wrong)?;
         let mut all = [0.0; 19];
         for part in parts.chunks_exact(W + 3) {
             for (k, (all, &part)) in all.iter_mut().zip(part).enumerate() {
@@ -545,9 +577,10 @@ impl Trainer {
         let mut sums = match self.pool.pop().filter(|b| b.len() >= len) {
             Some(buffer) => buffer,
             // SAFETY: set to zero on the next line.
-            None => unsafe { self.stream.alloc(len) }?,
+            None => unsafe { room(&self.stream, len) }?,
         };
-        self.stream.memset_zeros(&mut sums.slice_mut(..len))?;
+        let zero = || self.stream.memset_zeros(&mut sums.slice_mut(..len));
+        clock::span(&self.stream, Cpu::Start, Some("set to zero"), zero)?;
         // As in gpu.rs.
         let column = self.max_bins * values * size_of::<u32>();
         let per_block = self.tuning.shared.min(self.max_shared) / column;
@@ -594,7 +627,7 @@ impl Trainer {
         };
         let parent = parent.map_or(0, |p| address(p, &self.stream));
         // SAFETY: only what the kernel writes is read, as `wanted` says.
-        let mut found = unsafe { self.stream.alloc::<Found>(2 * n) }?;
+        let mut found = unsafe { room::<Found>(&self.stream, 2 * n) }?;
         launch!(
             self.stream,
             self.kernels.search,
@@ -609,7 +642,7 @@ impl Trainer {
         if draws.iter().all(Option::is_none) {
             return Ok([None, None]);
         }
-        let found = self.stream.clone_dtoh(&found)?;
+        let found = download(&self.stream, &found)?;
         let (first, second) = found.split_at(n);
         let best = |draw: &Option<Draw>, found| best(found, draw.as_ref()?);
         Ok([best(&draws[0], first), best(&draws[1], second)])
@@ -650,8 +683,9 @@ impl Trainer {
             &mut self.moved
         )?;
         let moved = self.moved.slice(..rows.len());
-        self.stream
-            .memcpy_dtod(&moved, &mut self.rows.slice_mut(rows))
+        let mut to = self.rows.slice_mut(rows);
+        let copy = || self.stream.memcpy_dtod(&moved, &mut to);
+        clock::span(&self.stream, Cpu::Start, Some("copy within"), copy)
     }
 
     /// The addresses of histograms, on the GPU.
@@ -679,8 +713,8 @@ impl Trainer {
         // SAFETY: the kernel writes both before it or anything else reads them.
         let (mut scratch, mut found) = unsafe {
             (
-                self.stream.alloc::<f64>(3 * n * self.max_bins)?,
-                self.stream.alloc::<Found>(n)?,
+                room::<f64>(&self.stream, 3 * n * self.max_bins)?,
+                room::<Found>(&self.stream, n)?,
             )
         };
         launch!(
@@ -695,7 +729,7 @@ impl Trainer {
             &mut scratch,
             &mut found
         )?;
-        let found = self.stream.clone_dtoh(&found)?;
+        let found = download(&self.stream, &found)?;
         Ok(best(&found, draw).map(|(split, _)| split))
     }
 
@@ -708,7 +742,7 @@ impl Trainer {
     ) -> Result<Vec<Found>, DriverError> {
         let addresses = self.addresses(leaves.iter().map(|l| &**l))?;
         // SAFETY: the kernel writes all of it.
-        let mut found = unsafe { self.stream.alloc::<Found>(leaves.len()) }?;
+        let mut found = unsafe { room::<Found>(&self.stream, leaves.len()) }?;
         launch!(
             self.stream,
             self.kernels.gains,
@@ -723,7 +757,7 @@ impl Trainer {
             &u32::from(split.missing_left),
             &mut found
         )?;
-        self.stream.clone_dtoh(&found)
+        download(&self.stream, &found)
     }
 
     /// What the leaves of a grown tree hold, and the weights of their rows. The counterpart on the CPU
@@ -1001,11 +1035,7 @@ impl Trainer {
         };
         let nodes: Vec<DeviceNode> = tree.nodes.iter().map(node).collect();
         let n_nodes = nodes.len() as u32;
-        let nodes = match nodes.is_empty() {
-            // SAFETY: a tree without nodes has nothing to read.
-            true => unsafe { stream.alloc(1) }?,
-            false => stream.clone_htod(&nodes)?,
-        };
+        let nodes = upload(stream, &nodes)?;
         let n_leaves = tree.values.len() / self.dims;
         let line = |leaf: usize| match tree.lines.get(leaf) {
             Some(Some(line)) => job(table, &(0..0), line),
@@ -1044,7 +1074,7 @@ impl Trainer {
     fn losses(&mut self) -> Result<(f64, f64), DriverError> {
         let chunks = self.n.div_ceil(CHUNK);
         // SAFETY: the kernel writes all of it.
-        let mut out = unsafe { self.stream.alloc::<f64>(2 * chunks) }?;
+        let mut out = unsafe { room::<f64>(&self.stream, 2 * chunks) }?;
         launch!(
             self.stream,
             self.kernels.loss,
@@ -1059,7 +1089,7 @@ impl Trainer {
             &self.delta,
             &mut out
         )?;
-        let parts = self.stream.clone_dtoh(&out)?;
+        let parts = download(&self.stream, &out)?;
         let add = |a: (f64, f64), b: &[f64; 2]| (a.0 + b[0], a.1 + b[1]);
         Ok(parts.as_chunks::<2>().0.iter().fold((0.0, 0.0), add))
     }
@@ -1124,8 +1154,8 @@ impl Work {
         let units = units(rows.iter().cloned());
         Ok(Self {
             jobs: jobs.len(),
-            device_jobs: stream.clone_htod(&jobs)?,
-            device_units: stream.clone_htod(&units)?,
+            device_jobs: upload(stream, &jobs)?,
+            device_units: upload(stream, &units)?,
             units,
         })
     }
@@ -1144,7 +1174,7 @@ impl Work {
     /// For `per` numbers from every unit, all of which the kernel has to write.
     fn room(&self, stream: &Arc<CudaStream>, per: usize) -> Result<CudaSlice<f64>, DriverError> {
         // SAFETY: it is only read after the kernel.
-        unsafe { stream.alloc(self.units.len() * per) }
+        unsafe { room(stream, self.units.len() * per) }
     }
 
     /// Adds up what the units of every job returned, `per` numbers each, with `add`.
@@ -1155,7 +1185,7 @@ impl Work {
         per: usize,
         add: impl Fn(usize, f64, f64) -> f64,
     ) -> Result<Vec<f64>, DriverError> {
-        let parts = stream.clone_dtoh(out)?;
+        let parts = download(stream, out)?;
         let mut all = Vec::with_capacity(self.jobs * per);
         let parts = parts.chunks_exact(per);
         for (i, (unit, part)) in self.units.iter().zip(parts).enumerate() {

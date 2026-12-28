@@ -1,11 +1,13 @@
 //! These need an NVIDIA GPU.
 
+use super::clock::{Clock, Cpu};
 use super::*;
-use crate::booster::fit_with;
+use crate::booster::{fit_with, Progress};
 use crate::data::Windows;
 use crate::grower::{Column, Layout, Node, Scanned, Table, GROUP};
 use crate::rng::Rng;
 use crate::{Failure, FitData, GrowPolicy, Model, Objective, Params, Strategy};
+use cudarc::driver::{sys, CudaContext};
 use rayon::prelude::*;
 use std::time::Instant;
 
@@ -336,8 +338,8 @@ impl Series {
         self
     }
 
-    fn train(&self, params: &Params, gpu: Option<Tuning>) -> Result<(Model, f64), Failure> {
-        let data = FitData {
+    fn data(&self) -> FitData<'_> {
+        FitData {
             x: &self.x,
             future: Some(&self.future),
             y: &self.y,
@@ -345,11 +347,14 @@ impl Series {
             init: None,
             horizon: self.horizon,
             n_targets: self.n_targets,
-        };
+        }
+    }
+
+    fn train(&self, params: &Params, gpu: Option<Tuning>) -> Result<(Model, f64), Failure> {
         let mut loss = f64::NAN;
         let model = fit_with(
             params,
-            &data,
+            &self.data(),
             None,
             &mut |p| {
                 loss = p.train_loss;
@@ -671,5 +676,147 @@ fn time_of_each_part() {
                 cpu / leaf
             );
         }
+    }
+}
+
+/// Milliseconds per round, without the first ones, which also copy the data and reserve memory. The
+/// clock runs in the others if `timed`.
+fn time_of_rounds(series: &Series, params: &Params, gpu: Option<Tuning>, timed: bool) -> Rounds {
+    const FIRST: usize = 2;
+    let (mut done, mut start, mut end) = (0, Instant::now(), Instant::now());
+    let mut on_round = |_: Progress| {
+        end = Instant::now();
+        done += 1;
+        if done == FIRST {
+            if timed {
+                Clock::start();
+            }
+            start = Instant::now();
+        }
+        true
+    };
+    fit_with(params, &series.data(), None, &mut on_round, gpu).unwrap();
+    let rounds = (done - FIRST) as f64;
+    Rounds {
+        total: end.duration_since(start).as_secs_f64() * 1e3 / rounds,
+        rounds,
+        clock: Clock::stop(),
+    }
+}
+
+struct Rounds {
+    total: f64,
+    rounds: f64,
+    clock: Option<Clock>,
+}
+
+impl Rounds {
+    /// Prints where the time goes, and returns how long the GPU was busy.
+    fn print(&self) {
+        let clock = self.clock.as_ref().unwrap();
+        let sum = |times: &mut dyn Iterator<Item = f64>| {
+            let (n, all) = times.fold((0, 0.0), |(n, all), t| (n + 1, all + t));
+            (n as f64 / self.rounds, all / self.rounds)
+        };
+        let line = |name: &str, n: f64, ms: f64| {
+            let share = 100.0 * ms / self.total;
+            println!("    {name:26}{n:8.1}{ms:10.2}{share:8.0}%");
+        };
+        println!("    {:26}{:>8}{:>10}{:>9}", "", "times", "ms", "of round");
+        let gpu = clock.gpu().unwrap();
+        let mut names: Vec<&str> = gpu.iter().map(|g| g.0).collect();
+        names.sort();
+        names.dedup();
+        let of = |name| sum(&mut gpu.iter().filter(|g| g.0 == name).map(|g| g.1));
+        let mut parts: Vec<_> = names.into_iter().map(|name| (name, of(name))).collect();
+        parts.sort_by(|a, b| b.1 .1.total_cmp(&a.1 .1));
+        println!("  GPU");
+        for (name, (n, ms)) in parts {
+            line(name, n, ms);
+        }
+        let busy = sum(&mut gpu.iter().map(|g| g.1)).1;
+        line("nothing to do", 0.0, self.total - busy);
+        println!("  CPU, at the same time");
+        let mut known = 0.0;
+        for (part, name) in [
+            (Cpu::Reserve, "reserving memory"),
+            (Cpu::Send, "copying to the GPU"),
+            (Cpu::Start, "starting work on the GPU"),
+            (Cpu::Wait, "waiting for results"),
+        ] {
+            let (n, ms) = sum(&mut clock.cpu.iter().filter(|c| c.0 == part).map(|c| c.1));
+            line(name, n, ms);
+            known += ms;
+        }
+        line("everything else", 0.0, self.total - known);
+    }
+}
+
+/// Lets the driver keep memory that is free instead of returning it whenever the CPU waits for the
+/// GPU, or stops that again. False if this GPU has no pool of memory.
+fn keep_memory(context: &CudaContext, keep: bool) -> bool {
+    if !context.has_async_alloc() {
+        return false;
+    }
+    let mut limit: u64 = if keep { u64::MAX } else { 0 };
+    let mut pool = std::ptr::null_mut();
+    // SAFETY: the pool of a device always exists, and this attribute is a u64.
+    unsafe {
+        sys::cuDeviceGetDefaultMemPool(&mut pool, context.cu_device())
+            .result()
+            .unwrap();
+        let attribute = sys::CUmemPool_attribute::CU_MEMPOOL_ATTR_RELEASE_THRESHOLD;
+        sys::cuMemPoolSetAttribute(pool, attribute, (&raw mut limit).cast())
+            .result()
+            .unwrap();
+    }
+    true
+}
+
+/// Run it alone, with `--release` and `--nocapture`.
+#[test]
+#[ignore = "measures time, so it needs an idle machine"]
+fn time_of_whole_rounds() {
+    // The driver may forget what it was told once nothing uses the GPU.
+    let context = super::gpu::connect().unwrap();
+    let gpu = Some(Tuning::default());
+    let of = |strategy, grow_policy, rounds: usize| Params {
+        strategy,
+        grow_policy,
+        n_estimators: rounds + 2,
+        target_features: vec![0],
+        ..Params::default()
+    };
+    let (leaf, level) = (GrowPolicy::Leafwise, GrowPolicy::Symmetric);
+    let cases = [
+        ("trajectory", of(Strategy::Trajectory, leaf, 20)),
+        ("symmetric trees", of(Strategy::Trajectory, level, 20)),
+        ("causal", of(Strategy::Causal, leaf, 2)),
+    ];
+    let largest: usize = std::env::var("WINDOWS").map_or(100_000, |n| n.parse().unwrap());
+    let threads = rayon::current_num_threads();
+    println!("ms per round, 576 inputs, 24 steps, {threads} threads of the CPU\n");
+    let series = Series::new(largest, 276, 24);
+    for (name, params) in &cases {
+        let plain = time_of_rounds(&series, params, gpu, false).total;
+        let timed = time_of_rounds(&series, params, gpu, true);
+        println!(
+            "{name}, {largest} windows: {plain:.1}, or {:.1} with the clock",
+            timed.total
+        );
+        timed.print();
+        if keep_memory(&context, true) {
+            let kept = time_of_rounds(&series, params, gpu, false).total;
+            println!("  {kept:.1} if the driver keeps free memory");
+            keep_memory(&context, false);
+        }
+        println!();
+    }
+    println!("{:>10}{:>8}{:>8}   trajectory", "windows", "cpu", "gpu");
+    for n in [1000, 4000, 16_000].into_iter().filter(|&n| n < largest) {
+        let series = Series::new(n, 276, 24);
+        let [cpu, gpu] =
+            [None, gpu].map(|on| time_of_rounds(&series, &cases[0].1, on, false).total);
+        println!("{n:10}{cpu:8.1}{gpu:8.1}");
     }
 }
