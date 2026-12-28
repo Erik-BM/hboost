@@ -33,7 +33,8 @@ Needs Python 3.10 or newer.
 pip install hboost
 ```
 
-`pip install "hboost[tune]"` adds scikit-learn and Optuna, which `tune` needs. Nightly builds of `main` are among the
+`pip install "hboost[tune]"` adds scikit-learn and Optuna, which `tune` needs, and `pip install "hboost[cuda]"` what trains on an
+[NVIDIA GPU](https://hboost.readthedocs.io/en/latest/gpu/) under Linux. Nightly builds of `main` are among the
 [releases on GitHub](https://github.com/Erik-BM/hboost/releases). To build from source, install a Rust toolchain and
 run `pip install .` in a clone of the repository.
 <!-- --8<-- [end:install] -->
@@ -97,6 +98,7 @@ Every topic has a page in the [documentation](https://hboost.readthedocs.io/en/l
 | `Thief` and `Ensembler` | [Combined models](https://hboost.readthedocs.io/en/latest/combined/) | [combined_models.py](https://github.com/Erik-BM/hboost/blob/main/examples/combined_models.py) |
 | `HBoostClassifier` and `HBoostExceedance` | [Forecasting classes](https://hboost.readthedocs.io/en/latest/classes/) | [classes.py](https://github.com/Erik-BM/hboost/blob/main/examples/classes.py) |
 | Training for a given time, tuning the parameters | [Training time and tuning](https://hboost.readthedocs.io/en/latest/tuning/) | [tuning.py](https://github.com/Erik-BM/hboost/blob/main/examples/tuning.py) |
+| Training on an NVIDIA GPU | [Training on a GPU](https://hboost.readthedocs.io/en/latest/gpu/) | [gpu.py](https://github.com/Erik-BM/hboost/blob/main/examples/gpu.py) |
 | Why a forecast came out as it did | [Explaining forecasts](https://hboost.readthedocs.io/en/latest/explain/) | [explain.py](https://github.com/Erik-BM/hboost/blob/main/examples/explain.py) |
 
 ```bash
@@ -164,13 +166,13 @@ pip install -r docs/requirements.txt && mkdocs serve
 ```
 
 `crates/hboost-core` is plain Rust without Python dependencies, `crates/hboost-py` holds
-the bindings, and `python/hboost` the user-facing API. `docs/` builds the
+the bindings, `python/hboost` the user-facing API, and `packages/cuda` the package `hboost-cuda`. `docs/` builds the
 documentation for Read the Docs. Its home page and the two tables above take their text from this file, between
 the `--8<--` comments, the examples page from `examples/`, and the API reference from the docstrings. The tests run
 every script in `examples/`.
 
 To release, set the version in `Cargo.toml`, describe the changes in `CHANGELOG.md` and push a tag such as `v0.1.0`.
-That uploads the package to PyPI and makes a GitHub release, and Read the Docs builds the documentation of that version.
+That uploads `hboost` and `hboost-cuda` to PyPI and makes a GitHub release, and Read the Docs builds the documentation of that version.
 The Nightly workflow makes a prerelease of `main` after every day with new commits.
 
 ## License

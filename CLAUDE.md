@@ -12,6 +12,7 @@ Setup, checks, single tests, pull requests and releases are in the contributing 
 - `crates/hboost-core`: the algorithm, in Rust without Python dependencies.
 - `crates/hboost-py`: a thin PyO3 layer, `hboost._core`. Keep logic and validation out of it.
 - `python/hboost`: the public interface, and everything that happens to the data before and after the trees.
+- `packages/cuda`: the package `hboost-cuda`, which is `hboost-py` with the feature `cuda`. `_device.py` chooses between the two.
 
 Parameters go from Python to Rust as JSON, which `Params` in `params.rs` reads. It refuses unknown fields.
 
@@ -40,6 +41,8 @@ histograms, `objective.rs` holds the losses, and `monotone.rs` corrects finished
   step added to all later ones (`Causal`). Most code in `booster.rs` depends on it, so test a change with all three.
 - Splits are searched on a random projection of the gradients, whose width `W` (`sketch_dim`) is a const generic. Leaf
   values use every output.
+- With the feature `cuda`, `Grower::scan` leaves the histograms of large leaves to `cuda/gpu.rs`. Without it, `cuda/absent.rs` stands in, so
+  `grower.rs` has one version of the code. CI has no GPU.
 - NaN means missing, and bin 0 holds it. `ensure!` negates its condition on purpose, so that a NaN parameter fails.
 
 ## Adding a parameter

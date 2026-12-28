@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+New: `HBoost(device="cuda")` trains on an NVIDIA GPU under Linux, which can be faster with many windows. It needs `pip install "hboost[cuda]"`. Forecasts can differ slightly from those of the CPU. The default stays `"cpu"`, whose models and forecasts are the same as before, bit for bit.
+
 ## 0.2.0
 
 The documentation is now at https://hboost.readthedocs.io.
