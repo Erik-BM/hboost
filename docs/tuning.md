@@ -1,0 +1,95 @@
+# Training time and tuning
+
+## Training for a given time
+
+`budget` is the number of seconds that `fit` should take:
+
+```python
+model = HBoost(strategy="step").fit(X, y, X_future=X_future, budget=60)
+model.budget_params_        # such as {'n_estimators': 1615, 'learning_rate': 0.0097, 'subsample': 1.0}
+```
+
+A short trial on your data, about 5% of the budget, tells how long a round takes. From that follow the number of rounds and
+the learning rate, whose product stays what `n_estimators` and `learning_rate` make it. If that would take a
+learning rate above 0.2, every tree gets fewer windows instead, down to a tenth. With early stopping, its patience grows
+as the learning rate shrinks. All other parameters stay as they are, and training ends when the time is up.
+
+It takes less time if early stopping ends it, or on small data, where it ends after 20 000 rounds. It takes more if preparing the
+data and the first few rounds already exceed the budget. A long budget on small data gives many trees, which makes `predict` and
+saved files slower and larger.
+
+The model depends on how fast the machine is at that moment. To get the same one again, train without a budget:
+`model.set_params(**model.budget_params_).fit(X, y, X_future=X_future)`.
+
+The other models take a `budget` too; `Thief` and `Ensembler` divide it among their models. Do not
+pass the `rounds_` of an `Ensembler` trained that way to a new one, since its models had learning rates of their own.
+
+## Tuning the parameters
+
+`tune` searches for the parameters that forecast best in cross-validation. Say how to search and for how long:
+
+```python
+from hboost import HBoost, tune
+
+result = tune(
+    HBoost(strategy="step"), X, y, X_future=X_future,
+    method="tpe",         # or "random" or "grid"
+    n_trials=50,          # at most 50 runs ...
+    budget=600,           # ... or 600 seconds, whichever ends first; one of the two is enough
+    scoring="mae",
+)
+result.best_params_       # such as {'learning_rate': 0.043, 'max_leaves': 18, ..., 'n_estimators': 412}
+result.best_model_        # trained with them on all windows
+result.trials_            # parameters and scores of every run, ready for pandas.DataFrame
+```
+
+It needs `pip install scikit-learn optuna`: scikit-learn for the default split and Optuna for `"tpe"`.
+
+**Score.** `scoring` is what to minimise, by default the loss that the model trains with. It takes the name of a metric:
+
+| Model | Metrics |
+|---|---|
+| `HBoost` | `"mae"`, `"mse"`, `"rmse"`, `"mape"`, `"smape"`, `"wape"` |
+| `HBoost` with quantiles | `"pinball"` |
+| `HBoostClassifier` | `"log_loss"`, `"brier"`, `"error_rate"` |
+| `HBoostExceedance` | `"log_loss"`, `"brier"` |
+
+or a function of the true targets and what `predict` returns for them. Given several, `tune` minimises the first and
+reports the others in `trials_`:
+
+```python
+def cost(y, forecast):                      # Too low costs three times as much as too high.
+    return np.where(y > forecast, 3 * (y - forecast), forecast - y).mean()
+
+tune(model, X, y, n_trials=50, scoring=[cost, "mae"])
+```
+
+The metrics skip missing targets and use `sample_weight`; a function of your own has to do so itself.
+
+**Split.** By default this is `TimeSeriesSplit` of scikit-learn with 5 splits, without the training windows whose
+targets overlap the test windows. `cv` takes a number of splits, another splitter or pairs of training and test
+indices, such as those of `rolling_origin_splits`. They are used as they are, so leave a gap yourself:
+
+```python
+from sklearn.model_selection import TimeSeriesSplit
+
+tune(model, X, y, n_trials=50, cv=TimeSeriesSplit(3, gap=23, max_train_size=5000))
+```
+
+**Space.** `space` replaces the parameters to search. A list holds choices, and a tuple is a range:
+
+```python
+space = {
+    "learning_rate": (0.01, 0.2, "log"),
+    "max_leaves": (7, 63),                  # whole numbers, since both ends are
+    "baseline": ["none", "last", ("seasonal", 24)],
+}
+```
+
+The first run takes the parameters of `model` itself. Every run stops early, so the number of rounds needs no search:
+`n_estimators` is the most it may take, and more in proportion if its learning rate is smaller. Raise it if the
+best run reaches the limit. The splits that end training also give the score, which makes the best score
+a little too good, so keep the latest windows aside to measure how good the model is. With a budget in seconds the result
+depends on the speed of the machine, and training the best model comes on top.
+
+`tune` does not take a `Thief` or an `Ensembler`; tune their `HBoost` and pass it on.

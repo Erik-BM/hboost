@@ -10,14 +10,6 @@
 
 --8<-- "README.md:time"
 
-## Training for a given time
-
---8<-- "README.md:budget"
-
-## Tuning the parameters
-
---8<-- "README.md:tune"
-
 ## Also supported
 
 --8<-- "README.md:more"

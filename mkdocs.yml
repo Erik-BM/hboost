@@ -27,6 +27,8 @@ nav:
       - data.md
       - combined.md
       - classes.md
+      - tuning.md
+  - examples.md
   - benchmark.md
   - api.md
 extra_css: [extra.css]
