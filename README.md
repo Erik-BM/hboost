@@ -36,6 +36,9 @@ pip install hboost
 `pip install "hboost[tune]"` adds scikit-learn and Optuna, which `tune` needs. Nightly builds of `main` are among the
 [releases on GitHub](https://github.com/Erik-BM/hboost/releases). To build from source, install a Rust toolchain and
 run `pip install .` in a clone of the repository.
+
+To train on an NVIDIA GPU, also install the [GPU build](https://hboost.readthedocs.io/en/latest/gpu/) `hboost-cuda`. For now it is only
+among the nightly builds.
 <!-- --8<-- [end:install] -->
 
 ## How it uses the time axis
@@ -97,7 +100,7 @@ Every topic has a page in the [documentation](https://hboost.readthedocs.io/en/l
 | `Thief` and `Ensembler` | [Combined models](https://hboost.readthedocs.io/en/latest/combined/) | [combined_models.py](https://github.com/Erik-BM/hboost/blob/main/examples/combined_models.py) |
 | `HBoostClassifier` and `HBoostExceedance` | [Forecasting classes](https://hboost.readthedocs.io/en/latest/classes/) | [classes.py](https://github.com/Erik-BM/hboost/blob/main/examples/classes.py) |
 | Training for a given time, tuning the parameters | [Training time and tuning](https://hboost.readthedocs.io/en/latest/tuning/) | [tuning.py](https://github.com/Erik-BM/hboost/blob/main/examples/tuning.py) |
-| Training on an NVIDIA GPU (not released yet) | [Training on a GPU](https://hboost.readthedocs.io/en/latest/gpu/) | [gpu.py](https://github.com/Erik-BM/hboost/blob/main/examples/gpu.py) |
+| Training on an NVIDIA GPU (only in nightly builds for now) | [Training on a GPU](https://hboost.readthedocs.io/en/latest/gpu/) | [gpu.py](https://github.com/Erik-BM/hboost/blob/main/examples/gpu.py) |
 | Why a forecast came out as it did | [Explaining forecasts](https://hboost.readthedocs.io/en/latest/explain/) | [explain.py](https://github.com/Erik-BM/hboost/blob/main/examples/explain.py) |
 
 ```bash

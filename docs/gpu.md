@@ -1,8 +1,10 @@
 # Training on a GPU
 
-**Not released yet:** training on a GPU needs the package `hboost-cuda`, which is not on PyPI. To try it, download the wheels of
-`hboost` and `hboost_cuda` for Linux on x86 from the same nightly build among the
-[releases on GitHub](https://github.com/Erik-BM/hboost/releases), and install both with `pip install *.whl`.
+hBoost has a build for NVIDIA GPUs, the package `hboost-cuda`. You install it next to `hboost`, which stays as small as it is.
+
+**Only in nightly builds for now:** `hboost-cuda` is not on PyPI yet. Download the wheels of `hboost` and `hboost_cuda` for Linux on
+x86 from the same nightly build among the [releases on GitHub](https://github.com/Erik-BM/hboost/releases), and install both with
+`pip install *.whl`.
 
 With many windows, an NVIDIA GPU can take over the slowest part of training:
 
