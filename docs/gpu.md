@@ -1,10 +1,10 @@
 # Training on a GPU
 
-With many windows, an NVIDIA GPU can take over the slowest part of training:
+**Not released yet:** training on a GPU needs the package `hboost-cuda`, which is not on PyPI. To try it, download the wheels of
+`hboost` and `hboost_cuda` for Linux on x86 from the same nightly build among the
+[releases on GitHub](https://github.com/Erik-BM/hboost/releases), and install both with `pip install *.whl`.
 
-```bash
-pip install "hboost[cuda]"
-```
+With many windows, an NVIDIA GPU can take over the slowest part of training:
 
 ```python
 model = HBoost(device="cuda").fit(X, y, X_future=X_future)
@@ -57,8 +57,8 @@ without a GPU or `hboost-cuda`.
 
 hBoost never changes to the CPU by itself. `fit` raises an error and leaves the model as it was:
 
-- `ImportError` if `hboost-cuda` is missing or has another version than `hboost`. The command above, with `--upgrade`, installs
-  the right one.
+- `ImportError` if `hboost-cuda` is missing or has another version than `hboost`. Install both
+  from the same nightly build.
 - `RuntimeError` if there is no driver or GPU, or if the GPU fails or runs out of memory during training. It holds the series, one
   byte per value, and the gradients of all windows, 4 bytes for each of `sketch_dim + 2` numbers.
 

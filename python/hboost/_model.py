@@ -170,8 +170,8 @@ class HBoost:
     n_jobs
         Threads for training and forecasting; 0 or -1 uses all cores. The model does not depend on it.
     device
-        ``"cuda"`` trains on an NVIDIA GPU, which pays off with many windows, and needs
-        ``pip install "hboost[cuda]"``. Its models can differ slightly from those of ``"cpu"``. Everything
+        ``"cuda"`` trains on an NVIDIA GPU, which pays off with many windows, and needs the package
+        ``hboost-cuda``, which is not on PyPI yet. Its models can differ slightly from those of ``"cpu"``. Everything
         else, such as ``predict``, runs on the CPU and does not need the GPU.
 
     Attributes

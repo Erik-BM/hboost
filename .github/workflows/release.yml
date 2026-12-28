@@ -78,22 +78,6 @@ jobs:
           merge-multiple: true
       - uses: pypa/gh-action-pypi-publish@release/v1
 
-  # On its own, so that a problem here does not hold up hboost.
-  pypi-cuda:
-    needs: pypi
-    if: ${{ !cancelled() && needs.pypi.result == 'success' }}
-    runs-on: ubuntu-latest
-    environment: pypi
-    permissions:
-      id-token: write
-    steps:
-      - uses: actions/download-artifact@v8
-        with:
-          pattern: cuda-*
-          path: dist
-          merge-multiple: true
-      - uses: pypa/gh-action-pypi-publish@release/v1
-
   github:
     needs: pypi
     if: ${{ !cancelled() && needs.pypi.result == 'success' }}
@@ -103,7 +87,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with:
-          pattern: "{dist,cuda}-*"
+          pattern: dist-*  # Without hboost-cuda, which is not released yet.
           path: dist
           merge-multiple: true
       - env:

@@ -86,7 +86,9 @@ GitHub often has no runner for the other. If the job gets none, run it again lat
 macOS. If no runner is free to test the one for Intel Macs, the release goes on with a warning. The Nightly workflow
 makes a prerelease of `main` on GitHub after every day with new commits.
 
-`hboost-cuda` goes along with the same version, as another project on PyPI that trusts the same workflow.
+`hboost-cuda` is not released yet. The workflows build it, but only the nightly prereleases on GitHub hold it. Do not add an
+extra to `pyproject.toml` that names it before the project exists on PyPI: until then, anyone could upload a package of
+that name. [The plan](design/2026-12-28-cuda-plan.md#5-release) lists what a release takes.
 
 [Read the Docs](https://app.readthedocs.org/projects/hboost/) builds the documentation by itself, set up in
 `.readthedocs.yaml`: [`latest`](https://hboost.readthedocs.io/en/latest/) from `main`, and

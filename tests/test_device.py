@@ -32,7 +32,7 @@ def test_an_unknown_device_is_refused(data):
 
 def test_a_missing_package_is_named(data, monkeypatch):
     monkeypatch.setitem(sys.modules, "hboost_cuda", None)
-    with pytest.raises(ImportError, match=r"hboost\[cuda\]"):
+    with pytest.raises(ImportError, match="needs hboost-cuda"):
         HBoost(device="cuda", **SMALL).fit(*data)
 
 
