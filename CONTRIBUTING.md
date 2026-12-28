@@ -59,3 +59,8 @@ The version is in `Cargo.toml` only. To release, set it there, move the "Unrelea
 version, and push a tag such as `v0.1.0`. The Release workflow then builds and tests the packages, uploads them to PyPI
 and makes a GitHub release. A version on PyPI cannot be replaced, so run the workflow by hand first: that only builds and
 tests. The Nightly workflow makes a prerelease of `main` on GitHub after every day with new commits.
+
+[Read the Docs](https://app.readthedocs.org/projects/hboost/) builds the documentation by itself, set up in
+`.readthedocs.yaml`: [`latest`](https://hboost.readthedocs.io/en/latest/) from `main`, and
+[`stable`](https://hboost.readthedocs.io/en/stable/) from the newest release tag. It does not wait for the Release
+workflow. After a release, check there that `stable` was built from the new tag.

@@ -108,11 +108,18 @@ fn setups() -> Vec<(&'static str, Params)> {
     let quantiles = Objective::Quantile(vec![0.1, 0.5, 0.9]);
     let rolling = vec![Stat::Mean, Stat::Std, Stat::Min, Stat::Max, Stat::Diff];
     let mut out = vec![];
-    for (linear_leaves, extrapolate) in [(false, false), (false, true), (true, false), (true, true)]
-    {
+    for (linear_leaves, extrapolate, line_trim) in [
+        (false, false, 0.0),
+        (false, true, 0.0),
+        (true, false, 0.0),
+        (true, true, 0.0),
+        (true, false, 0.05),
+        (true, true, 0.05),
+    ] {
         let p = Params {
             linear_leaves,
             extrapolate,
+            line_trim,
             ..base()
         };
         let step = Params {
@@ -165,8 +172,8 @@ fn constrained_forecasts_never_move_the_wrong_way() {
     let y = inputs.wavy();
     for (name, p) in setups() {
         let what = format!(
-            "{name}, linear {}, extrapolate {}",
-            p.linear_leaves, p.extrapolate
+            "{name}, linear {}, extrapolate {}, line_trim {}",
+            p.linear_leaves, p.extrapolate, p.line_trim
         );
         let free = train(&p, &inputs, &y).unwrap();
         for sign in [1i8, -1] {

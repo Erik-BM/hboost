@@ -30,6 +30,7 @@ dependencies = ["numpy>=1.24"]
 tune = ["scikit-learn>=1.2", "optuna>=3"]
 
 [project.urls]
+Documentation = "https://hboost.readthedocs.io"
 Repository = "https://github.com/Erik-BM/hboost"
 Changelog = "https://github.com/Erik-BM/hboost/blob/main/CHANGELOG.md"
 

@@ -125,6 +125,35 @@ def test_linear_leaves_need_fewer_trees_and_survive_saving(tmp_path):
     np.testing.assert_array_equal(loaded.predict(x), line.predict(x))
 
 
+def test_line_trim_keeps_a_spike_from_running_away(tmp_path):
+    x = np.random.default_rng(5).uniform(0, 1, size=(800, 1, 1))
+    y = 10 * x[:, :, 0]
+    x[::400], y[::400] = 5, 10  # Two spikes, too few to have a leaf of their own or to tilt a line.
+    kwargs = dict(objective="l1", n_estimators=30, learning_rate=0.3, max_leaves=2, min_samples_leaf=300)
+    spike = np.full((1, 1, 1), 5.0)
+    full, trimmed = (HBoost(line_trim=t, **kwargs).fit(x, y) for t in (0.0, 0.1))
+    assert full.predict(spike).item() > 30
+    assert trimmed.predict(spike).item() == pytest.approx(10, abs=1)
+    trimmed.save(tmp_path / "model.json")
+    loaded = HBoost.load(tmp_path / "model.json")
+    assert loaded.line_trim == 0.1
+    np.testing.assert_array_equal(loaded.predict(x), trimmed.predict(x))
+    with pytest.raises(ValueError, match="line_trim"):
+        HBoost(line_trim=0.5, **kwargs).fit(x, y)
+
+
+def test_models_from_before_line_trim_load_and_forecast_the_same():
+    x = np.random.default_rng(6).uniform(0, 1, size=(200, 1, 1))
+    model = HBoost(n_estimators=5).fit(x, 10 * x[:, :, 0])
+    state = model._state()
+    del state["line_trim"]
+    core = state["_model"]
+    assert '"line_trim":0.0,' in core
+    state["_model"] = core.replace('"line_trim":0.0,', "")
+    old = HBoost._from_state(state)
+    assert old.line_trim == 0
+    np.testing.assert_array_equal(old.predict(x), model.predict(x))
+
 
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
 def test_overlapping_views_and_copies_train_the_same_model(dtype):

@@ -6,6 +6,7 @@ use crate::params::{GrowPolicy, Params};
 use crate::rng::Rng;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::ops::Range;
 
 /// Where a split reads its value, relative to the row being routed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -240,16 +241,10 @@ impl Table {
         self.raw[self.position(slot, row)]
     }
 
-    /// Calls `f(k, bin)` for the `k`-th entry of `rows`.
-    #[inline]
-    fn visit(&self, slot: Slot, rows: &[u32], mut f: impl FnMut(usize, u8)) {
+    /// `bin` of one column, for use on many rows.
+    fn bins_of(&self, slot: Slot) -> impl Fn(u32) -> u8 + Sync + '_ {
         let (bins, anchor) = (&self.bins[..], &self.anchors[slot.anchor as usize][..]);
-        for (k, &r) in rows.iter().enumerate() {
-            f(
-                k,
-                bins[(anchor[r as usize] as usize).wrapping_add(slot.offset)],
-            );
-        }
+        move |r| bins[(anchor[r as usize] as usize).wrapping_add(slot.offset)]
     }
 
     /// Adds the cell of each of `rows` to the histogram of every column in `group`, which all
@@ -801,7 +796,8 @@ impl<const W: usize> Grower<'_, W> {
             right: 0,
             gain: split.gain,
         };
-        let mid = start + self.partition(&node, &mut rows[start..end]);
+        let bin = self.table.bins_of(self.table.slot(node.col));
+        let mid = start + split_rows(&mut rows[start..end], |r| node.goes_left(bin(r)));
         let id = nodes.len();
         nodes.push(node);
         if let Some(slot) = leaf.parent {
@@ -883,26 +879,6 @@ impl<const W: usize> Grower<'_, W> {
         }
     }
 
-    /// Stable partition; returns the size of the left part.
-    fn partition(&self, node: &Node, rows: &mut [u32]) -> usize {
-        let mut right = Vec::with_capacity(rows.len());
-        let mut goes_left = vec![false; rows.len()];
-        self.table.visit(self.table.slot(node.col), rows, |k, bin| {
-            goes_left[k] = node.goes_left(bin)
-        });
-        let mut n = 0;
-        for (k, left) in goes_left.into_iter().enumerate() {
-            if left {
-                rows[n] = rows[k];
-                n += 1;
-            } else {
-                right.push(rows[k]);
-            }
-        }
-        rows[n..].copy_from_slice(&right);
-        n
-    }
-
     /// Fills `hist` from `rows` and finds the best split of that leaf. Given the parent's
     /// histogram, also turns it into the sibling's and finds the sibling's best split. Doing it
     /// all in one pass over the columns keeps each column's cells in cache. Without a draw a leaf
@@ -916,7 +892,8 @@ impl<const W: usize> Grower<'_, W> {
     ) -> [Option<Split>; 2] {
         // Gather once so that every column reads gradients sequentially.
         let cells: Vec<Cell<W>> = rows
-            .iter()
+            .par_iter()
+            .with_min_len(PIECE)
             .map(|&r| Cell {
                 g: self.grad[r as usize].map(f64::from),
                 h: self.hess[r as usize] as f64,
@@ -924,7 +901,8 @@ impl<const W: usize> Grower<'_, W> {
             })
             .collect();
         // Columns that are constant within a window only need one entry per window.
-        let windowed = (self.table.rows_per_window > 1).then(|| self.per_window(rows, &cells));
+        let steps = self.table.rows_per_window;
+        let windowed = (steps > 1).then(|| sum_windows(rows, &cells, steps));
         let (window_rows, window_cells) = windowed
             .as_ref()
             .map_or((rows, &cells), |(r, c)| (&r[..], c));
@@ -983,23 +961,6 @@ impl<const W: usize> Grower<'_, W> {
                 || [None; 2],
                 |a, b| [better(a[0], b[0]), better(a[1], b[1])],
             )
-    }
-
-    /// Sums the cells of consecutive rows that belong to the same window.
-    fn per_window(&self, rows: &[u32], cells: &[Cell<W>]) -> (Vec<u32>, Vec<Cell<W>>) {
-        let mut out: (Vec<u32>, Vec<Cell<W>>) = (vec![], vec![]);
-        let mut current = u32::MAX;
-        for (&r, cell) in rows.iter().zip(cells) {
-            let window = r / self.table.rows_per_window as u32;
-            if window == current {
-                out.1.last_mut().unwrap().add(cell);
-            } else {
-                current = window;
-                out.0.push(r);
-                out.1.push(*cell);
-            }
-        }
-        out
     }
 
     fn by_column<'h>(&self, mut hist: &'h mut [Cell<W>]) -> Vec<&'h mut [Cell<W>]> {
@@ -1241,6 +1202,87 @@ impl<const W: usize> Grower<'_, W> {
     }
 }
 
+/// Rows that one thread handles at a time. Fewer are not worth sharing.
+const PIECE: usize = 16_384;
+
+/// Moves the rows that go left before the others, both in their old order, and returns how many
+/// there are.
+fn split_rows(rows: &mut [u32], goes_left: impl Fn(u32) -> bool + Sync) -> usize {
+    let split = |rows: &mut [u32]| {
+        let mut right = vec![0; rows.len()];
+        let mut n = 0;
+        for k in 0..rows.len() {
+            // Written to both sides, of which only one moves on: which one is hard to predict.
+            let r = rows[k];
+            (rows[n], right[k - n]) = (r, r);
+            n += usize::from(goes_left(r));
+        }
+        let rest = rows.len() - n;
+        rows[n..].copy_from_slice(&right[..rest]);
+        n
+    };
+    if rows.len() <= PIECE {
+        return split(rows);
+    }
+    let lefts: Vec<usize> = rows.par_chunks_mut(PIECE).map(split).collect();
+    let pieces = rows.to_vec();
+    let halves = pieces
+        .chunks(PIECE)
+        .zip(&lefts)
+        .map(|(p, &n)| p.split_at(n));
+    let (left, right): (Vec<_>, Vec<_>) = halves.unzip();
+    let mut free = rows;
+    let mut moves = vec![];
+    for from in left.into_iter().chain(right) {
+        moves.push((free.split_off_mut(..from.len()).unwrap(), from));
+    }
+    moves
+        .into_par_iter()
+        .for_each(|(to, from)| to.copy_from_slice(from));
+    lefts.iter().sum()
+}
+
+/// Sums the cells of consecutive rows that belong to the same window of `steps` rows. Returns the
+/// first row of every window, and its sum.
+fn sum_windows<const W: usize>(
+    rows: &[u32],
+    cells: &[Cell<W>],
+    steps: usize,
+) -> (Vec<u32>, Vec<Cell<W>>) {
+    let window = |k: usize| rows[k] / steps as u32;
+    let sum = |range: Range<usize>| {
+        let mut out: (Vec<u32>, Vec<Cell<W>>) = (vec![], vec![]);
+        let mut current = u32::MAX;
+        for k in range {
+            if window(k) == current {
+                out.1.last_mut().unwrap().add(&cells[k]);
+            } else {
+                current = window(k);
+                out.0.push(rows[k]);
+                out.1.push(cells[k]);
+            }
+        }
+        out
+    };
+    // A piece starts with a window, so that each is added up in one piece and in order.
+    let mut starts = vec![0];
+    for k in (PIECE..rows.len()).step_by(PIECE) {
+        let next = (k..rows.len()).find(|&k| window(k) != window(k - 1));
+        starts.extend(next.filter(|next| starts.last() != Some(next)));
+    }
+    starts.push(rows.len());
+    if starts.len() == 2 {
+        return sum(0..rows.len());
+    }
+    let parts: Vec<_> = (starts.par_windows(2).map(|s| sum(s[0]..s[1]))).collect();
+    let mut out = (vec![], vec![]);
+    for (firsts, sums) in parts {
+        out.0.extend(firsts);
+        out.1.extend(sums);
+    }
+    out
+}
+
 /// Moves a threshold from its last occupied bin halfway towards the next occupied one, so that
 /// values this leaf never saw join the closer side. All present values stay together if there
 /// is no next one, i.e. if only missing values went the other way.
@@ -1249,5 +1291,56 @@ fn middle_of_gap<const W: usize>(cells: &[Cell<W>], threshold: u8) -> u8 {
     match cells[from + 1..].iter().position(|c| c.n > 0.0) {
         Some(empty) => (from + empty / 2) as u8,
         None => (cells.len() - 1) as u8,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Row counts around the size of a piece.
+    const COUNTS: [usize; 7] = [0, 1, 100, PIECE, PIECE + 1, 3 * PIECE, 100_000];
+
+    #[test]
+    fn rows_split_in_pieces_keep_their_order() {
+        type Side = fn(u32) -> bool;
+        let sides: [Side; 4] = [|r| r % 3 == 0, |r| r < 50_000, |_| true, |_| false];
+        for n in COUNTS {
+            for goes_left in sides {
+                let mut rows: Vec<u32> = (0..n as u32).map(|r| 2 * r).collect();
+                let (mut want, right): (Vec<_>, Vec<_>) =
+                    rows.iter().copied().partition(|&r| goes_left(r));
+                let left = want.len();
+                want.extend(right);
+                assert_eq!(split_rows(&mut rows, goes_left), left);
+                assert_eq!(rows, want);
+            }
+        }
+    }
+
+    #[test]
+    fn a_window_is_summed_whole_wherever_pieces_end() {
+        for (n, steps) in COUNTS.into_iter().zip([1, 5, 7, 24, 24, 7, 40_000]) {
+            // Some rows are missing, so that windows differ in size.
+            let rows: Vec<u32> = (0..2 * n as u32).filter(|r| r % 5 < 3).take(n).collect();
+            let cell = |&r: &u32| Cell {
+                g: [f64::from(r).sqrt(), -0.1],
+                h: 0.1,
+                n: 1.0,
+            };
+            let cells: Vec<Cell<2>> = rows.iter().map(cell).collect();
+            let (firsts, sums) = sum_windows(&rows, &cells, steps);
+            let windows: Vec<&[u32]> = rows
+                .chunk_by(|a, b| a / steps as u32 == b / steps as u32)
+                .collect();
+            assert_eq!(firsts, windows.iter().map(|w| w[0]).collect::<Vec<_>>());
+            assert_eq!(sums.len(), windows.len());
+            for (sum, window) in sums.iter().zip(windows) {
+                let want = window[1..]
+                    .iter()
+                    .fold(cell(&window[0]), |a, r| a.plus(&cell(r)));
+                assert_eq!((sum.g, sum.h, sum.n), (want.g, want.h, want.n));
+            }
+        }
     }
 }

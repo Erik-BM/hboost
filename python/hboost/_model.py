@@ -79,6 +79,10 @@ class HBoost:
         Give every leaf a slope in the past or future input, among those it was split on, that fits best.
         Without ``extrapolate`` the line ends where the leaf's training data does. ``False`` keeps leaves
         constant.
+    line_trim
+        Fraction of a leaf's training rows, counted from either end of the input, for which its line stays
+        flat, such as 0.01. The number of rows is rounded down. With 0 the line reaches the most extreme row,
+        and a slope fitted to ordinary rows may carry a rare spike far beyond every target.
     monotone, monotone_future
         Inputs of ``X`` and ``X_future`` with which forecasts may only rise (1) or only fall (-1), as one
         entry per feature or ``{feature: direction}``. Every step and quantile obeys. In ``X`` this covers
@@ -218,6 +222,7 @@ class HBoost:
         neighbors: int | tuple[int, int] = 0,
         extrapolate: bool = False,
         linear_leaves: bool = True,
+        line_trim: float = 0.0,
         monotone: Sequence[int] | Mapping[int, int] | None = None,
         monotone_future: Sequence[int] | Mapping[int, int] | None = None,
         baseline: str | tuple[str, int] = "none",
@@ -644,7 +649,7 @@ class HBoost:
     def __setstate__(self, state: dict[str, Any]) -> None:
         # Models from before these parameters took every number as it is.
         new = {"missing": None, "balance_targets": False, "target_order": "none"}
-        new |= {"chain_targets": True, "nonnegative_gaps": False}
+        new |= {"chain_targets": True, "nonnegative_gaps": False, "line_trim": 0.0}
         state = new | {"boost_from": self._defaults()["boost_from"]} | state
         if "_model" in state:
             state["_model"] = _core.Model.from_json(state["_model"])
@@ -750,7 +755,7 @@ class HBoost:
             "strategy n_estimators learning_rate grow_policy max_leaves max_depth min_samples_leaf "
             "min_leaf_weight lambda_l1 lambda_l2 min_split_gain max_bins subsample subsample_block "
             "bagging_temperature colsample colsample_split colsample_gain random_strength sketch_dim "
-            "early_stopping_rounds seed extrapolate linear_leaves"
+            "early_stopping_rounds seed extrapolate linear_leaves line_trim"
         ).split()
         params = {name: _plain(getattr(self, name)) for name in same}
         return params | {

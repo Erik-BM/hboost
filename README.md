@@ -79,30 +79,31 @@ run `pip install .` in a clone of the repository.
 
 ## Guide
 
-Every topic has a page in [`docs/`](https://github.com/Erik-BM/hboost/tree/main/docs/) with the details, and a script in
+Every topic has a page in the [documentation](https://hboost.readthedocs.io/en/latest/) with the details, and a script in
 [`examples/`](https://github.com/Erik-BM/hboost/tree/main/examples/) that runs as it is, on made-up data:
 
 | Topic | Documentation | Example |
 |---|---|---|
 | A first forecast, importances, saving and loading | this page | [quickstart.py](https://github.com/Erik-BM/hboost/blob/main/examples/quickstart.py) |
-| Strategies and dependence between steps | [Strategies](https://github.com/Erik-BM/hboost/blob/main/docs/strategies.md) | [strategies.py](https://github.com/Erik-BM/hboost/blob/main/examples/strategies.py) |
-| Linear leaves, extrapolation, monotonic constraints, shape and randomness of trees | [Leaves and constraints](https://github.com/Erik-BM/hboost/blob/main/docs/leaves.md) | [constraints.py](https://github.com/Erik-BM/hboost/blob/main/examples/constraints.py) |
-| Missing values and weights | [Preparing the data](https://github.com/Erik-BM/hboost/blob/main/docs/data.md#missing-values) | [missing_and_weights.py](https://github.com/Erik-BM/hboost/blob/main/examples/missing_and_weights.py) |
-| Several targets, of different size or in order | [Preparing the data](https://github.com/Erik-BM/hboost/blob/main/docs/data.md#targets-of-different-size) | [several_targets.py](https://github.com/Erik-BM/hboost/blob/main/examples/several_targets.py) |
-| Transforming the target, normalising windows | [Preparing the data](https://github.com/Erik-BM/hboost/blob/main/docs/data.md#transforming-the-target) | [transform_and_normalize.py](https://github.com/Erik-BM/hboost/blob/main/examples/transform_and_normalize.py) |
-| Categorical inputs | [Preparing the data](https://github.com/Erik-BM/hboost/blob/main/docs/data.md#categorical-inputs) | [categorical.py](https://github.com/Erik-BM/hboost/blob/main/examples/categorical.py) |
-| Where training starts: `boost_from` and `init_score` | [Preparing the data](https://github.com/Erik-BM/hboost/blob/main/docs/data.md#choosing-where-training-starts) | [starting_point.py](https://github.com/Erik-BM/hboost/blob/main/examples/starting_point.py) |
+| Strategies and dependence between steps | [Strategies](https://hboost.readthedocs.io/en/latest/strategies/) | [strategies.py](https://github.com/Erik-BM/hboost/blob/main/examples/strategies.py) |
+| Linear leaves, extrapolation, monotonic constraints, shape and randomness of trees | [Leaves and constraints](https://hboost.readthedocs.io/en/latest/leaves/) | [constraints.py](https://github.com/Erik-BM/hboost/blob/main/examples/constraints.py) |
+| Rare spikes in an input: `line_trim` | [Leaves and constraints](https://hboost.readthedocs.io/en/latest/leaves/#rare-spikes-in-an-input) | [spikes.py](https://github.com/Erik-BM/hboost/blob/main/examples/spikes.py) |
+| Missing values and weights | [Preparing the data](https://hboost.readthedocs.io/en/latest/data/#missing-values) | [missing_and_weights.py](https://github.com/Erik-BM/hboost/blob/main/examples/missing_and_weights.py) |
+| Several targets, of different size or in order | [Preparing the data](https://hboost.readthedocs.io/en/latest/data/#targets-of-different-size) | [several_targets.py](https://github.com/Erik-BM/hboost/blob/main/examples/several_targets.py) |
+| Transforming the target, normalising windows | [Preparing the data](https://hboost.readthedocs.io/en/latest/data/#transforming-the-target) | [transform_and_normalize.py](https://github.com/Erik-BM/hboost/blob/main/examples/transform_and_normalize.py) |
+| Categorical inputs | [Preparing the data](https://hboost.readthedocs.io/en/latest/data/#categorical-inputs) | [categorical.py](https://github.com/Erik-BM/hboost/blob/main/examples/categorical.py) |
+| Where training starts: `boost_from` and `init_score` | [Preparing the data](https://hboost.readthedocs.io/en/latest/data/#choosing-where-training-starts) | [starting_point.py](https://github.com/Erik-BM/hboost/blob/main/examples/starting_point.py) |
 | Quantiles | [Also supported](#also-supported) | [quantiles.py](https://github.com/Erik-BM/hboost/blob/main/examples/quantiles.py) |
-| `Thief` and `Ensembler` | [Combined models](https://github.com/Erik-BM/hboost/blob/main/docs/combined.md) | [combined_models.py](https://github.com/Erik-BM/hboost/blob/main/examples/combined_models.py) |
-| `HBoostClassifier` and `HBoostExceedance` | [Forecasting classes](https://github.com/Erik-BM/hboost/blob/main/docs/classes.md) | [classes.py](https://github.com/Erik-BM/hboost/blob/main/examples/classes.py) |
-| Training for a given time, tuning the parameters | [Training time and tuning](https://github.com/Erik-BM/hboost/blob/main/docs/tuning.md) | [tuning.py](https://github.com/Erik-BM/hboost/blob/main/examples/tuning.py) |
-| Why a forecast came out as it did | [Explaining forecasts](https://github.com/Erik-BM/hboost/blob/main/docs/explain.md) | [explain.py](https://github.com/Erik-BM/hboost/blob/main/examples/explain.py) |
+| `Thief` and `Ensembler` | [Combined models](https://hboost.readthedocs.io/en/latest/combined/) | [combined_models.py](https://github.com/Erik-BM/hboost/blob/main/examples/combined_models.py) |
+| `HBoostClassifier` and `HBoostExceedance` | [Forecasting classes](https://hboost.readthedocs.io/en/latest/classes/) | [classes.py](https://github.com/Erik-BM/hboost/blob/main/examples/classes.py) |
+| Training for a given time, tuning the parameters | [Training time and tuning](https://hboost.readthedocs.io/en/latest/tuning/) | [tuning.py](https://github.com/Erik-BM/hboost/blob/main/examples/tuning.py) |
+| Why a forecast came out as it did | [Explaining forecasts](https://hboost.readthedocs.io/en/latest/explain/) | [explain.py](https://github.com/Erik-BM/hboost/blob/main/examples/explain.py) |
 
 ```bash
 python examples/quickstart.py
 ```
 
-The docstrings hold the API reference: `help(HBoost)`.
+The [API reference](https://hboost.readthedocs.io/en/latest/api/) comes from the docstrings, so `help(HBoost)` shows the same.
 
 ## Also supported
 
@@ -152,7 +153,7 @@ then refitted once. Numbers are the error relative to the naive forecast, averag
 
 With constant leaves hBoost is on par with the established libraries. With linear leaves, the default, and the L1
 loss it is ahead of them, and a single model trains fastest in every setup.
-[docs/benchmark.md](https://github.com/Erik-BM/hboost/blob/main/docs/benchmark.md) has the intervals, the speed, price spikes and lows, the other hBoost settings, and the scripts that reproduce the runs.
+[The benchmark page](https://hboost.readthedocs.io/en/latest/benchmark/) has the intervals, the speed, price spikes and lows, the other hBoost settings, and the scripts that reproduce the runs.
 
 ## Development
 
@@ -169,8 +170,8 @@ the `--8<--` comments, the examples page from `examples/`, and the API reference
 every script in `examples/`.
 
 To release, set the version in `Cargo.toml`, describe the changes in `CHANGELOG.md` and push a tag such as `v0.1.0`.
-That uploads the package to PyPI and makes a GitHub release. The Nightly workflow makes a prerelease of `main` after
-every day with new commits.
+That uploads the package to PyPI and makes a GitHub release, and Read the Docs builds the documentation of that version.
+The Nightly workflow makes a prerelease of `main` after every day with new commits.
 
 ## License
 

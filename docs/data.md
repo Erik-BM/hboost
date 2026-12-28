@@ -71,7 +71,7 @@ instead of lambdas.
 
 Try it on your own data first. An exponential inverse blows up small errors: on German prices, which can be
 negative, the signed logarithm with normalising and the L2 loss forecast -1,212 euros per MWh for an hour that
-cost -30.
+cost -30. If rare spikes in an input are the cause, [`line_trim`](leaves.md#rare-spikes-in-an-input) can help.
 
 ## Normalising windows
 

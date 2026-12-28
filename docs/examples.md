@@ -21,6 +21,12 @@ the last one here.
 --8<-- "examples/constraints.py"
 ```
 
+## Rare spikes
+
+```python title="examples/spikes.py"
+--8<-- "examples/spikes.py"
+```
+
 ## Missing values and weights
 
 ```python title="examples/missing_and_weights.py"

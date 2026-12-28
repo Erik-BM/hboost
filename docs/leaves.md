@@ -6,11 +6,23 @@ By default (`linear_leaves=True`), every leaf gets a slope in one past or future
 those the leaf was split on, that fits best. The line ends where the leaf's training data does, unless
 `extrapolate` is on as well. `linear_leaves=False` keeps leaves constant.
 
+### Rare spikes in an input
+
+With `objective="l1"` a slope follows the ordinary rows and hardly notices a few spikes, yet the line reaches as far as the
+largest of them. An input that spikes again can then send the forecast far beyond every target seen, above all when a
+`transform` such as a logarithm is undone afterwards. `line_trim=0.01` keeps every line flat for the outermost 1% of its
+leaf's rows on either side, and fits the slope as if those rows were no further out. It is off by default.
+
+The number of rows is rounded down, so 0.01 changes nothing in leaves with fewer than 100. A row is one step of a window
+with `strategy="step"`, but a whole window with the other strategies. Those have fewer rows, and may need a larger value.
+It must be below 0.5. The [example](examples.md#rare-spikes) compares forecasts with and without it.
+
 ## Beyond the training range
 
 With `extrapolate=True`, a leaf that reaches the outermost bin of an input it was split on follows a
 straight line there instead of a constant. The line ends at twice the distance from the bin's edge
 that the training rows covered, so extreme inputs cannot send the forecast to infinity.
+With `line_trim`, the rows it leaves out do not count for that distance.
 
 ## Monotonic constraints
 
