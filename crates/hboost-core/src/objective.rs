@@ -212,8 +212,7 @@ impl Objective {
             return (v.signum() * (v.abs() - penalty / total).max(0.0), total);
         };
         // The penalty pulls towards zero from both sides, which moves the level of the quantile.
-        // The residuals are sorted by now.
-        let at = |goal| value_at(res, goal);
+        let mut at = |goal| value_at(res, goal);
         let goal = quantile_goal(q, total);
         let above = match goal > penalty {
             true => at(goal - penalty).unwrap_or(0.0),
@@ -230,7 +229,6 @@ impl Objective {
             return (0.0, 0.0);
         }
         if let Some(q) = self.quantile(d) {
-            res.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
             if let Some(v) = value_at(res, quantile_goal(q, total)) {
                 return (v, total);
             }
@@ -254,7 +252,8 @@ impl Objective {
         let Objective::Huber(delta) = *self else {
             return self.best_constant(d, res);
         };
-        let (mut center, total) = Objective::L1.best_constant(0, res);
+        let (mut center, total) = Objective::L1.best_constant(0, &mut res.to_vec());
+        sort(res); // Rounding in the sums below depends on the order.
         if total <= 0.0 {
             return (0.0, 0.0);
         }
@@ -273,7 +272,8 @@ impl Objective {
 /// The value with the most weight among `(value, weight)` pairs, with the total weight. Of several
 /// it is the one nearest to the median, which is therefore the mode if no value repeats.
 pub(crate) fn mode(res: &mut [(f32, f32)]) -> (f64, f64) {
-    let (median, total) = Objective::L1.best_constant(0, res); // Sorts them, too.
+    let (median, total) = Objective::L1.best_constant(0, &mut res.to_vec());
+    sort(res);
     let (mut best, mut most) = (median, 0.0);
     for same in res.chunk_by(|a, b| a.0 == b.0) {
         let (value, weight) = (
@@ -293,10 +293,31 @@ fn quantile_goal(q: f32, total: f64) -> f64 {
     q as f64 * total * (1.0 - 1e-7)
 }
 
-/// First of the sorted `(value, weight)` pairs at which the weights add up to `goal`.
-fn value_at(sorted: &[(f32, f32)], goal: f64) -> Option<f64> {
+fn sort(res: &mut [(f32, f32)]) {
+    res.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+}
+
+/// So few values are sorted rather than divided further.
+const FEW: usize = 32;
+
+/// The least value at which the weights of `(value, weight)` pairs up to it add up to `goal`.
+/// Reorders the pairs, but only sorts those around that value.
+fn value_at(mut res: &mut [(f32, f32)], goal: f64) -> Option<f64> {
     let mut seen = 0.0;
-    let reached = sorted.iter().find(|r| {
+    while res.len() > FEW {
+        let middle = res.len() / 2;
+        res.select_nth_unstable_by(middle, |a, b| a.0.total_cmp(&b.0));
+        let (lower, upper) = res.split_at_mut(middle);
+        let weight: f64 = lower.iter().map(|r| r.1 as f64).sum();
+        if weight > 0.0 && seen + weight >= goal {
+            res = lower;
+        } else {
+            seen += weight;
+            res = upper;
+        }
+    }
+    sort(res);
+    let reached = res.iter().find(|r| {
         seen += r.1 as f64;
         seen >= goal && r.1 > 0.0
     });
@@ -306,6 +327,34 @@ fn value_at(sorted: &[(f32, f32)], goal: f64) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_quantile_does_not_need_sorted_values() {
+        let mut rng = crate::rng::Rng::new(1);
+        for n in [1, 2, 31, 32, 33, 100, 5000] {
+            // Few distinct values, so that many repeat, and some that do not count.
+            let mut res: Vec<(f32, f32)> = (0..n)
+                .map(|_| {
+                    let value = rng.below(n) as f32 - n as f32 / 3.0;
+                    (value, rng.below(4) as f32 * 0.3)
+                })
+                .collect();
+            res[n / 2].1 = 1.0;
+            let mut sorted = res.clone();
+            sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let total: f64 = res.iter().map(|r| r.1 as f64).sum();
+            for share in [0.0, 1e-9, 0.1, 0.5, 0.9, 1.0 - 1e-7, 1.1] {
+                let goal = share * total;
+                let mut seen = 0.0;
+                let want = sorted.iter().find(|r| {
+                    seen += r.1 as f64;
+                    seen >= goal && r.1 > 0.0
+                });
+                let got = value_at(&mut res, goal);
+                assert_eq!(got, want.map(|r| r.0 as f64), "{n} values, {share}");
+            }
+        }
+    }
 
     #[test]
     fn class_derivatives_match_small_steps() {

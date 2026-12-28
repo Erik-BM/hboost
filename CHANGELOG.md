@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+Training with `objective` `"l1"`, `"mape"` or `"quantile"` is faster, most of all with many windows. Models and forecasts are the same as before, bit for bit.
+
 ## 0.1.0
 
 First release. The rest of this section is for users of earlier builds from source.
