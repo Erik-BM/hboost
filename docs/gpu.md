@@ -27,14 +27,16 @@ Training on 100 000 windows of 576 inputs, with a Tesla T4 and the 4 threads of 
 
 | Model | CPU | GPU | |
 |---|---|---|---|
-| `trajectory` | 30.6 s | 22.0 s | 1.4 times as fast |
-| `trajectory`, `objective="l1"` | 42.2 s | 32.2 s | 1.3 times |
-| `trajectory`, 3 quantiles | 105.6 s | 92.0 s | 1.1 times |
-| `step` | 56.0 s | 29.4 s | 1.9 times |
-| `step`, `neighbors=1` | 286.5 s | 124.7 s | 2.3 times |
-| `causal`, only 5 rounds | 18.2 s | 9.6 s | 1.9 times |
+| `trajectory` | 15.6 s | 8.1 s | 1.9 times as fast |
+| `trajectory`, `objective="l1"` | 27.2 s | 19.6 s | 1.4 times |
+| `trajectory`, 3 quantiles | 57.4 s | 50.2 s | 1.1 times |
+| `step` | 47.8 s | 21.3 s | 2.2 times |
+| `step`, `neighbors=1` | 241.9 s | 101.3 s | 2.4 times |
+| `causal`, only 5 rounds | 16.4 s | 8.1 s | 2.0 times |
 
-The times are for 50 rounds, without preparing the data. They are from before fitting the leaves became faster, which shortens both.
+The times are for 50 rounds, without preparing the data. `"l1"` and quantiles gain less because their leaves need medians, which stay on the CPU.
+
+A better CPU can make up for the GPU: 4 cores of another server, without any GPU, took about 5 s for `trajectory` and 22 s for `step`.
 To see how much you gain on your machine, run a script from the [repository](https://github.com/Erik-BM/hboost),
 which also compares the forecasts:
 
