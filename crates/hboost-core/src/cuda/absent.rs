@@ -1,8 +1,9 @@
 //! Stands in for the GPU in builds without the feature `cuda`. There is never a `Gpu`.
 
 use super::{Start, Tuning, Values};
-use crate::booster::{LeafFit, Model};
+use crate::booster::Model;
 use crate::grower::{Cell, Column, Grower, Node, Table, Tree};
+use crate::leaves::LeafFit;
 
 pub(crate) enum Gpu {}
 

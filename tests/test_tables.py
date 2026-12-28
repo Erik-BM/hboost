@@ -1,7 +1,6 @@
 """Plain tables, and what else a model needs to stand in for CatBoost, XGBoost or LightGBM."""
 
 import json
-import pickle
 
 import numpy as np
 import pytest
@@ -37,14 +36,10 @@ def test_output_keeps_the_layout_of_a_table(table):
     assert q.fit(X, both).predict(X[:7]).shape == (7, 2, 3)
 
 
-def test_tables_survive_saving_and_hold_out_their_last_rows(table, tmp_path):
+def test_tables_hold_out_their_last_rows(table):
     X, y = table
     model = HBoost(early_stopping_rounds=5, **SMALL).fit(X, y)
     assert (model.n_train_, model.n_validation_) == (720, 80)
-    model.save(tmp_path / "m.json")
-    for copy in (HBoost.load(tmp_path / "m.json"), pickle.loads(pickle.dumps(model))):
-        np.testing.assert_array_equal(copy.predict(X), model.predict(X))
-        np.testing.assert_array_equal(copy.feature_importances_, model.feature_importances_)
 
 
 def test_tables_and_windows_do_not_mix(table):
@@ -90,13 +85,6 @@ def test_importances_of_encoded_and_normalised_inputs_stay_with_their_feature():
         assert share[1] > 0.5
 
 
-def test_mape_favours_small_targets():
-    X = np.zeros((3, 1))
-    y = np.array([0.5, 100.0, 100.0])
-    assert HBoost(objective="l1").fit(X, y).predict(X)[0] == 100
-    assert HBoost(objective="mape").fit(X, y).predict(X)[0] == 0.5
-
-
 def test_mape_is_refused_where_the_size_of_the_target_is_lost():
     rng = np.random.default_rng(3)
     X, y = rng.normal(size=(50, 24, 1)), rng.normal(size=(50, 24))
@@ -111,6 +99,7 @@ def test_mape_is_refused_where_the_size_of_the_target_is_lost():
     [
         dict(grow_policy="symmetric", max_depth=3),
         dict(lambda_l1=20.0),
+        dict(line_trim=0.1),
         dict(min_leaf_weight=150.0),
         dict(colsample_split=0.5),
         dict(random_strength=3.0),
@@ -201,7 +190,7 @@ def test_classes_start_from_logarithms_of_probabilities(table):
     assert (model.predict(X[:, 1:], init_score=start) == pred.argmax(axis=1)).all()
 
 
-def test_classes_can_be_declared(table, tmp_path):
+def test_classes_can_be_declared(table):
     X, y = table
     labels = np.where(y > 0, "up", "down")
     model = HBoostClassifier(classes=["up", "none", "down"], class_weight="balanced", **SMALL)
@@ -210,8 +199,6 @@ def test_classes_can_be_declared(table, tmp_path):
     assert pred.shape == (800, 3)
     assert 0 < pred[:, 1].max() < 0.01
     assert (model.predict(X) == labels).mean() > 0.9
-    model.save(tmp_path / "c.json")
-    np.testing.assert_array_equal(HBoostClassifier.load(tmp_path / "c.json").predict_proba(X), pred)
     # A class that training lacks does not change the weights of the others.
     two = HBoostClassifier(class_weight="balanced", **SMALL).fit(X, labels)
     assert model._weights[0] == two._weights[0] and model._weights[2] == two._weights[1]

@@ -104,6 +104,14 @@ impl Objective {
         }
     }
 
+    /// Errors pull with at most this force, for losses whose optimum is a mean.
+    pub(crate) fn bound(&self) -> f32 {
+        match self {
+            Objective::Huber(delta) => *delta,
+            _ => f32::INFINITY,
+        }
+    }
+
     /// What the error at a target counts, next to its weight.
     pub(crate) fn importance(&self, y: f32) -> f32 {
         match self {
@@ -156,14 +164,6 @@ impl Objective {
         }
     }
 
-    /// What `gradient` cuts residuals off at.
-    pub(crate) fn delta(&self) -> f32 {
-        match self {
-            Objective::Huber(delta) => *delta,
-            _ => f32::INFINITY,
-        }
-    }
-
     /// Slopes (before shrinkage) of the residuals in `(residuals, z, weights)` with the first-order
     /// loss they remove and the total weights, for several outputs at once. Residuals and `z` are
     /// centred, so an offset that the points share does not tilt the line. Not for quantiles.
@@ -173,13 +173,13 @@ impl Objective {
         &self,
         points: impl Iterator<Item = ([f32; L], f32, [f32; L])> + Clone,
     ) -> [(f64, f64, f64); L] {
-        let delta = self.delta();
+        let bound = self.bound();
         let (mut total, mut level, mut middle) = ([0.0_f64; L], [0.0_f64; L], [0.0_f64; L]);
         for (r, z, w) in points.clone() {
             for l in 0..L {
                 let weight = w[l] as f64;
                 total[l] += weight;
-                level[l] += r[l].clamp(-delta, delta) as f64 * weight;
+                level[l] += r[l].clamp(-bound, bound) as f64 * weight;
                 middle[l] += z as f64 * weight;
             }
         }
@@ -189,7 +189,7 @@ impl Objective {
         for (r, z, w) in points {
             for l in 0..L {
                 let (r, z) = (r[l] - level[l], z - middle[l]);
-                pull[l] -= (w[l] * z * (0.0 - r).clamp(-delta, delta)) as f64;
+                pull[l] -= (w[l] * z * (0.0 - r).clamp(-bound, bound)) as f64;
                 zz[l] += (w[l] * z * z) as f64;
             }
         }
@@ -242,11 +242,11 @@ impl Objective {
         points: impl Iterator<Item = ([f32; L], [f32; L])>,
         penalty: f64,
     ) -> [(f64, f64); L] {
-        let delta = self.delta();
+        let bound = self.bound();
         let (mut sum, mut total) = ([0.0_f64; L], [0.0_f64; L]);
         for (r, w) in points {
             for l in 0..L {
-                sum[l] += r[l].clamp(-delta, delta) as f64 * w[l] as f64;
+                sum[l] += r[l].clamp(-bound, bound) as f64 * w[l] as f64;
                 total[l] += w[l] as f64;
             }
         }
@@ -260,7 +260,7 @@ impl Objective {
             return (v, total);
         }
         let Some(q) = self.quantile(d) else {
-            return (shrunk(v, total, penalty), total);
+            return (towards_zero(v, penalty / total), total);
         };
         // The penalty pulls towards zero from both sides, which moves the level of the quantile.
         let mut at = |goal| value_at(res, goal);
@@ -320,6 +320,11 @@ impl Objective {
     }
 }
 
+/// `v` moved towards zero by `far`, but not past it.
+pub(crate) fn towards_zero(v: f64, far: f64) -> f64 {
+    v.signum() * (v.abs() - far).max(0.0)
+}
+
 /// The value with the most weight among `(value, weight)` pairs, with the total weight. Of several
 /// it is the one nearest to the median, which is therefore the mode if no value repeats.
 pub(crate) fn mode(res: &mut [(f32, f32)]) -> (f64, f64) {
@@ -355,16 +360,8 @@ pub(crate) fn slope_of(pull: f64, spread: f64, total: f64) -> (f64, f64, f64) {
 /// What `leaf_values` returns for an output, given the weighted sum of its residuals.
 pub(crate) fn level_of(sum: f64, total: f64, penalty: f64) -> (f64, f64) {
     match total > 0.0 {
-        true => (shrunk(sum / total, total, penalty), total),
+        true => (towards_zero(sum / total, penalty / total), total),
         false => (0.0, 0.0),
-    }
-}
-
-/// The mean `v` of values with this total weight, moved towards zero by `penalty`.
-fn shrunk(v: f64, total: f64, penalty: f64) -> f64 {
-    match penalty > 0.0 {
-        true => v.signum() * (v.abs() - penalty / total).max(0.0),
-        false => v,
     }
 }
 

@@ -109,9 +109,9 @@ HBoost(strategy="step", categorical_future={0: lambda codes: table[codes.astype(
 - `"onehot"`: a column per category. `"ordinal"`: the rank of its code. `"count"`: its share of the training data.
 - A function: it gets the sorted codes and returns one row of numbers for each, for instance learned embeddings.
 
-Codes must be numbers. A category that training did not see counts as missing. Encoded features cannot be
-constrained, and `normalize` leaves them as they are. Every column costs training time, so prefer a small `fourier_dim` to
-one-hot columns when there are many categories.
+Codes must be numbers between -2^24 and 2^24, about 16.8 million, as larger ones are not exact in single precision. A category
+that training did not see counts as missing. Encoded features cannot be constrained, and `normalize` leaves them as they
+are. Every column costs training time, so prefer a small `fourier_dim` to one-hot columns when there are many categories.
 
 For the weekday in the price benchmark the encoding makes no real difference: on the tuning year, Fourier features
 with 4, 8 and 16 waves and one-hot columns all came within 1.3% of the plain number, and another seed alone moved

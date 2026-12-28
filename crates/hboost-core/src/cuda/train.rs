@@ -7,10 +7,11 @@
 use super::clock::{self, Cpu};
 use super::gpu::{connect, failed, scale, DeviceSlot, CHUNK, THREADS};
 use super::{Start, Tuning};
-use crate::booster::{best_line, LeafFit, Model, MIN_LINE_ROWS};
+use crate::booster::Model;
 use crate::grower::{
     better, split_inputs, Column, Draw, Grower, Line, Node, Place, Reach, Split, Table, Tree,
 };
+use crate::leaves::{best_line, LeafFit, MIN_LINE_ROWS};
 use crate::objective::{level_of, slope_of};
 use crate::params::Objective;
 use cudarc::driver::sys::CUdevice_attribute;
@@ -372,7 +373,7 @@ impl Trainer {
             n,
             row_outputs: start.pred.len() / n,
             dims: start.stages[0].outputs.len(),
-            delta: start.objective.delta(),
+            delta: start.objective.bound(),
             is_huber: matches!(start.objective, Objective::Huber(_)),
             bins: upload(&stream, start.table.window_bins())?,
             raw: upload(&stream, start.table.window_values())?,

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Hashable, Mapping, Sequence
 from dataclasses import asdict
 from pathlib import Path
@@ -12,8 +11,9 @@ import numpy as np
 
 from . import _budget, _transform
 from ._encode import Encoders
-from ._model import HBoost, _keeps_state_on_error, _plain, _same_length, _targets, _weights, _windows, constant
-from ._scale import Scaler
+from ._model import HBoost, _keeps_state_on_error, _read_state, _write, constant
+from ._prepare import Samples, fit_scaler, read, same_length, scaled, translated, windows
+from ._scale import Levels, Scaler
 
 _LEVELS = ("period", "blocks", "steps", "direct")
 
@@ -32,7 +32,8 @@ class Thief:
         An unfitted ``HBoost`` whose parameters every level uses. The levels above the steps use
         ``strategy="trajectory"`` unless ``levels`` changes it. Baselines, quantiles, monotonic constraints
         and a ``target_order`` do not survive the split and are refused. ``transform``, ``normalize``, ``missing`` and
-        encodings apply once, before the split.
+        encodings apply once, before the split. So does ``validation_fraction``: with early stopping and no
+        ``eval_set``, all levels train on the same windows and stop on the same later ones.
     blocks
         One label per step of a period; steps with the same label form a block.
     period
@@ -89,82 +90,47 @@ class Thief:
         """
         end = None if budget is None else _budget.deadline(budget)
         models, missing = self._new_models(), self.model.missing
-        X, y = _windows(X, "X", missing), np.asarray(y)
-        X_future = None if X_future is None else _windows(X_future, "X_future", missing)
-        self._encoders = Encoders.fit(self.model, X, X_future)
-        if self._encoders is not None:
-            X, X_future = self._encoders.apply(X, X_future)
-        layout, squeeze, y = y.shape, y.ndim == 2, _targets(y, False, missing)
-        weight = _weights(sample_weight, layout, y.shape)
-        self._check_shapes(X, y.shape[1])
+        data = read(X, y, X_future, sample_weight, missing=missing, code=missing)
+        horizon, n_targets = data.y.shape[1:]
+        self._check_shapes(data.X, horizon)
         history = models["steps"].target_features
-        self._history = list(range(y.shape[2]) if history is None else map(int, history))
-        horizon, transform = y.shape[1], self.model.transform
-        if transform is not None:
-            y = _transform.target(transform, y)
-            X = _transform.history(transform, X, self._history)
-        self._scaler = None
-        if self.model.normalize != "none":
-            n_future = 0 if X_future is None else X_future.shape[2]
-            self._scaler = Scaler.fit(
-                self.model.normalize,
-                X,
-                n_future,
-                self._history,
-                self.model.normalize_future,
-                self.model.objective,
-                [] if self._encoders is None else self._encoders.encoded(),
-            )
+        self._history = list(range(n_targets) if history is None else map(int, history))
+        self._encoders = Encoders.fit(self.model, data.X, data.X_future)
+        data = translated(self.model, self._encoders, data, self._history, check=True)
 
-        def prepare(X, y, X_future=None, weight=None):
-            """The past, and every level's weights, future inputs and targets."""
-            _same_length(X=X, y=y, X_future=X_future)
-            X, X_future, levels = self._scaled_inputs(X, X_future, horizon)
-            if levels is not None:
-                weight = self._scaler.weigh(weight, y, levels)[0]
-                y = self._scaler.shrink(y, levels)
-            weight = dict.fromkeys(_LEVELS) if weight is None else self._split_weights(weight)
-            return (X, weight, self._inputs(X, X_future, horizon, levels), self._split_targets(y))
-
-        X, weight, inputs, targets = prepare(X, y, X_future, weight)
         held_out = None
         if eval_set is not None:
-            ex, ey, *rest = eval_set
-            if any(a is not None for a in rest[2:]):
+            if any(a is not None for a in eval_set[4:]):
                 raise ValueError("Thief does not take an init_score; leave it out of eval_set")
-            rest = rest[:2]
-            ex, layout = _windows(ex, "eval X", missing), np.shape(ey)
-            ey = _targets(np.asarray(ey), False, missing)
-            if ey.shape[1:] != y.shape[1:]:
-                raise ValueError(f"eval y has shape {ey.shape}, expected (N, {y.shape[1]}, {y.shape[2]})")
-            if rest and rest[0] is not None:
-                rest[0] = _windows(rest[0], "eval X_future", missing)
-            if len(rest) > 1:
-                rest[1] = _weights(rest[1], layout, ey.shape)
-            if self._encoders is not None:
-                ex, ahead = self._encoders.apply(ex, rest[0] if rest else None)
-                rest = [ahead, *rest[1:]]
-            if transform is not None:
-                ey = _transform.apply(transform[0], ey, "transform")
-                ex = _transform.history(transform, ex, self._history)
-            held_out = prepare(ex, ey, *rest)
+            ex, ey, ef, ew = (*eval_set[:4], None, None)[:4]
+            held_out = read(ex, ey, ef, ew, missing=missing, code=missing, name="eval ")
+            if held_out.y.shape[1:] != (horizon, n_targets):
+                raise ValueError(f"eval y has shape {held_out.y.shape}, expected (N, {horizon}, {n_targets})")
+            held_out = translated(self.model, self._encoders, held_out, self._history)
+        elif any(model.early_stopping_rounds for model in models.values()):
+            # Here, since the inputs of the levels are no longer views that reveal the spacing of the windows.
+            data, held_out = data.hold_out(self.model.validation_fraction)
+
+        self._scaler, levels = None, None
+        if self.model.normalize != "none":
+            self._scaler, levels = fit_scaler(self.model, self._encoders, data, self._history)
+        train = self._per_level(data, levels)
+        if held_out is not None:
+            held_out = self._per_level(held_out, self._levels(held_out.X))
         for k, (level, model) in enumerate(models.items()):
-            model._n_series = y.shape[2]
-            on = None
-            if held_out is not None:
-                ex, ew, e_inputs, e_targets = held_out
-                on = (ex, e_targets[level], e_inputs[level], ew[level])
+            model._n_series = n_targets
+            own = train[level]
             model.fit(
-                X,
-                targets[level],
-                X_future=inputs[level],
-                sample_weight=weight[level],
-                eval_set=on,
+                own.X,
+                own.y,
+                X_future=own.X_future,
+                sample_weight=own.weight,
+                eval_set=None if held_out is None else held_out[level],
                 budget=None if end is None else _budget.share(end, len(models) - k),
             )
         self.models_ = models
-        self._squeeze = squeeze
-        self._shape = y.shape[1:]
+        self._squeeze = np.ndim(y) == 2
+        self._shape = (horizon, n_targets)
         return self
 
     def predict(self, X: np.ndarray, *, X_future: np.ndarray | None = None) -> np.ndarray:
@@ -182,17 +148,16 @@ class Thief:
         if not hasattr(self, "models_"):
             raise ValueError("this Thief is not fitted yet")
         missing = self.model.missing
-        X = _windows(X, "X", missing)
+        X = windows(X, "X", missing)
         horizon, n_targets = self._shape
         self._check_shapes(X, horizon)
-        X_future = None if X_future is None else _windows(X_future, "X_future", missing)
-        _same_length(X=X, X_future=X_future)
-        if self._encoders is not None:
-            X, X_future = self._encoders.apply(X, X_future)
-        if self.model.transform is not None:
-            X = _transform.history(self.model.transform, X, self._history)
-        X, X_future, levels = self._scaled_inputs(X, X_future, horizon)
-        inputs = self._inputs(X, X_future, horizon, levels)
+        X_future = None if X_future is None else windows(X_future, "X_future", missing)
+        same_length(X=X, X_future=X_future)
+        data = translated(self.model, self._encoders, Samples(X, X_future=X_future), self._history)
+        levels = self._levels(data.X)
+        if levels is not None:
+            data, _ = scaled(self._scaler, levels, data, horizon)
+        X, inputs = data.X, self._inputs(data.X, data.X_future, horizon, levels)
         part = {k: np.asarray(m.predict(X, X_future=inputs[k]), float) for k, m in self.models_.items()}
         share, member = self._members()
         steps = part["steps"].reshape(len(X), -1, self.period, n_targets)
@@ -218,12 +183,12 @@ class Thief:
         """Write the parameters and all models to a JSON file, except the functions of ``transform``."""
         if not hasattr(self, "models_"):
             raise ValueError("this Thief is not fitted yet")
-        Path(path).write_text(json.dumps(self._state(), default=_plain))
+        _write(path, self._state())
 
     @classmethod
     def load(cls, path: str | Path, *, transform: _transform.Transform | None = None) -> Thief:
         """Read a saved model. ``transform`` is needed again if the model had one."""
-        return cls._from_state(json.loads(Path(path).read_text()), transform)
+        return cls._from_state(_read_state(path, "Thief"), transform)
 
     def _state(self) -> dict[str, Any]:
         return self.__dict__ | {
@@ -275,7 +240,8 @@ class Thief:
                 raise ValueError("a target_order on the levels does not carry over to their sum")
             if params["monotone"] is not None or params["monotone_future"] is not None:
                 raise ValueError("monotone constraints on the levels do not carry over to their sum")
-            whole = {"normalize": "none"} | dict.fromkeys(
+            whole = {"normalize": "none", "validation_fraction": self.model.validation_fraction}
+            whole |= dict.fromkeys(
                 ("transform", "normalize_future", "categorical", "categorical_future", "missing")
             )
             for k in whole:
@@ -340,15 +306,22 @@ class Thief:
             "direct": weight,
         }
 
-    def _scaled_inputs(self, X: np.ndarray, X_future: np.ndarray | None, horizon: int) -> tuple:
-        """Both inputs, and the center and scale of every window if the model normalises."""
-        if self._scaler is None:
-            return X, X_future, None
-        levels = self._scaler.levels(X)
-        return (self._scaler.past(X, levels), self._scaler.ahead(X_future, levels, horizon), levels)
+    def _levels(self, X: np.ndarray) -> Levels | None:
+        """The center and scale of every window if the model normalises."""
+        return None if self._scaler is None else self._scaler.levels(X)
+
+    def _per_level(self, data: Samples, levels: Levels | None) -> dict[str, Samples]:
+        """What the model of each level trains on or is tested with."""
+        horizon = data.y.shape[1]
+        if levels is not None:
+            data, _ = scaled(self._scaler, levels, data, horizon)
+        inputs = self._inputs(data.X, data.X_future, horizon, levels)
+        targets = self._split_targets(data.y)
+        weights = dict.fromkeys(_LEVELS) if data.weight is None else self._split_weights(data.weight)
+        return {k: Samples(data.X, targets[k], inputs[k], weights[k]) for k in _LEVELS}
 
     def _inputs(
-        self, X: np.ndarray, X_future: np.ndarray | None, horizon: int, levels: Any
+        self, X: np.ndarray, X_future: np.ndarray | None, horizon: int, levels: Levels | None
     ) -> dict[str, Any]:
         """The future inputs of every level. The levels of the past travel with them, repeated."""
         n, days = len(X), horizon // self.period

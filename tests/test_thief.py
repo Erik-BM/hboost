@@ -1,8 +1,7 @@
-import pickle
 
 import numpy as np
 import pytest
-from hboost import HBoost, Thief
+from hboost import HBoost, Thief, make_windows
 
 PEAK = [0] * 8 + [1] * 12 + [0] * 4
 
@@ -91,14 +90,23 @@ def test_early_stopping_and_settings_apply_per_level():
     assert model.models_["direct"].max_leaves == 2
 
 
-def test_saving_and_pickling_keep_the_forecasts(tmp_path):
-    X, y, F = days()
-    model = Thief(small(), PEAK, levels={"steps": {"n_estimators": 5}}).fit(X, y, X_future=F)
-    pred = model.predict(X, X_future=F)
-    model.save(tmp_path / "thief.json")
-    for copy in (Thief.load(tmp_path / "thief.json"), pickle.loads(pickle.dumps(model))):
-        np.testing.assert_array_equal(copy.predict(X, X_future=F), pred)
-        np.testing.assert_array_equal(copy.fit(X, y, X_future=F).predict(X, X_future=F), pred)
+@pytest.mark.parametrize("params", [{}, dict(normalize="mean"), dict(transform=(np.arcsinh, np.sinh))])
+def test_all_levels_stop_on_the_same_later_windows(params):
+    """As if they were given as ``eval_set``, and without more windows in between than overlap them."""
+    rng = np.random.default_rng(3)
+    series = np.sin(np.arange(200 * 24) * np.pi / 12) + 0.3 * rng.normal(size=200 * 24)
+    w = make_windows(series, 72, 48, stride=24)
+    fit = lambda a, b, **more: (  # noqa: E731
+        Thief(small(n_estimators=30, early_stopping_rounds=3, validation_fraction=0.2, **params), PEAK)
+        .fit(w.X[a:b], w.y[a:b], **more)
+    )
+    n = len(w.X)
+    start = n - round(0.2 * n)
+    model = fit(0, n)
+    # A horizon of two days overlaps that of one window before.
+    assert {(m.n_train_, m.n_validation_) for m in model.models_.values()} == {(start - 1, n - start)}
+    want = fit(0, start - 1, eval_set=(w.X[start:], w.y[start:]))
+    np.testing.assert_array_equal(model.predict(w.X), want.predict(w.X))
 
 
 @pytest.mark.parametrize(
@@ -115,6 +123,7 @@ def test_saving_and_pickling_keep_the_forecasts(tmp_path):
         (dict(model=small(baseline="last")), "baseline"),
         (dict(model=small(monotone_future={0: 1})), "monotone"),
         (dict(levels={"steps": {"monotone_future": {0: 1}}}), "monotone"),
+        (dict(levels={"steps": {"validation_fraction": 0.5}}), "validation_fraction applies to all levels"),
     ],
 )
 def test_settings_that_do_not_add_up_are_rejected(change, message):

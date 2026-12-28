@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Callable, Hashable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -10,7 +9,8 @@ from typing import Any
 import numpy as np
 
 from . import _budget
-from ._model import HBoost, _keeps_state_on_error, _plain, _same_length, _targets, _weights, _windows
+from ._model import HBoost, _keeps_state_on_error, _read_state, _write
+from ._prepare import read, windows
 from ._thief import Thief
 from ._transform import Transform
 
@@ -96,21 +96,17 @@ class Ensembler:
             raise ValueError("Ensembler averages forecasts, which must be numbers, not classes")
         if self.model.normalize != "none":
             raise ValueError("Ensembler normalises by the mean and by the median; leave normalize at 'none'")
-        missing = self.model.missing
-        X, y = _windows(X, "X", missing), np.asarray(y)
-        X_future = None if X_future is None else _windows(X_future, "X_future", missing)
-        full = _targets(y, False, missing)
-        weight = _weights(sample_weight, y.shape, full.shape)
-        weight = None if weight is None else weight.reshape(y.shape)
-        y = full.reshape(y.shape)
-        _same_length(X=X, y=y, X_future=X_future)
+        missing, squeeze = self.model.missing, np.ndim(y) == 2
+        data = read(X, y, X_future, sample_weight, missing=missing, code=missing)
         # Rather now than after training eight models.
-        self._combined(np.random.default_rng(0).normal(size=(4, 2, *full.shape[1:])))
+        self._combined(np.random.default_rng(0).normal(size=(4, 2, *data.y.shape[1:])))
         if self.rounds is None and eval_set is None and self.model.early_stopping_rounds:
             # Here, since the windows no longer reveal their spacing once they are extended.
-            train, held = self.model._ordered_holdout(X, y.shape[1])
-            cut = lambda rows: [None if a is None else a[rows] for a in (X, y, X_future, weight)]  # noqa: E731
-            eval_set, (X, y, X_future, weight) = tuple(cut(held)), cut(train)
+            data, held_out = data.hold_out(self.model.validation_fraction)
+            eval_set = held_out[:4]
+        X, y, X_future, weight, _ = data
+        if squeeze:
+            y, weight = y[:, :, 0], None if weight is None else weight[:, :, 0]
 
         n_future, pairs = 0 if X_future is None else X_future.shape[2], self._pairs()
         if any(not (0 <= f < n_future and 0 <= p < X.shape[2]) for f, p in pairs):
@@ -147,7 +143,7 @@ class Ensembler:
                 budget=None if end is None else _budget.share(end, len(_KINDS) - k),
             )
         self.models_ = models
-        self._squeeze = y.ndim == 2
+        self._squeeze = squeeze
         self.rounds_ = {
             kind: {level: m.n_rounds_ for level, m in thief.models_.items()} for kind, thief in models.items()
         }
@@ -176,7 +172,7 @@ class Ensembler:
             "model": self.model._state(),
             "models_": {kind: m._state() for kind, m in self.models_.items()},
         }
-        Path(path).write_text(json.dumps(state, default=_plain))
+        _write(path, state)
 
     @classmethod
     def load(
@@ -187,7 +183,7 @@ class Ensembler:
         transform: Transform | None = None,
     ) -> Ensembler:
         """Read a saved model. ``combine`` may also be another function than before."""
-        state = json.loads(Path(path).read_text())
+        state = _read_state(path, "Ensembler")
         if state["combine"] and combine is None:
             raise ValueError("this model was saved with a function to combine forecasts; pass combine= again")
         state["combine"] = combine
@@ -219,8 +215,8 @@ class Ensembler:
     def _extended(self, X: np.ndarray, X_future: np.ndarray | None) -> tuple[Any, Any]:
         """Both inputs, followed by the combination of the known series for every target."""
         missing = self.model.missing
-        X = _windows(X, "X", missing)
-        X_future = None if X_future is None else _windows(X_future, "X_future", missing)
+        X = windows(X, "X", missing)
+        X_future = None if X_future is None else windows(X_future, "X_future", missing)
         sizes = [X.shape[2], 0 if X_future is None else X_future.shape[2]]
         if sizes != self._sizes:
             raise ValueError(f"X and X_future have {sizes} features, expected {self._sizes}")

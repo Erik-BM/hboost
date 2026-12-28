@@ -50,7 +50,7 @@ jobs:
           python-version: ${{ matrix.python }}
       - uses: Swatinem/rust-cache@v2
       - run: pip install ".[tune]" pytest "${{ matrix.numpy }}"
-      - run: pytest -m "not timing"
+      - run: pytest -m "not timing" --ignore tests/test_examples.py
 
   # GitHub has too few runners for macOS, and cancels a job that gets none within 15 minutes. That says nothing about
   # the code, so this job stands apart from the matrix above, and `tests` below accepts that it was cancelled.
@@ -67,8 +67,30 @@ jobs:
           python-version: "3.14"
       - uses: Swatinem/rust-cache@v2
       - run: pip install ".[tune]" pytest
-      - run: pytest -m "not timing"
+      - run: pytest -m "not timing" --ignore tests/test_examples.py
         timeout-minutes: 30  # Fails the job. A job that runs into its own limit counts as cancelled.
+
+  # The examples take about twice as long as all other tests, so one job runs them.
+  examples:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - uses: Swatinem/rust-cache@v2
+      - run: pip install ".[tune]" pytest
+      - run: pytest tests/test_examples.py
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - run: pip install --group lint
+      - run: ruff check
 
   docs:
     runs-on: ubuntu-latest
@@ -83,7 +105,7 @@ jobs:
   # The only check that main requires, so the jobs above can change without a change to the settings of the
   # repository. List a new job under `needs`, or nothing waits for it.
   tests:
-    needs: [rust, cuda, python, macos, docs]
+    needs: [rust, cuda, python, macos, examples, lint, docs]
     if: always()  # A required check that is skipped counts as passed.
     runs-on: ubuntu-latest
     steps:

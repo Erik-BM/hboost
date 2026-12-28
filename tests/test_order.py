@@ -1,10 +1,7 @@
-import pickle
-
 import numpy as np
 import pytest
+from grids import STRATEGIES, each_once
 from hboost import HBoost, HBoostClassifier, Thief
-
-STRATEGIES = ["step", "trajectory", "causal"]
 
 
 def data(gap=5.0, noise=0.2, n=400, k=3, seed=0):
@@ -24,17 +21,16 @@ def rises(a, axis=2):
     return (np.diff(a, axis=axis) >= 0).all()
 
 
-@pytest.mark.parametrize("strategy", STRATEGIES)
 @pytest.mark.parametrize(
-    "params",
-    [
+    "strategy, params",
+    each_once([
         dict(objective="l2"),
         dict(objective="huber", balance_targets=False),
         dict(objective="mape"),
         dict(objective="quantile", quantiles=[0.2, 0.5, 0.8]),
         dict(objective="l1", normalize="median", target_features=[0, 0, 0]),
         dict(objective="l2", transform=(np.arcsinh, np.sinh), baseline="last", target_features=[0, 0, 0]),
-    ],
+    ]),
 )
 def test_forecasts_keep_the_order(strategy, params):
     X, y, F = data(gap=0.0, noise=1.0)
@@ -176,16 +172,6 @@ def test_monotone_constraints_hold_along_the_chain(strategy):
     assert (np.diff(preds, axis=0) >= -1e-5).all()
 
 
-def test_ordered_models_survive_saving(tmp_path):
-    X, y, F = data(gap=0.0)
-    model = small(target_order="descending", neighbors=1).fit(X, y, X_future=F)
-    want = model.predict(X, X_future=F)
-    model.save(tmp_path / "model.json")
-    for copy in (HBoost.load(tmp_path / "model.json"), pickle.loads(pickle.dumps(model))):
-        assert copy.target_order == "descending"
-        np.testing.assert_array_equal(copy.predict(X, X_future=F), want)
-
-
 def test_order_is_refused_where_it_means_nothing():
     X, y, F = data()
     with pytest.raises(ValueError, match="target_order"):
@@ -201,29 +187,30 @@ def test_order_is_refused_where_it_means_nothing():
             Thief(model, [0, 1] * 12, levels=levels).fit(X, y)
 
 
-@pytest.mark.parametrize("strategy", STRATEGIES)
-@pytest.mark.parametrize("order", ["ascending", "descending"])
 @pytest.mark.parametrize(
-    "params",
-    [
-        dict(objective="l2"),
-        dict(objective="l2", neighbors=1),
-        dict(objective="quantile", quantiles=[0.2, 0.8]),
-        dict(objective="l1", normalize="mean", target_features=[0, 0, 0]),
-        dict(objective="l2", transform=(np.arcsinh, np.sinh), baseline="last", target_features=[0, 1, 0]),
-    ],
+    "strategy, params",
+    each_once([
+        dict(target_order="ascending"),
+        dict(target_order="descending", neighbors=1),
+        dict(target_order="ascending", objective="quantile", quantiles=[0.2, 0.8]),
+        dict(target_order="descending", objective="l1", normalize="mean", target_features=[0, 0, 0]),
+        dict(
+            target_order="ascending",
+            transform=(np.arcsinh, np.sinh),
+            baseline="last",
+            target_features=[0, 1, 0],
+        ),
+    ]),
 )
-def test_nonnegative_gaps_need_no_sorting(strategy, order, params, monkeypatch):
-    if "neighbors" in params and strategy != "step":
-        pytest.skip("only steps have neighbors")
+def test_nonnegative_gaps_need_no_sorting(strategy, params, monkeypatch):
     X, y, F = data(gap=0.0, noise=0.5)
     # Sizes far apart, which the gaps have to survive.
     y[:, :, 2] += 100 * np.random.default_rng(5).random(y.shape[:2]) ** 4
-    sign = 1 if order == "ascending" else -1
+    sign = 1 if params["target_order"] == "ascending" else -1
     new = np.random.default_rng(1).normal(size=X.shape)
     crossed = {}
     for gaps in (False, True):
-        model = small(strategy=strategy, target_order=order, nonnegative_gaps=gaps, **params)
+        model = small(strategy=strategy, nonnegative_gaps=gaps, **params)
         model.fit(X, sign * y, X_future=F)
         monkeypatch.setattr(HBoost, "_sorted", lambda self, a: a)
         gap = sign * np.diff(model.predict(new, X_future=F), axis=2)

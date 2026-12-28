@@ -49,7 +49,7 @@ jobs:
         shell: bash
         run: |
           pip install dist/*.whl pytest
-          pytest -m "not timing"
+          pytest -m "not timing" --ignore tests/test_examples.py
       - uses: actions/upload-artifact@v7
         with:
           name: dist-${{ matrix.name }}

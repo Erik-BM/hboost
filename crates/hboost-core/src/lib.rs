@@ -5,15 +5,20 @@
 
 mod binning;
 mod booster;
+mod channels;
 mod cuda;
 mod data;
 mod explain;
 mod features;
 mod grower;
+mod leaves;
 mod monotone;
 mod objective;
 mod params;
 mod rng;
+mod sampling;
+mod start;
+mod targets;
 
 pub use binning::Binner;
 pub use booster::{fit, Feature, FitData, Importance, Model, Progress};

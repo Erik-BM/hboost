@@ -3,6 +3,7 @@ import pickle
 import numpy as np
 import pytest
 from hboost import Ensembler, HBoost, Thief, make_windows
+from hboost._prepare import Samples, translated
 from hboost._windows import compact
 
 PEAK = [0] * 8 + [1] * 12 + [0] * 4
@@ -80,7 +81,7 @@ def test_only_the_history_of_the_target_is_transformed():
 def test_overlapping_windows_are_still_stored_once_and_held_out_in_order():
     w = windows(stride=6, days=60)
     model = small(transform=SLOG, early_stopping_rounds=5)
-    assert compact(model._forward(w.X))[4] == 6
+    assert compact(translated(model, None, Samples(w.X), [0]).X)[4] == 6
     model.fit(w.X, w.y, X_future=w.X_future)
     # Copies hide their spacing, which would drop 23 windows.
     assert model.n_train_ == len(w.X) - model.n_validation_ - 3

@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
-from hboost import Ensembler, HBoost, HBoostClassifier, Thief, _core
+from hboost import Ensembler, HBoost, HBoostClassifier, Thief, _core, tune
 
 SMALL = dict(n_estimators=3, max_leaves=4, min_samples_leaf=5)
 
@@ -74,6 +74,18 @@ def test_every_model_passes_the_device_on(data, monkeypatch):
         calls.clear()
         model.fit(X, y)
         assert len(calls) > 1
+
+
+def test_tuning_scores_a_model_without_trees(monkeypatch):
+    pytest.importorskip("sklearn")
+    rng = np.random.default_rng(1)
+    X, y = rng.normal(size=(300, 6, 1)), rng.normal(size=(300, 1))  # Every tree makes the forecast worse.
+    pretend(monkeypatch, fit=_core.fit)
+    params = SMALL | dict(learning_rate=1.0, min_samples_leaf=2)
+    given = dict(method="grid", space={"max_leaves": [4]}, cv=3, refit=False)
+    cpu, gpu = (tune(HBoost(device=device, **params), X, y, **given) for device in ("cpu", "cuda"))
+    assert 0 in gpu.trials_[0]["rounds"]
+    assert gpu.trials_[0]["score"] == cpu.trials_[0]["score"]
 
 
 def test_forecasts_do_not_need_the_package(data, monkeypatch, tmp_path):
