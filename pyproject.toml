@@ -35,7 +35,8 @@ Repository = "https://github.com/Erik-BM/hboost"
 Changelog = "https://github.com/Erik-BM/hboost/blob/main/CHANGELOG.md"
 
 [dependency-groups]
-dev = ["pytest", "scikit-learn>=1.2", "optuna>=3"]
+dev = ["pytest", "scikit-learn>=1.2", "optuna>=3", { include-group = "lint" }]
+lint = ["ruff==0.15.22"]  # Pinned, as later versions check more by default.
 bench = ["catboost", "lightgbm", "xgboost", "pandas"]
 
 [tool.maturin]
