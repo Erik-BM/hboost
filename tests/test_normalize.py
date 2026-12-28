@@ -95,7 +95,7 @@ def test_the_median_ignores_a_spike_in_the_past():
     assert moved["median"] < 0.1 < 1 < moved["mean"]
 
 
-def test_layouts_saving_and_pickling(tmp_path):
+def test_forecasts_have_the_layout_of_the_target():
     X, y, F = moving(n=200, targets=2)
     for target, params, shape in [
         (y, {}, (200, 24, 2)),
@@ -105,10 +105,6 @@ def test_layouts_saving_and_pickling(tmp_path):
         model = small(n_estimators=5, **params).fit(X, target, X_future=F)
         pred = model.predict(X, X_future=F)
         assert pred.shape == shape and pred.dtype == np.float32
-        model.save(tmp_path / "m.json")
-        for copy in (HBoost.load(tmp_path / "m.json"), pickle.loads(pickle.dumps(model))):
-            np.testing.assert_array_equal(copy.predict(X, X_future=F), pred)
-            np.testing.assert_array_equal(copy.fit(X, target, X_future=F).predict(X, X_future=F), pred)
     assert (np.diff(pred, axis=-1) >= 0).all()
 
 

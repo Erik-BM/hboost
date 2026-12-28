@@ -1,9 +1,9 @@
 import numpy as np
 import pytest
+from grids import STRATEGIES, each_once
 from hboost import HBoost, HBoostClassifier, HBoostExceedance, make_windows
 
 SMALL = dict(n_estimators=25, learning_rate=0.2, max_leaves=8)
-STRATEGIES = ["trajectory", "step", "causal"]
 
 
 def windows(level=0.0, holes=True, stride=12):
@@ -27,10 +27,9 @@ def softmax(scores):
     return p / p.sum(axis=-1, keepdims=True)
 
 
-@pytest.mark.parametrize("strategy", STRATEGIES)
 @pytest.mark.parametrize(
-    "params",
-    [
+    "strategy, params",
+    each_once([
         {},
         dict(linear_leaves=False),
         dict(linear_leaves=False, extrapolate=True),
@@ -46,8 +45,8 @@ def softmax(scores):
         dict(categorical=[2], categorical_future={1: "onehot"}),
         dict(monotone_future={0: 1}, subsample=0.7, bagging_temperature=1.0, colsample=0.5),
         dict(grow_policy="symmetric", boost_from="median", n_jobs=1),
-    ],
-    ids=lambda p: "-".join(p) or "default",
+    ]),
+    ids=lambda p: p if isinstance(p, str) else "-".join(p) or "default",
 )
 def test_contributions_add_up_to_the_forecast(strategy, params):
     w = windows()

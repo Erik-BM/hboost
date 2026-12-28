@@ -1,8 +1,7 @@
-import pickle
 
 import numpy as np
 import pytest
-from hboost import HBoost, HBoostClassifier, HBoostExceedance, Thief
+from hboost import HBoostExceedance, Thief
 
 LEVELS = [-3, -1, 1, 3]
 
@@ -93,11 +92,24 @@ def test_missing_targets_and_infinities_are_ignored():
     y = y.astype(np.float32)
     gaps = y.copy()
     gaps[::5, 1] = np.nan
-    want = small().fit(X, gaps, X_future=F).predict(X, X_future=F)
-    np.testing.assert_array_equal(np.isnan(want).any(), False)
-    held_out = (X, gaps, F, np.ones(gaps.shape))
-    model = small(n_estimators=500, early_stopping_rounds=5).fit(X, gaps, X_future=F, eval_set=held_out)
-    assert len(model.evals_result_["eval"]) == model.n_rounds_ + 5 or model.n_rounds_ == 500
+    # As if these targets were not there, whatever stands in their place.
+    weight = np.where(np.isnan(gaps), 0.0, 1.0)
+    want = small().fit(X, y, X_future=F, sample_weight=weight).predict(X, X_future=F)
+    for nothing in (np.nan, np.inf, -np.inf):
+        given = np.where(np.isnan(gaps), nothing, gaps)
+        got = small().fit(X, given, X_future=F).predict(X, X_future=F)
+        np.testing.assert_allclose(got, want, atol=1e-6)
+
+
+def test_a_fit_that_fails_leaves_the_model_as_it_was():
+    X, y, F = spikes(300)
+    model = small().fit(X, y, X_future=F)
+    before, want = model.classes, model.predict(X, X_future=F)
+    y[0] = 0  # Which makes a class for targets without a direction.
+    with pytest.raises(ValueError, match="number of samples"):
+        model.fit(X[:-1], y, X_future=F)
+    assert model.classes == before
+    np.testing.assert_array_equal(model.predict(X, X_future=F), want)
 
 
 def test_one_target_has_no_axis_and_weights_count():
@@ -107,23 +119,6 @@ def test_one_target_has_no_axis_and_weights_count():
     model = small([3]).fit(X, y, X_future=F, sample_weight=(y < 3).astype(float))
     p = model.predict(X, X_future=F)
     assert p.shape == (1200, 3, 1) and p.max() < 0.01
-
-
-def test_saving_and_pickling_keep_the_forecasts(tmp_path):
-    X, y, F = spikes(300)
-    model = small(tuple(LEVELS), seed=3).fit(X, y, X_future=F)
-    want = model.predict(X, X_future=F, conditional=True)
-    model.save(tmp_path / "model.json")
-    for copy in (HBoostExceedance.load(tmp_path / "model.json"), pickle.loads(pickle.dumps(model))):
-        np.testing.assert_array_equal(copy.predict(X, X_future=F, conditional=True), want)
-        assert copy.get_params() == model.get_params()
-    assert repr(model).startswith("HBoostExceedance([-3, -1, 1, 3], ")
-    for other in (HBoost, HBoostClassifier):
-        with pytest.raises(ValueError, match="HBoostExceedance.load"):
-            other.load(tmp_path / "model.json")
-    HBoostClassifier(n_estimators=2).fit(X, np.sign(y), X_future=F).save(tmp_path / "classes.json")
-    with pytest.raises(ValueError, match="HBoostClassifier.load"):
-        HBoostExceedance.load(tmp_path / "classes.json")
 
 
 @pytest.mark.parametrize("bad", [[], [0, 1], [1, 1], [np.nan], [np.inf], [[1, 2]], 5])

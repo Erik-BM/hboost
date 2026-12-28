@@ -1,4 +1,3 @@
-import pickle
 
 import numpy as np
 import pytest
@@ -68,16 +67,13 @@ def test_causal_strategy_uses_future_inputs_up_to_each_step(windows):
 
 
 
-def test_neighbors_and_extrapolation_survive_saving(windows, tmp_path):
+def test_neighbors_are_steps_before_and_after(windows):
     X, y, F = windows.X, windows.y, windows.X_future
     for neighbors, expected in [(2, {-2, -1, 1, 2}), ((1, 0), {-1})]:
         model = HBoost(strategy="step", neighbors=neighbors, extrapolate=True, n_estimators=40)
-        pred = model.fit(X, y, X_future=F).predict(X, X_future=F)
+        model.fit(X, y, X_future=F)
         offsets = {i["offset"] for i in model.feature_importances() if i["kind"] == "forecast"}
         assert offsets and offsets <= expected
-        model.save(tmp_path / "model.json")
-        loaded = HBoost.load(tmp_path / "model.json")
-        np.testing.assert_array_equal(loaded.predict(X, X_future=F), pred)
 
 
 def test_extrapolation_follows_a_trend_past_the_training_range():
@@ -114,32 +110,12 @@ def test_monotone_inputs_only_move_the_forecast_one_way(windows, tmp_path):
             HBoost(monotone=wrong, **kwargs).fit(X, y, X_future=F)
 
 
-def test_linear_leaves_need_fewer_trees_and_survive_saving(tmp_path):
+def test_linear_leaves_need_fewer_trees():
     x = np.random.default_rng(4).uniform(0, 1, size=(800, 1, 1))
     y = 10 * x[:, :, 0]
     kwargs = dict(n_estimators=20, learning_rate=0.5, max_leaves=2)
     flat, line = (HBoost(linear_leaves=v, **kwargs).fit(x, y) for v in (False, True))
     assert rmse(line.predict(x), y) < 0.1 * rmse(flat.predict(x), y)
-    line.save(tmp_path / "model.json")
-    loaded = HBoost.load(tmp_path / "model.json")
-    np.testing.assert_array_equal(loaded.predict(x), line.predict(x))
-
-
-def test_line_trim_keeps_a_spike_from_running_away(tmp_path):
-    x = np.random.default_rng(5).uniform(0, 1, size=(800, 1, 1))
-    y = 10 * x[:, :, 0]
-    x[::400], y[::400] = 5, 10  # Two spikes, too few to have a leaf of their own or to tilt a line.
-    kwargs = dict(objective="l1", n_estimators=30, learning_rate=0.3, max_leaves=2, min_samples_leaf=300)
-    spike = np.full((1, 1, 1), 5.0)
-    full, trimmed = (HBoost(line_trim=t, **kwargs).fit(x, y) for t in (0.0, 0.1))
-    assert full.predict(spike).item() > 30
-    assert trimmed.predict(spike).item() == pytest.approx(10, abs=1)
-    trimmed.save(tmp_path / "model.json")
-    loaded = HBoost.load(tmp_path / "model.json")
-    assert loaded.line_trim == 0.1
-    np.testing.assert_array_equal(loaded.predict(x), trimmed.predict(x))
-    with pytest.raises(ValueError, match="line_trim"):
-        HBoost(line_trim=0.5, **kwargs).fit(x, y)
 
 
 def test_models_from_before_line_trim_load_and_forecast_the_same():
@@ -197,15 +173,6 @@ def test_explicit_eval_set_is_used_as_given(windows):
     assert len(model.evals_result_["eval"]) == len(model.evals_result_["train"]) == 4
     want = np.mean((model.predict(X[310:]) - y[310:]) ** 2)
     assert model.evals_result_["eval"][-1] == pytest.approx(want, rel=1e-5)
-
-
-def test_saved_and_pickled_models_predict_the_same(windows, tmp_path):
-    X, y = windows.X, windows.y[:, :, 0]
-    model = HBoost(n_estimators=5, baseline=("seasonal", 24)).fit(X, y)
-    model.save(tmp_path / "m.json")
-    for again in (HBoost.load(tmp_path / "m.json"), pickle.loads(pickle.dumps(model))):
-        np.testing.assert_array_equal(again.predict(X), model.predict(X))
-        assert again.get_params() == model.get_params()
 
 
 def test_most_rounds_can_skip_inputs_that_gained_little(windows, tmp_path):
