@@ -34,8 +34,8 @@ Training on 100 000 windows of 576 inputs, with a Tesla T4 and the 4 threads of 
 | `step`, `neighbors=1` | 286.5 s | 124.7 s | 2.3 times |
 | `causal`, only 5 rounds | 18.2 s | 9.6 s | 1.9 times |
 
-The times are for 50 rounds, without preparing the data. `trajectory` gains less because fitting its leaves, lines above all, takes about half of the time
-and stays on the CPU. To see how much you gain on your machine, run a script from the [repository](https://github.com/Erik-BM/hboost),
+The times are for 50 rounds, without preparing the data. They are from before fitting the leaves became faster, which shortens both.
+To see how much you gain on your machine, run a script from the [repository](https://github.com/Erik-BM/hboost),
 which also compares the forecasts:
 
 ```bash

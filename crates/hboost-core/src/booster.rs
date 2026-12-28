@@ -1644,6 +1644,26 @@ struct Draw<'a, const W: usize> {
     seed: u64,
 }
 
+/// Outputs of a leaf that are fitted together.
+const LANES: usize = 8;
+
+/// What some outputs of a row still lack, and their weights.
+type Lack<const L: usize> = ([f32; L], [f32; L]);
+
+/// A line without its slopes, and how far along it every row of the leaf is, NaN if it does not apply.
+struct Placed {
+    line: Line,
+    z: Vec<f32>,
+}
+
+/// How many parts of the work on a leaf stay together in one thread: all of them if it is small.
+fn alone(n_rows: usize) -> usize {
+    match n_rows < 4096 {
+        true => usize::MAX,
+        false => 1,
+    }
+}
+
 /// Fits the values and lines of the leaves of one tree.
 struct LeafFitter<'a> {
     model: &'a Model,
@@ -1702,18 +1722,45 @@ impl<'a> LeafFitter<'a> {
         }
     }
 
-    /// What output `d` of row `r` still lacks, and its weight.
-    #[inline]
-    fn point(&self, r: usize, d: usize) -> (f32, f32) {
+    /// What the outputs from `first` on still lack in every row, and their weights. After the last
+    /// output there are zeros. A missing target is NaN for quantiles, and otherwise has no weight.
+    fn gather<const L: usize>(&self, rows: &[u32], first: usize) -> Vec<Lack<L>> {
         let targets = self.targets;
+        let quantiles = self.is_quantile();
+        let blank = |(v, w): (f32, f32)| match v.is_nan() && !quantiles {
+            true => (0.0, 0.0),
+            false => (v, w),
+        };
+        let mut out = vec![([0.0; L], [0.0; L]); rows.len()];
         if !self.class_steps.is_empty() {
-            return self.class_steps[r * targets.dims + d];
+            for (&r, (lack, weight)) in rows.iter().zip(&mut out) {
+                let steps = &self.class_steps[r as usize * targets.dims..][..targets.dims];
+                for (l, &step) in steps[first..].iter().take(L).enumerate() {
+                    (lack[l], weight[l]) = blank(step);
+                }
+            }
+            return out;
         }
-        let (nq, width) = (targets.nq, self.model.row_outputs());
-        let (t, o) = targets.outputs[self.stage][d];
-        let y = targets.train.y[r * (width / nq) + t];
-        let w = targets.weight(self.stage, self.bag, r, d / nq);
-        (y - self.pred[r * width + o], w)
+        let outputs = &targets.outputs[self.stage][first..];
+        let outputs = &outputs[..outputs.len().min(L)];
+        let width = self.model.row_outputs();
+        let y_width = width / targets.nq;
+        for (&r, (lack, weight)) in rows.iter().zip(&mut out) {
+            let r = r as usize;
+            let y = &targets.train.y[r * y_width..][..y_width];
+            let pred = &self.pred[r * width..][..width];
+            let given = targets.weights.as_ref().map(|w| &w[r * y_width..]);
+            let bag = (!self.bag.is_empty()).then(|| self.bag[r / targets.steps]);
+            for (l, &(t, o)) in outputs.iter().enumerate() {
+                let w = given.map_or(1.0, |w| w[t]) * bag.unwrap_or(1.0);
+                (lack[l], weight[l]) = blank((y[t] - pred[o], w));
+            }
+        }
+        out
+    }
+
+    fn is_quantile(&self) -> bool {
+        self.model.params.objective.quantile(0).is_some()
     }
 
     fn shrink(&self, h: f64) -> f64 {
@@ -1724,87 +1771,169 @@ impl<'a> LeafFitter<'a> {
         }
     }
 
-    /// The constant of output `d` that fits these residuals best.
-    fn level(&self, d: usize, residuals: impl Iterator<Item = (f32, f32)>) -> f32 {
-        let mut res: Vec<(f32, f32)> = residuals.filter(|(v, _)| !v.is_nan()).collect();
-        let (v, h) = self.model.params.objective.leaf_value(d, &mut res, self.l1);
-        (v * self.shrink(h)) as f32
+    /// The constants of the outputs from `first` on that fit these residuals best.
+    fn levels<const L: usize>(
+        &self,
+        first: usize,
+        points: impl Iterator<Item = Lack<L>> + Clone,
+    ) -> [f32; L] {
+        let objective = &self.model.params.objective;
+        let best = match self.is_quantile() {
+            true => std::array::from_fn(|l| {
+                let of_output = points.clone().map(|(v, w)| (v[l], w[l]));
+                let mut res: Vec<(f32, f32)> = of_output.filter(|p| !p.0.is_nan()).collect();
+                objective.leaf_value(first + l, &mut res, self.l1)
+            }),
+            false => objective.leaf_values(points, self.l1),
+        };
+        best.map(|(v, h)| (v * self.shrink(h)) as f32)
     }
 
-    /// The slope of output `d` over the rows and inputs in `z`, around `value`, and its gain.
-    fn slope(&self, z: &[(u32, f32)], value: f32, d: usize) -> (f64, f64) {
-        let points: Vec<(f32, f32, f32)> = z
-            .iter()
-            .map(|&(r, z)| {
-                let (v, w) = self.point(r as usize, d);
-                (v - value, z, w)
-            })
-            .filter(|p| !p.0.is_nan())
-            .collect();
-        let (b, gain, h) = self.model.params.objective.slope(d, &points);
-        (b * self.shrink(h), gain)
+    /// The slopes of the outputs from `first` on along a line, around `values`, and their gains.
+    fn slopes<const L: usize>(
+        &self,
+        first: usize,
+        lacks: &[Lack<L>],
+        placed: &Placed,
+        values: &[f32; L],
+    ) -> [(f64, f64); L] {
+        let objective = &self.model.params.objective;
+        let points = lacks.iter().zip(&placed.z).filter(|p| !p.1.is_nan());
+        let found = match self.is_quantile() {
+            true => std::array::from_fn(|l| {
+                let of_output = points
+                    .clone()
+                    .map(|((v, w), &z)| (v[l] - values[l], z, w[l]));
+                let points: Vec<_> = of_output.filter(|p| !p.0.is_nan()).collect();
+                objective.quantile_slope(first + l, &points)
+            }),
+            false => objective.slopes(
+                points.map(|((v, w), &z)| (std::array::from_fn(|l| v[l] - values[l]), z, *w)),
+            ),
+        };
+        let sign = self.model.sign(placed.line.col) as f64;
+        found.map(|(b, gain, h)| {
+            let b = b * self.shrink(h);
+            match sign * b < 0.0 {
+                true => (0.0, 0.0),
+                false => (b, gain),
+            }
+        })
     }
 
-    /// The line in `input` for a leaf with these rows and constants: its gain, itself and its
-    /// slopes, if it gains anything.
-    fn line(
+    /// A line in `input` for a leaf with these rows, before its slopes are fitted. `weights` are
+    /// those of the rows, or empty if all are equal.
+    fn place(
         &self,
         rows: &[u32],
-        constants: &[f32],
+        weights: &[f32],
         input: Reach,
         edge: Option<bool>,
-    ) -> Option<(f64, Line, Vec<f32>)> {
-        let targets = self.targets;
-        let values = self.table.values(input.col, rows);
-        let mut line = self.model.place_line(input, edge, &values)?;
-        let z: Vec<(u32, f32)> = rows
-            .iter()
-            .copied()
-            .zip(values)
-            .filter(|&(_, v)| line.applies(v))
-            .map(|(r, v)| (r, v.max(line.range.0).min(line.range.1)))
-            .collect();
+    ) -> Option<Placed> {
+        let mut z = self.table.values(input.col, rows);
+        let mut line = self.model.place_line(input, edge, &z)?;
         let (mut sum, mut total) = (0.0, 0.0);
-        for &(r, v) in &z {
-            let r = r as usize;
-            let given = targets
-                .train
-                .weight
-                .map_or(1.0, |w| targets.row_weight(w, r, self.stage));
-            let w = match self.bag.is_empty() {
-                true => given as f64,
-                false => (given * self.bag[r / targets.steps]) as f64,
-            };
-            sum += w * v as f64;
+        for (i, z) in z.iter_mut().enumerate() {
+            if !line.applies(*z) {
+                *z = f32::NAN;
+                continue;
+            }
+            *z = z.max(line.range.0).min(line.range.1);
+            let w = weights.get(i).map_or(1.0, |&w| w as f64);
+            sum += w * *z as f64;
             total += w;
         }
         line.middle = (sum / total) as f32;
-        let sign = self.model.sign(input.col) as f64;
         // The rest of the leaf stays constant, so a line that starts at the bin's edge must not
         // step back there.
+        let sign = self.model.sign(input.col);
         match edge {
-            Some(true) if sign != 0.0 => line.range.0 = line.middle,
-            Some(false) if sign != 0.0 => line.range.1 = line.middle,
+            Some(true) if sign != 0 => line.range.0 = line.middle,
+            Some(false) if sign != 0 => line.range.1 = line.middle,
             _ => {}
         }
-        let allowed = |(b, gain)| match sign * b < 0.0 {
-            true => (0.0, 0.0),
-            false => (b, gain),
+        Some(Placed { line, z })
+    }
+
+    /// The weights of whole rows in a line's middle; empty if all are equal.
+    fn row_weights(&self, rows: &[u32]) -> Vec<f32> {
+        let targets = self.targets;
+        if targets.train.weight.is_none() && self.bag.is_empty() {
+            return vec![];
+        }
+        let weight = |&r: &u32| {
+            let r = r as usize;
+            let given = targets.train.weight;
+            let given = given.map_or(1.0, |w| targets.row_weight(w, r, self.stage));
+            match self.bag.is_empty() {
+                true => given,
+                false => given * self.bag[r / targets.steps],
+            }
         };
-        let fitted: Vec<(f64, f64)> = (0..targets.dims)
-            .map(|d| allowed(self.slope(&z, constants[d], d)))
+        rows.iter().map(weight).collect()
+    }
+
+    /// Runs `f` with the first output of every block of them, and puts what it returns for each
+    /// output in a row. Large leaves take several threads.
+    fn by_block<T: Send>(
+        &self,
+        n_rows: usize,
+        one: impl Fn(usize) -> Vec<T> + Sync,
+        several: impl Fn(usize) -> Vec<T> + Sync,
+    ) -> Vec<T> {
+        let dims = self.targets.dims;
+        let block = |first: usize| {
+            let mut out = match dims - first {
+                1 => one(first),
+                _ => several(first),
+            };
+            out.truncate(dims - first);
+            out
+        };
+        let firsts = (0..dims.div_ceil(LANES)).into_par_iter().map(|b| b * LANES);
+        let blocks: Vec<Vec<T>> = firsts.with_min_len(alone(n_rows)).map(block).collect();
+        blocks.into_iter().flatten().collect()
+    }
+
+    /// The values of some outputs, and the slope and gain of each along every line.
+    fn fit_block<const L: usize>(
+        &self,
+        rows: &[u32],
+        placed: &[Placed],
+        first: usize,
+    ) -> Vec<(f32, Vec<(f64, f64)>)> {
+        let lacks = self.gather::<L>(rows, first);
+        let values = self.levels(first, lacks.iter().copied());
+        let along = placed.par_iter().with_min_len(alone(rows.len()));
+        let slopes: Vec<[(f64, f64); L]> = along
+            .map(|placed| self.slopes(first, &lacks, placed, &values))
             .collect();
-        let gain: f64 = fitted.iter().map(|f| f.1).sum();
-        let slopes: Vec<f32> = fitted.iter().map(|f| f.0 as f32).collect();
-        (gain > 0.0).then_some((gain, line, slopes))
+        let of_output = |l: usize| (values[l], slopes.iter().map(|s| s[l]).collect());
+        (0..L).map(of_output).collect()
+    }
+
+    /// The values of some outputs once the leaf is tilted.
+    fn fit_tilted<const L: usize>(
+        &self,
+        rows: &[u32],
+        (line, slopes): (&Placed, &[f32]),
+        first: usize,
+    ) -> Vec<f32> {
+        let lacks = self.gather::<L>(rows, first);
+        let slopes: [f32; L] = std::array::from_fn(|l| *slopes.get(first + l).unwrap_or(&0.0));
+        let tilted = lacks.iter().zip(&line.z).map(|(&(v, w), &z)| {
+            let along = match z.is_nan() {
+                true => 0.0,
+                false => z - line.line.middle,
+            };
+            (std::array::from_fn(|l| v[l] - slopes[l] * along), w)
+        });
+        self.levels(first, tilted).to_vec()
     }
 
     /// The values of the leaf with `rows`, which was split on `inputs`, and its best line.
     fn fit(&self, rows: &[u32], inputs: Vec<Reach>) -> LeafFit {
         let linear = self.model.params.linear_leaves;
-        let mut values: Vec<f32> = (0..self.targets.dims)
-            .map(|d| self.level(d, rows.iter().map(|&r| self.point(r as usize, d))))
-            .collect();
         // Every input once, or each of its open ends.
         let ends = |i: Reach| match linear {
             true => vec![(i, None)],
@@ -1814,25 +1943,45 @@ impl<'a> LeafFitter<'a> {
                 .map(|end| (i, Some(end.0)))
                 .collect(),
         };
-        let best = inputs
+        let ends: Vec<(Reach, Option<bool>)> = inputs
             .into_iter()
             .filter(|i| !matches!(i.col, Column::Step | Column::Forecast { .. }))
             .flat_map(ends)
-            .filter_map(|(input, edge)| self.line(rows, &values, input, edge))
+            .collect();
+        let weights = match ends.is_empty() {
+            true => vec![],
+            false => self.row_weights(rows),
+        };
+        let mut placed: Vec<Placed> = ends
+            .into_par_iter()
+            .with_min_len(alone(rows.len()))
+            .filter_map(|(input, edge)| self.place(rows, &weights, input, edge))
+            .collect();
+        let fitted = self.by_block(
+            rows.len(),
+            |first| self.fit_block::<1>(rows, &placed, first),
+            |first| self.fit_block::<LANES>(rows, &placed, first),
+        );
+        let gain = |line: usize| fitted.iter().map(|f| f.1[line].1).sum::<f64>();
+        let best = (0..placed.len())
+            .map(|line| (gain(line), line))
+            .filter(|(gain, _)| *gain > 0.0)
             .reduce(|a, b| if b.0 > a.0 { b } else { a });
-        // A median or quantile moves once the leaf is tilted.
-        if let (true, Some((_, line, slopes))) = (linear, &best) {
-            let along = self.table.values(line.col, rows);
-            for (d, value) in values.iter_mut().enumerate() {
-                let tilted = rows.iter().zip(&along).map(|(&r, &v)| {
-                    let tilt = slopes[d] * line.along(v).unwrap_or(0.0);
-                    let (v, w) = self.point(r as usize, d);
-                    (v - tilt, w)
-                });
-                *value = self.level(d, tilted);
-            }
+        let mut values: Vec<f32> = fitted.iter().map(|f| f.0).collect();
+        let Some((_, best)) = best else {
+            return (values, None);
+        };
+        let slopes: Vec<f32> = fitted.iter().map(|f| f.1[best].0 as f32).collect();
+        let best = placed.swap_remove(best);
+        if linear {
+            // A median or quantile moves once the leaf is tilted.
+            values = self.by_block(
+                rows.len(),
+                |first| self.fit_tilted::<1>(rows, (&best, &slopes), first),
+                |first| self.fit_tilted::<LANES>(rows, (&best, &slopes), first),
+            );
         }
-        (values, best.map(|(_, line, slopes)| (line, slopes)))
+        (values, Some((best.line, slopes)))
     }
 
     fn fit_all(&self, grown: &Grown) -> Vec<LeafFit> {
