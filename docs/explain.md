@@ -1,0 +1,58 @@
+# Explaining forecasts
+
+`explain` splits every forecast into what the inputs contributed to it:
+
+```python
+e = model.explain(X, X_future=F)
+e.base          # (N, T_out, K): the forecast before the model knows any input
+e.values        # (N, T_out, K, inputs): what each input adds to that
+e.inputs        # what the last axis stands for, such as {"kind": "past", "feature": 0}
+e.importance()  # (T_out, K, inputs): the mean size of the contributions, for every step
+```
+
+`base` plus the contributions is the forecast. The contributions are the Shapley values of the trees: what the forecast
+changes when the model gets to know an input, averaged over every order in which it could learn about them. An input that
+the model does not know yet is averaged over the training windows, which count as much as they did in training.
+
+## By feature or by lag
+
+- `by="feature"`, the default, has one contribution for every feature of `X`, then one for every feature of `X_future`. With
+  `neighbors`, one more of the kind `"forecast"` holds the effect of the forecasts of nearby steps.
+- `by="lag"` has one for every entry of `feature_importances()`, in the same order and with the same names, except for the
+  forecast step. They add up to those by feature.
+
+Lags next to each other often say the same. The credit then goes to those that the trees happened to split on, so the
+sum over a feature is more reliable than a single lag. Results by lag can also take much memory: pass few windows at a time.
+
+The forecast step is never an input, although the trees of `strategy="step"` can split on it. Every number is for a given step,
+and `base` differs between steps.
+
+## What adds up
+
+| Setting | `base` plus the contributions is |
+|---|---|
+| By default | the forecast |
+| `transform` | the transformed forecast. Apply the inverse to get the forecast. |
+| `HBoostClassifier`, `HBoostExceedance` | a score for every class. Their softmax is what `predict_proba` returns. |
+| `nonnegative_gaps` | the forecast. What was cut off to keep the targets in order is the last input, of the kind `"gap"`. |
+
+Three settings move a part of the forecast into `base`, where no input gets credit for it:
+
+- With `normalize`, the trees only see how a window differs from its own past. If a series has moved to a higher level, that shows
+  in `base`.
+- A `baseline` is computed from the past of the target, and is all in `base`.
+- So is an `init_score`.
+
+Sorted quantiles and targets take their contributions along: each entry explains the number that `predict` returns there.
+
+## What contributions do not say
+
+They tell what the model used, not what drives the target. An input that only moves together with the real cause can get
+the credit, and an input without credit may still matter if another one says the same.
+
+`feature_importances()` answers yet another question: by how much splits on an input lowered the training loss, over all steps.
+
+## Limits
+
+`Thief` and `Ensembler` have no `explain`. Models saved by version 0.1.0 do not hold what it needs: they forecast as before,
+but have to be trained again to be explained.

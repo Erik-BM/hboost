@@ -28,6 +28,7 @@ nav:
       - combined.md
       - classes.md
       - tuning.md
+      - explain.md
   - examples.md
   - benchmark.md
   - api.md

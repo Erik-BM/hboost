@@ -16,6 +16,7 @@ import numpy as np
 
 from . import _budget, _core, _transform
 from ._encode import Categorical, Encoders
+from ._explain import Explanation, grouped
 from ._scale import KINDS, Scaler
 from ._windows import compact, overlap, without
 
@@ -440,6 +441,61 @@ class HBoost:
         """Forecasts laid out like the training ``y``, plus a last axis for ``quantiles``. A model
         that was trained from an ``init_score`` needs one here too."""
         model = self._fitted()
+        inputs, levels, full = self._prepared(X, X_future, init_score)
+        out = model.predict(*inputs, self._threads()).reshape(*full, *self._last_axis())
+        if levels is not None and not self._labels:
+            out = self._scaler.restore(out, levels)
+        if self.transform is not None:
+            out = _transform.restore(self.transform, out)
+        out = self._sorted(out)
+        return out.reshape(self._outer(full) + out.shape[3:])
+
+    def explain(
+        self,
+        X: np.ndarray,
+        *,
+        X_future: np.ndarray | None = None,
+        init_score: np.ndarray | None = None,
+        by: str = "feature",
+    ) -> Explanation:
+        """What every input adds to the forecasts that ``predict`` makes from the same arguments.
+
+        The contributions are the Shapley values of the trees. ``base`` plus their sum is the forecast; with
+        ``transform`` that holds for the transformed target, and for classes the sum is a score, whose softmax
+        is the probability. ``by="feature"`` has one contribution for every feature of ``X`` and then of
+        ``X_future``, and ``by="lag"`` one for every entry of ``feature_importances()``, in that order but
+        without the forecast step. The latter can take much memory, so pass few windows at a time.
+
+        ``importance()`` of the result averages the size of the contributions over the windows, for every step
+        of the horizon.
+        """
+        model = self._fitted()
+        named, groups = grouped(self.feature_importances(), self._sizes, by)
+        inputs, levels, full = self._prepared(X, X_future, init_score)
+        got = model.explain(*inputs, groups, len(named), self._threads())
+        shape = (*full, *self._last_axis())
+        base, forecast = (a.reshape(shape) for a in got[::2])
+        values = got[1].reshape(*shape, len(named))
+        if levels is not None and not self._labels:
+            scale = levels[1][:, self._scaler.targets]
+            values *= scale.reshape(len(scale), 1, -1, *[1] * (values.ndim - 3)).astype(np.float32)
+            base, forecast = (self._scaler.restore(a, levels) for a in (base, forecast))
+        if self.nonnegative_gaps:
+            gap = forecast - base - values.sum(axis=-1)
+            named, values = [*named, {"kind": "gap"}], np.concatenate([values, gap[..., None]], axis=-1)
+        sign = _ORDERS[self.target_order]
+        # ``predict`` sorts the targets, so what belongs to them moves along. With ``nonnegative_gaps`` they are
+        # in order, and only rounding could swap those that are equal.
+        if sign and not self.nonnegative_gaps:
+            order = np.argsort(sign * forecast, axis=2, kind="stable")
+            base = np.take_along_axis(base, order, axis=2)
+            values = np.take_along_axis(values, order[..., None], axis=2)
+        outer = self._outer(full) + base.shape[3:]
+        return Explanation(base.reshape(outer), values.reshape(*outer, len(named)), named)
+
+    def _prepared(self, X: np.ndarray, X_future: np.ndarray | None, init_score: np.ndarray | None) -> tuple:
+        """What the core needs for a forecast, the center and scale of every window if the model normalises,
+        and the ``(N, T_out, K)`` shape of the forecast."""
         X = _samples(X, "X", self._table, self.missing)
         full = (len(X), *self._shape)
         init = self._starts(init_score, self._outer(full), full)
@@ -449,21 +505,14 @@ class HBoost:
             X, X_future = self._encoders.apply(X, X_future)
         if self.transform is not None:
             X = self._forward(X, self._shape[1])
-        scaler = self._scaler
+        scaler, levels = self._scaler, None
         if scaler is not None:
             levels = scaler.levels(X)
             X, X_future = self._scaled_inputs(scaler, levels, X, X_future, self._shape[0])
             if init is not None and not self._labels:
                 init = scaler.shrink(init, levels)
         ahead = None if X_future is None else compact(X_future)
-        flat = model.predict(compact(X), ahead, None if init is None else _flat(init), self._threads())
-        out = flat.reshape(len(X), *self._shape, *self._last_axis())
-        if scaler is not None and not self._labels:
-            out = scaler.restore(out, levels)
-        if self.transform is not None:
-            out = _transform.restore(self.transform, out)
-        out = self._sorted(out)
-        return out.reshape(self._outer(full) + out.shape[3:])
+        return (compact(X), ahead, None if init is None else _flat(init)), levels, full
 
     def _outer(self, shape: tuple[int, ...]) -> tuple[int, ...]:
         """How ``(N, T_out, K)`` targets look to the user."""

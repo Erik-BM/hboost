@@ -192,12 +192,12 @@ struct Used {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Model {
-    params: Params,
+    pub(crate) params: Params,
     length: usize,
     n_features: usize,
     n_future: usize,
     horizon: usize,
-    n_targets: usize,
+    pub(crate) n_targets: usize,
     /// Raw channels first, then rolling ones, then raw ones again with a single set of edges
     /// for seasonal columns (from `seasonal_from` on; the first ones if they already qualify).
     past: Vec<BinnedChannel>,
@@ -206,7 +206,7 @@ pub struct Model {
     /// Constant per output of a tree row, added to the baseline.
     bias: Vec<f32>,
     /// Round by round, `trees_per_round` each.
-    trees: Vec<Tree>,
+    pub(crate) trees: Vec<Tree>,
     /// With `neighbors`, the bins of each output's forecast before every round.
     forecast_bins: Vec<Vec<Binner>>,
     /// Whether every forecast needs starting values.
@@ -331,17 +331,17 @@ impl Model {
         Ok(model)
     }
 
-    fn n_quantiles(&self) -> usize {
+    pub(crate) fn n_quantiles(&self) -> usize {
         self.params.objective.n_quantiles()
     }
 
     /// Outputs per window.
-    fn outputs(&self) -> usize {
+    pub(crate) fn outputs(&self) -> usize {
         self.horizon * self.n_targets * self.n_quantiles()
     }
 
     /// Tree rows per window.
-    fn rows_per_window(&self) -> usize {
+    pub(crate) fn rows_per_window(&self) -> usize {
         match self.params.strategy {
             Strategy::Trajectory | Strategy::Causal => 1,
             Strategy::Step => self.horizon,
@@ -349,7 +349,7 @@ impl Model {
     }
 
     /// Outputs per tree row.
-    fn row_outputs(&self) -> usize {
+    pub(crate) fn row_outputs(&self) -> usize {
         self.outputs() / self.rows_per_window()
     }
 
@@ -365,7 +365,7 @@ impl Model {
             .collect()
     }
 
-    fn trees_per_round(&self) -> usize {
+    pub(crate) fn trees_per_round(&self) -> usize {
         let steps = match self.params.strategy {
             Strategy::Causal => self.horizon,
             _ => 1,
@@ -374,12 +374,12 @@ impl Model {
     }
 
     /// Outputs that one tree predicts per row, i.e. the size of a leaf.
-    fn leaf_outputs(&self) -> usize {
+    pub(crate) fn leaf_outputs(&self) -> usize {
         self.row_outputs() / self.trees_per_round()
     }
 
     /// First step and first target that the `stage`-th tree of a round predicts.
-    fn stage_start(&self, stage: usize) -> (usize, usize) {
+    pub(crate) fn stage_start(&self, stage: usize) -> (usize, usize) {
         match (self.params.strategy, self.params.chain) {
             (Strategy::Causal, true) => (stage / self.n_targets, stage % self.n_targets),
             (Strategy::Causal, false) => (stage, 0),
@@ -398,7 +398,7 @@ impl Model {
     }
 
     /// What a change of target `from` is for target `to`, each in units of its own size.
-    fn exchange(&self, from: usize, to: usize) -> f32 {
+    pub(crate) fn exchange(&self, from: usize, to: usize) -> f32 {
         match self.sizes.is_empty() {
             true => 1.0,
             false => self.sizes[from] / self.sizes[to],
@@ -605,7 +605,7 @@ impl Model {
     }
 
     /// `change`s every value, `per` of them for each target, by the size of its target.
-    fn resize(&self, values: &mut [f32], per: usize, change: impl Fn(f32, f32) -> f32) {
+    pub(crate) fn resize(&self, values: &mut [f32], per: usize, change: impl Fn(f32, f32) -> f32) {
         if !self.sizes.is_empty() {
             for (at, v) in values.iter_mut().enumerate() {
                 *v = change(*v, self.sizes[at / per % self.n_targets]);
@@ -660,7 +660,7 @@ impl Model {
     }
 
     /// Forecast before any tree, one value per (window, step, target, quantile).
-    fn start(&self, x: &Windows, init: Option<&[f32]>) -> Vec<f32> {
+    pub(crate) fn start(&self, x: &Windows, init: Option<&[f32]>) -> Vec<f32> {
         if let Some(init) = init {
             let mut init = init.to_vec();
             self.resize(&mut init, self.n_quantiles(), |v, size| v / size);
@@ -1042,7 +1042,11 @@ impl Model {
             values: vec![],
             lines: vec![],
             slopes: vec![],
+            weights: vec![],
         };
+        let weight = |rows: &Vec<u32>| rows.iter().map(|&r| hess[r as usize] as f64).sum();
+        let weights: Vec<f64> = grown.leaves.iter().map(weight).collect();
+        tree.weights = weights.iter().map(|&w| w as f32).collect();
         let lines = leaves.iter().any(|l| l.1.is_some());
         for (values, line) in leaves {
             let shrunk = |v: Vec<f32>| v.into_iter().map(|v| v * rate);
@@ -1054,8 +1058,6 @@ impl Model {
             }
         }
         if self.params.constrained() {
-            let weight = |rows: &Vec<u32>| rows.iter().map(|&r| hess[r as usize] as f64).sum();
-            let weights: Vec<f64> = grown.leaves.iter().map(weight).collect();
             enforce(&mut tree, dims, &weights, &|col| self.sign(col));
         }
         tree
@@ -1266,6 +1268,19 @@ impl Model {
         future: Option<&Windows>,
         init: Option<&[f32]>,
     ) -> Result<Vec<f32>> {
+        self.check_forecast(x, future, init)?;
+        // From inside the pool, the many small parallel steps below need no hand-over each, which
+        // would otherwise be most of the time for a few windows.
+        Ok(rayon::scope(|_| self.forecast(x, future, init)))
+    }
+
+    /// Whether a forecast can be made from these inputs.
+    pub(crate) fn check_forecast(
+        &self,
+        x: &Windows,
+        future: Option<&Windows>,
+        init: Option<&[f32]>,
+    ) -> Result<()> {
         self.check_inputs(x, future)?;
         ensure!(
             init.is_some() || !self.needs_init,
@@ -1287,13 +1302,35 @@ impl Model {
                 "starting values must be finite"
             );
         }
-        // From inside the pool, the many small parallel steps below need no hand-over each, which
-        // would otherwise be most of the time for a few windows.
-        Ok(rayon::scope(|_| self.forecast(x, future, init)))
+        Ok(())
     }
 
     /// `predict_from` for inputs that have been checked.
     fn forecast(&self, x: &Windows, future: Option<&Windows>, init: Option<&[f32]>) -> Vec<f32> {
+        let mut pred = self.replay(x, future, init, &mut |_, _| {});
+        if self.params.objective.is_classes() {
+            pred.par_chunks_mut(self.n_quantiles())
+                .with_min_len(1024)
+                .for_each(softmax);
+        } else if self.n_quantiles() > 1 {
+            // Quantiles are fitted independently; sorting removes crossings.
+            pred.par_chunks_mut(self.n_quantiles())
+                .with_min_len(1024)
+                .for_each(|q| q.sort_unstable_by(f32::total_cmp));
+        }
+        self.resize(&mut pred, self.n_quantiles(), |v, size| v * size);
+        pred
+    }
+
+    /// The start and all trees added up. `visit` sees every stretch of rounds whose trees read the
+    /// same table, together with that table.
+    pub(crate) fn replay(
+        &self,
+        x: &Windows,
+        future: Option<&Windows>,
+        init: Option<&[f32]>,
+        visit: &mut dyn FnMut(&Table, std::ops::Range<usize>),
+    ) -> Vec<f32> {
         let mut used = Used {
             past: vec![false; self.past.len()],
             future: vec![false; self.future.len()],
@@ -1320,7 +1357,7 @@ impl Model {
                 self.add_stage(table, &trees[rounds.clone()], stage, pred);
             }
         };
-        let mut done = 0;
+        let (mut done, mut visited) = (0, 0);
         for round in 0..self.n_rounds() {
             // Trees that read neighbours need the forecast as it was before their round.
             let reads = |n: &Node| matches!(n.col, Column::Forecast { .. });
@@ -1332,40 +1369,43 @@ impl Model {
                 done = round;
             }
             if reads {
+                visit(&table, visited..round);
+                visited = round;
                 table.set_forecasts(&pred, &self.forecast_bins[round]);
             }
         }
+        visit(&table, visited..self.n_rounds());
         add(&table, done..self.n_rounds(), &mut pred);
-        if self.params.objective.is_classes() {
-            pred.par_chunks_mut(self.n_quantiles())
-                .with_min_len(1024)
-                .for_each(softmax);
-        } else if self.n_quantiles() > 1 {
-            // Quantiles are fitted independently; sorting removes crossings.
-            pred.par_chunks_mut(self.n_quantiles())
-                .with_min_len(1024)
-                .for_each(|q| q.sort_unstable_by(f32::total_cmp));
-        }
-        self.resize(&mut pred, self.n_quantiles(), |v, size| v * size);
         pred
     }
 
     /// Total gain and split count per split feature, largest gain first.
     pub fn importance(&self) -> Vec<Importance> {
+        self.used_columns().into_iter().map(|(_, i)| i).collect()
+    }
+
+    /// The columns that some tree splits on, in the order of `importance`.
+    pub(crate) fn used_columns(&self) -> Vec<(Column, Importance)> {
         let mut total: HashMap<Column, (f64, usize)> = HashMap::new();
         for node in self.trees.iter().flat_map(|t| &t.nodes) {
             let entry = total.entry(node.col).or_default();
             *entry = (entry.0 + node.gain, entry.1 + 1);
         }
-        let mut out: Vec<Importance> = total
+        let mut out: Vec<(Column, Importance)> = total
             .into_iter()
-            .map(|(col, (gain, splits))| Importance {
-                feature: self.describe(col),
-                gain,
-                splits,
+            .map(|(col, (gain, splits))| {
+                let feature = self.describe(col);
+                (
+                    col,
+                    Importance {
+                        feature,
+                        gain,
+                        splits,
+                    },
+                )
             })
             .collect();
-        out.sort_by(|a, b| {
+        out.sort_by(|(_, a), (_, b)| {
             b.gain
                 .total_cmp(&a.gain)
                 .then_with(|| format!("{:?}", a.feature).cmp(&format!("{:?}", b.feature)))

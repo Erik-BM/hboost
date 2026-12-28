@@ -96,6 +96,7 @@ Every topic has a page in [`docs/`](https://github.com/Erik-BM/hboost/tree/main/
 | `Thief` and `Ensembler` | [Combined models](https://github.com/Erik-BM/hboost/blob/main/docs/combined.md) | [combined_models.py](https://github.com/Erik-BM/hboost/blob/main/examples/combined_models.py) |
 | `HBoostClassifier` and `HBoostExceedance` | [Forecasting classes](https://github.com/Erik-BM/hboost/blob/main/docs/classes.md) | [classes.py](https://github.com/Erik-BM/hboost/blob/main/examples/classes.py) |
 | Training for a given time, tuning the parameters | [Training time and tuning](https://github.com/Erik-BM/hboost/blob/main/docs/tuning.md) | [tuning.py](https://github.com/Erik-BM/hboost/blob/main/examples/tuning.py) |
+| Why a forecast came out as it did | [Explaining forecasts](https://github.com/Erik-BM/hboost/blob/main/docs/explain.md) | [explain.py](https://github.com/Erik-BM/hboost/blob/main/examples/explain.py) |
 
 ```bash
 python examples/quickstart.py
@@ -109,7 +110,7 @@ The docstrings hold the API reference: `help(HBoost)`.
 L2, L1, Huber, MAPE and multi-quantile losses (`objective="quantile", quantiles=[0.1, 0.5, 0.9]`, sorted
 so they never cross), missing inputs and targets, weights for every target, callbacks, `n_jobs` to limit the threads,
 `save`/`load` as JSON, and pickling. `feature_importances_` has one number per input feature and
-`feature_importances()` one per lag. MAPE divides by the size of the target, or by 1 for smaller ones, so
+`feature_importances()` one per lag, and `explain` splits every forecast into what the inputs contributed. MAPE divides by the size of the target, or by 1 for smaller ones, so
 targets should be well above 1.
 
 `X` can also be a plain `(N, F)` table with `(N,)` or `(N, K)` targets, for problems without a time axis.
