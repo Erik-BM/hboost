@@ -23,10 +23,13 @@ loss, strategy and parameter works.
 Every boosting round runs on the GPU, whatever the loss, strategy and parameters are. The binned inputs, targets and forecasts are
 copied there once. The CPU only chooses among the best splits of each input and puts the trees together.
 
-Preparing the data stays on the CPU, and so does the loss of the data that early stopping watches. On the machine below,
+Preparing the data stays on the CPU, and so does the loss of the data that early stopping watches. On the first machine below,
 `trajectory` was faster on the GPU from 1000 windows on. Next to a faster CPU, small data may train faster without it.
 
-Training on 100 000 windows of 576 inputs, with a Tesla T4 and the 4 threads of the slow CPU next to it:
+Training on 100 000 windows of 576 inputs with a horizon of 24 steps, in a Kaggle notebook:
+
+- **GPU:** NVIDIA Tesla T4 with 16 GB, driver 580.178.04
+- **CPU:** Intel Xeon at 2.0 GHz, 4 threads
 
 | Model | CPU | GPU | |
 |---|---|---|---|
@@ -45,7 +48,14 @@ Training on 100 000 windows of 576 inputs, with a Tesla T4 and the 4 threads of 
 The times are for 50 rounds, without preparing the data. `"mape"` and quantiles gain least because their leaves need medians, which
 take the GPU several passes over the data.
 
-A better CPU narrows the gap: 4 cores of another server, without any GPU, took about 5 s for `trajectory` and 22 s for `step`.
+The CPU of that notebook is slow, and a better one narrows the gap. This is the same T4 next to 4 virtual cores of a newer server without a
+GPU, an Intel Xeon of the fifth generation (Emerald Rapids) at 2.1 GHz:
+
+| Model | CPU | GPU | |
+|---|---|---|---|
+| `trajectory` | 5.9 s | 1.2 s | 5 times as fast |
+| `step` | 24.2 s | 2.7 s | 9 times |
+
 To see how much you gain on your machine, run a script from the [repository](https://github.com/Erik-BM/hboost),
 which also compares the forecasts:
 
