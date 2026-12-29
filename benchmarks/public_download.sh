@@ -1,5 +1,5 @@
 #!/bin/bash
-# The datasets of public.py, about 550 MB, into benchmarks/data/public.
+# The datasets of public.py, about 450 MB, into benchmarks/data/public.
 set -e
 cd "$(dirname "$0")" && mkdir -p data/public && cd data/public && mkdir -p ett lai nhits/x m4 epf retail
 get() { [ -s "$1" ] || curl -sfL -o "$1" "$2"; }
