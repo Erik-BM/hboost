@@ -37,8 +37,22 @@ pip install hboost
 [releases on GitHub](https://github.com/Erik-BM/hboost/releases). To build from source, install a Rust toolchain and
 run `pip install .` in a clone of the repository.
 
-`pip install "hboost[cuda]"` adds the [GPU build](https://hboost.readthedocs.io/en/latest/gpu/) `hboost-cuda`, which trains on an NVIDIA GPU
-under Linux.
+### Optional: train on a GPU
+
+With many windows, an NVIDIA GPU makes training faster. Add the GPU build, and choose the device:
+
+```bash
+pip install "hboost[cuda]"
+```
+
+```python
+model = HBoost(device="cuda")   # the default is "cpu"
+```
+
+With 100,000 windows, a Tesla T4 was 5 times as fast as 4 cores of a recent server for `strategy="trajectory"`, and 9 times for
+`"step"`. Every loss, strategy and parameter works, and forecasting does not need the GPU. It takes 64-bit Linux
+on x86, a GPU from 2018 (Turing) or newer and driver 525 or newer, but no CUDA toolkit.
+[Training on a GPU](https://hboost.readthedocs.io/en/latest/gpu/) has the details and more times.
 <!-- --8<-- [end:install] -->
 
 ## How it uses the time axis
