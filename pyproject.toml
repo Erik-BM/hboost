@@ -27,6 +27,7 @@ requires-python = ">=3.10"
 dependencies = ["numpy>=1.24"]
 
 [project.optional-dependencies]
+cuda = ["hboost-cuda"]  # From packages/cuda, released together with hboost.
 tune = ["scikit-learn>=1.2", "optuna>=3"]
 
 [project.urls]

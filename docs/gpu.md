@@ -1,10 +1,10 @@
 # Training on a GPU
 
-hBoost has a build for NVIDIA GPUs, the package `hboost-cuda`. You install it next to `hboost`, which stays as small as it is.
+hBoost has a build for NVIDIA GPUs, the package `hboost-cuda`. This installs it next to `hboost`:
 
-**Only in nightly builds for now:** `hboost-cuda` is not on PyPI yet. Download the wheels of `hboost` and `hboost_cuda` for Linux on
-x86 from the same nightly build among the [releases on GitHub](https://github.com/Erik-BM/hboost/releases), and install both with
-`pip install *.whl`.
+```bash
+pip install "hboost[cuda]"
+```
 
 With many windows, training is faster on an NVIDIA GPU:
 
@@ -76,8 +76,8 @@ without a GPU or `hboost-cuda`.
 
 hBoost never changes to the CPU by itself. `fit` raises an error and leaves the model as it was:
 
-- `ImportError` if `hboost-cuda` is missing or has another version than `hboost`. Install both
-  from the same nightly build.
+- `ImportError` if `hboost-cuda` is missing or has another version than `hboost`.
+  `pip install --upgrade hboost hboost-cuda` installs the newest version of both.
 - `RuntimeError` if there is no driver or GPU, or if the GPU fails or runs out of memory during training. It holds
 
     - the series, with 5 bytes per value,
