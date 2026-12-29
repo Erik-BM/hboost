@@ -75,6 +75,11 @@ impl Model {
         Some(line)
     }
 
+    /// How many of the `n` rows that a line covers it stays flat for at either end.
+    pub(crate) fn trimmed(&self, n: usize) -> usize {
+        (n as f64 * self.params.line_trim) as usize
+    }
+
     /// Makes a line in `input` reach from the value `low` to `high`. In an outermost bin it may leave
     /// that range, by as much as that reaches into the bin.
     pub(crate) fn stretch(&self, line: &mut Line, input: Reach, low: f32, high: f32) {
@@ -111,7 +116,7 @@ impl Model {
             return None;
         }
         // The line reaches the most extreme rows that are not trimmed.
-        let (low, high) = match (n as f64 * self.params.line_trim) as usize {
+        let (low, high) = match self.trimmed(n) {
             0 => (
                 covered().fold(f32::MAX, f32::min),
                 covered().fold(f32::MIN, f32::max),

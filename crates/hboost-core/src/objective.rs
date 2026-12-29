@@ -366,7 +366,7 @@ pub(crate) fn level_of(sum: f64, total: f64, penalty: f64) -> (f64, f64) {
 }
 
 /// Weight up to and including the quantile `q`, a little less to allow for rounding.
-fn quantile_goal(q: f32, total: f64) -> f64 {
+pub(crate) fn quantile_goal(q: f32, total: f64) -> f64 {
     q as f64 * total * (1.0 - 1e-7)
 }
 

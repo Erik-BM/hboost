@@ -1,86 +1,110 @@
-// Everything a tree needs besides its histograms: gradients, splits, rows, leaves, forecasts and loss.
+// Everything a tree needs besides its histograms and leaves: gradients, splits, rows, forecasts and loss.
 //
 // Sums of floating point numbers are added up in a fixed order, so every run gives the same model: a
 // thread has its own share of a block, the shares are added one after the other, and the CPU adds up the
-// blocks. Structs mirror those in train.rs.
+// blocks.
 
-typedef unsigned char u8;
-typedef unsigned int u32;
-typedef unsigned long long u64;
-typedef long long i64;
-
-#define THREADS 256
-// Outputs that one block of the kernels for leaves does.
-#define LANES 4
-
-// The input of window `i` is at `first + i * stride`.
-struct Slot {
-    u64 first;
-    u64 stride;
-};
+#include "common.h"
 
 // Which side of a node the bins of a column go to.
 struct Question {
     Slot slot;
     u32 threshold;
     u32 missing_left;
-};
-
-static __device__ __forceinline__ bool goes_left(const u8 *bins, const Question &q, u32 window) {
-    const u32 bin = bins[q.slot.first + window * q.slot.stride];
-    return bin == 0 ? q.missing_left != 0 : bin <= q.threshold;
-}
-
-static __device__ __forceinline__ float clamp(float v, float limit) {
-    return v > limit ? limit : v < -limit ? -limit : v;
-}
-
-// Adds up what every thread of the block has in `own`, of which each thread does a few. The first ones
-// are the largest instead, if `largest` says so.
-template <int K>
-static __device__ __forceinline__ void gather(const double *own, double *out, int largest = 0) {
-    __shared__ double parts[K][THREADS];
-    for (int k = 0; k < K; k++) {
-        parts[k][threadIdx.x] = own[k];
-    }
-    __syncthreads();
-    for (u32 k = threadIdx.x; k < K; k += blockDim.x) {
-        double all = parts[k][0];
-        for (u32 t = 1; t < blockDim.x; t++) {
-            const double part = parts[k][t];
-            all = (int)k >= largest ? all + part : part > all ? part : all;
-        }
-        out[k] = all;
-    }
-}
-
-// Targets, forecasts and weights, a row of `width` for every window.
-struct Targets {
-    const float *y;
-    const float *pred;
-    // Null if all targets, or all windows, count the same.
-    const float *weight;
-    const float *bag;
-    // Where the outputs of the tree are in a row.
-    const u32 *outputs;
-    u32 width;
-    u32 dims;
-    // What residuals are cut off at.
-    float delta;
+    u32 steps;
     u32 unused;
 };
 
-static __device__ __forceinline__ float weight_of(const Targets &t, u32 window, u64 at) {
-    const float given = t.weight ? t.weight[at] : 1.0f;
-    return t.bag ? given * t.bag[window] : given;
+static __device__ __forceinline__ bool goes_left(const u8 *bins, const Question &q, u32 row) {
+    const u32 bin = bins[place_of_row(q.slot, q.steps, row)];
+    return bin == 0 ? q.missing_left != 0 : bin <= q.threshold;
+}
+
+// Objective::Classes in params.rs. `strength` is the gamma or mu of its loss.
+struct Classes {
+    const float *weights;
+    u32 kind;
+    float strength;
+};
+
+#define LOG_LOSS 0
+#define FOCAL 1
+#define OPPOSITE_PENALTY 2
+#define WRONG_SIDE 3
+
+// Logarithm of the sum of the exponentials.
+static __device__ __forceinline__ float normaliser(const float *scores, u32 n) {
+    float top = scores[0];
+    for (u32 c = 1; c < n; c++) {
+        top = scores[c] > top ? scores[c] : top;
+    }
+    float sum = 0.0f;
+    for (u32 c = 0; c < n; c++) {
+        sum += expf(scores[c] - top);
+    }
+    return top + logf(sum);
+}
+
+// `Objective::class_terms` for every target of a tree: the first and second derivative by the score of each
+// class. Those of missing targets are zero.
+extern "C" __global__ void class_terms(Targets t, Classes classes, u32 n, float *terms) {
+    const u32 row = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= n) {
+        return;
+    }
+    const u32 k = t.each;
+    terms += (u64)row * t.dims * 2;
+    for (u32 d = 0; d < t.dims; d += k, terms += 2 * k) {
+        const float target = t.y[(u64)row * t.y_width + t.targets[d]];
+        if (target != target) {
+            for (u32 c = 0; c < 2 * k; c++) {
+                terms[c] = 0.0f;
+            }
+            continue;
+        }
+        const float *scores = t.pred + (u64)row * t.width + t.outputs[d];
+        const u32 y = (u32)target;
+        const float total = normaliser(scores, k), weight = classes.weights[y];
+        float pull = 1.0f, mu = 0.0f, wrong_p = 0.0f, both = 0.0f;
+        u32 wrong = k;
+        if (classes.kind == FOCAL) {
+            const float gamma = classes.strength, p = expf(scores[y] - total);
+            const float rest = 1.0f - p > 1e-6f ? 1.0f - p : 1e-6f;
+            pull = powf(rest, gamma) - gamma * p * powf(rest, gamma - 1.0f) * (scores[y] - total);
+        } else if (classes.kind != LOG_LOSS && y != 1) {
+            mu = classes.strength;
+            wrong = 2 - y;
+            wrong_p = expf(scores[wrong] - total);
+            const float right[2] = {scores[1], scores[y]};
+            both = normaliser(right, 2);
+        }
+        for (u32 c = 0; c < k; c++) {
+            const float own = expf(scores[c] - total);
+            float g = pull * (own - (c == y ? 1.0f : 0.0f));
+            float h = pull * own * (1.0f - own);
+            if (wrong < k) {
+                // How fast the penalty on the wrong side grows with this score.
+                float push;
+                if (classes.kind == OPPOSITE_PENALTY) {
+                    push = wrong_p * ((c == wrong ? 1.0f : 0.0f) - own);
+                } else {
+                    push = c == wrong ? wrong_p : -wrong_p * expf(scores[c] - both);
+                }
+                g += mu * push;
+                h *= 1.0f + mu;
+            }
+            terms[2 * c] = weight * g;
+            terms[2 * c + 1] = weight * (h > 1e-6f ? h : 1e-6f);
+        }
+    }
 }
 
 // `grad` has a block of `n` numbers for each axis of the sketch, and one for the weights.
 template <int W>
-static __device__ __forceinline__ void gradients(const Targets &t, const float *hess,
-                                                 const float *projection, u32 n, float *grad) {
-    const u32 window = blockIdx.x * blockDim.x + threadIdx.x;
-    if (window >= n) {
+static __device__ __forceinline__ void gradients(const Targets &t, const float *hess, const float *projection,
+                                                 u32 n, float *grad) {
+    const u32 row = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= n) {
         return;
     }
     float out[W];
@@ -88,20 +112,22 @@ static __device__ __forceinline__ void gradients(const Targets &t, const float *
         out[k] = 0.0f;
     }
     for (u32 d = 0; d < t.dims; d++) {
-        const u64 at = (u64)window * t.width + t.outputs[d];
+        const u64 at = (u64)row * t.y_width + t.targets[d];
         const float y = t.y[at];
         if (y != y) {
             continue;
         }
-        const float g = weight_of(t, window, at) * clamp(t.pred[at] - y, t.delta);
+        const float own = t.terms ? t.terms[((u64)row * t.dims + d) * 2]
+                                  : gradient_of(t, t.pred[(u64)row * t.width + t.outputs[d]] - y, d);
+        const float g = weight_of(t, row, at) * own;
         for (int k = 0; k < W; k++) {
             out[k] += g * projection[d * W + k];
         }
     }
     for (int k = 0; k < W; k++) {
-        grad[(u64)k * n + window] = out[k];
+        grad[(u64)k * n + row] = out[k];
     }
-    grad[(u64)W * n + window] = t.bag ? hess[window] * t.bag[window] : hess[window];
+    grad[(u64)W * n + row] = t.bag ? hess[row] * t.bag[row / t.steps] : hess[row];
 }
 
 // For every `chunk` of the rows the largest value of each axis and of the weights, then the sum of the
@@ -140,17 +166,17 @@ struct Scales {
 // The integers that histograms add up: the closest ones to the scaled values, and the count.
 template <int W>
 static __device__ __forceinline__ void quantize(const float *grad, u32 n, const Scales &scales, u32 *values) {
-    const u32 window = blockIdx.x * blockDim.x + threadIdx.x;
-    if (window >= n) {
+    const u32 row = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= n) {
         return;
     }
     // At this size, the last bit of a number stands for one.
     const double shift = 6755399441055744.0;
     for (int k = 0; k <= W; k++) {
-        const u64 at = (u64)k * n + window;
+        const u64 at = (u64)k * n + row;
         values[at] = (u32)__double2loint(grad[at] * scales.of[k] + shift);
     }
-    values[(u64)(W + 1) * n + window] = (u32)scales.of[W + 1];
+    values[(u64)(W + 1) * n + row] = (u32)scales.of[W + 1];
 }
 
 // How splits are found, for the tree and for up to two leaves.
@@ -168,8 +194,23 @@ struct Search {
     u64 seed[2];
     u32 wanted[2];
     u32 columns;
-    u32 max_bins;
+    // The first ones are constant within a window. Those have room for `window_bins` bins each in a histogram,
+    // and the others behind them for `step_bins`.
+    u32 windowed;
+    u32 window_bins;
+    u32 step_bins;
 };
+
+// Where the bins of a column start in a histogram.
+static __device__ __forceinline__ u64 start_of(const Search &s, u32 col) {
+    return col < s.windowed ? (u64)col * s.window_bins
+                            : (u64)s.windowed * s.window_bins + (u64)(col - s.windowed) * s.step_bins;
+}
+
+// The most bins that a column has.
+static __device__ __forceinline__ u32 room_of(const Search &s) {
+    return s.step_bins > s.window_bins ? s.step_bins : s.window_bins;
+}
 
 struct Found {
     double gain;
@@ -295,7 +336,7 @@ extern __shared__ i64 room[];
 // Puts the sums of a leaf there, and its score.
 template <int W>
 static __device__ __forceinline__ void add_up(const Search &s, const i64 *cells, u32 n_bins, double *score) {
-    const u32 V = W + 2, n = s.max_bins;
+    const u32 V = W + 2, n = room_of(s);
     for (u32 b = threadIdx.x; b < n_bins; b += blockDim.x) {
         for (u32 k = 0; k < V; k++) {
             room[k * n + b] = cells[b * V + k];
@@ -365,7 +406,7 @@ static __device__ __forceinline__ u32 choose(const Search &s, const double *gain
 template <int W>
 static __device__ void best_threshold(const Search &s, const i64 *cells, u32 n_bins, int sign, double noise,
                                       u64 seed, Found *found) {
-    const u32 V = W + 2, n = s.max_bins;
+    const u32 V = W + 2, n = room_of(s);
     double *gains = (double *)room + V * n, *keys = gains + 2 * n, *score = keys + 2 * n;
     add_up<W>(s, cells, n_bins, score);
     const double parent = *score;
@@ -431,11 +472,11 @@ template <int W>
 static __device__ __forceinline__ void search(const Search &s, const i64 *own, i64 *parent, const u32 *n_bins,
                                               const int *signs, Found *found) {
     const u32 col = blockIdx.x, V = W + 2;
-    const u64 first = (u64)col * s.max_bins * V;
+    const u64 first = start_of(s, col) * V;
     own += first;
     if (parent) {
         parent += first;
-        for (u32 b = threadIdx.x; b < s.max_bins; b += blockDim.x) {
+        for (u32 b = threadIdx.x; b < n_bins[col]; b += blockDim.x) {
             for (u32 k = 0; k < V; k++) {
                 parent[b * V + k] -= own[b * V + k];
             }
@@ -462,7 +503,7 @@ static __device__ __forceinline__ double gain_or_zero(const Search &s, const Cel
 template <int W>
 static __device__ __forceinline__ void question(const Search &s, const i64 *const *leaves, u32 n_leaves,
                                                 const u32 *n_bins, const int *signs, Found *found) {
-    const u32 col = blockIdx.x, V = W + 2, n = s.max_bins;
+    const u32 col = blockIdx.x, V = W + 2, n = room_of(s);
     const u32 bins = n_bins[col];
     double *gains = (double *)room + V * n, *rows = gains + 2 * n, *score = rows + n, *parents = score + 1;
     const i64 *counts = room + (W + 1) * n;
@@ -474,7 +515,7 @@ static __device__ __forceinline__ void question(const Search &s, const i64 *cons
     }
     __syncthreads();
     for (u32 l = 0; l < n_leaves; l++) {
-        add_up<W>(s, leaves[l] + (u64)col * n * V, bins, score);
+        add_up<W>(s, leaves[l] + start_of(s, col) * V, bins, score);
         const double parent = *score;
         Cell<W> missing;
         missing.read(room, n, 0);
@@ -551,7 +592,7 @@ static __device__ __forceinline__ void gains(const Search &s, const i64 *const *
         return;
     }
     const int V = W + 2;
-    const i64 *cells = leaves[leaf] + (u64)col * s.max_bins * V;
+    const i64 *cells = leaves[leaf] + start_of(s, col) * V;
     Cell<W> missing, lower, higher;
     missing.clear();
     lower.clear();
@@ -631,169 +672,6 @@ extern "C" __global__ void move_rows(const u8 *bins, Question question, const u3
     }
 }
 
-// Rows from `start` on, and the line that may go through them.
-struct Job {
-    Slot slot;
-    u32 start;
-    // The line covers values above `from`, or those below it.
-    float from;
-    u32 above;
-    // It is flat outside these.
-    float low;
-    float high;
-    float middle;
-    u32 has_line;
-    u32 unused;
-};
-
-// The part of a job that one block does.
-struct Unit {
-    u32 job;
-    u32 start;
-    u32 end;
-};
-
-static __device__ __forceinline__ bool applies(const Job &job, float v) {
-    return job.above ? v > job.from : v < job.from;
-}
-
-static __device__ __forceinline__ float within(const Job &job, float v) {
-    v = v > job.low ? v : job.low;
-    return v < job.high ? v : job.high;
-}
-
-static __device__ __forceinline__ float value_at(const float *raw, const Job &job, u32 window) {
-    return raw[job.slot.first + window * job.slot.stride];
-}
-
-// Minus the lowest value that a line covers, the highest one, and how many there are.
-extern "C" __global__ void extent(const float *raw, const Job *jobs, const Unit *units, const u32 *rows,
-                                  double *out) {
-    const Unit unit = units[blockIdx.x];
-    const Job job = jobs[unit.job];
-    double own[3] = {-1e300, -1e300, 0.0};
-    for (u32 i = unit.start + threadIdx.x; i < unit.end; i += blockDim.x) {
-        const float v = value_at(raw, job, rows[i]);
-        if (applies(job, v)) {
-            own[0] = -v > own[0] ? -v : own[0];
-            own[1] = v > own[1] ? v : own[1];
-            own[2] += 1.0;
-        }
-    }
-    gather<3>(own, out + (u64)blockIdx.x * 3, 2);
-}
-
-// The sum of the values that a line covers, times the weights of their rows, and the sum of these.
-extern "C" __global__ void middle(const float *raw, const Job *jobs, const Unit *units, const u32 *rows,
-                                  const float *row_weight, const float *bag, double *out) {
-    const Unit unit = units[blockIdx.x];
-    const Job job = jobs[unit.job];
-    double own[2] = {0.0, 0.0};
-    for (u32 i = unit.start + threadIdx.x; i < unit.end; i += blockDim.x) {
-        const u32 row = rows[i];
-        const float v = value_at(raw, job, row);
-        if (applies(job, v)) {
-            float w = row_weight ? row_weight[row] : 1.0f;
-            w = bag ? w * bag[row] : w;
-            own[0] += (double)w * within(job, v);
-            own[1] += w;
-        }
-    }
-    gather<2>(own, out + (u64)blockIdx.x * 2);
-}
-
-// What the `d`-th output of a row still lacks, and its weight. A missing target has none.
-static __device__ __forceinline__ float lack_of(const Targets &t, u32 window, u32 d, float &w) {
-    const u64 at = (u64)window * t.width + t.outputs[d];
-    const float lack = t.y[at] - t.pred[at];
-    if (lack != lack) {
-        w = 0.0f;
-        return 0.0f;
-    }
-    w = weight_of(t, window, at);
-    return lack;
-}
-
-// For every output the sum of the weights, that of what rows lack beyond `values` and the line with
-// `slopes`, and that of the line's input. With `only_line` just for rows that it covers.
-extern "C" __global__ void level(const float *raw, const Job *jobs, const Unit *units, const u32 *rows,
-                                 Targets t, u32 only_line, const float *values, const float *slopes,
-                                 double *out) {
-    const Unit unit = units[blockIdx.x];
-    const Job job = jobs[unit.job];
-    const u32 first = blockIdx.y * LANES;
-    const u32 lanes = t.dims - first < LANES ? t.dims - first : LANES;
-    double own[3 * LANES];
-    for (int k = 0; k < 3 * LANES; k++) {
-        own[k] = 0.0;
-    }
-    values += (u64)unit.job * t.dims + first;
-    slopes += (u64)unit.job * t.dims + first;
-    for (u32 i = unit.start + threadIdx.x; i < unit.end; i += blockDim.x) {
-        const u32 row = rows[i];
-        float z = 0.0f, along = 0.0f;
-        if (job.has_line) {
-            const float v = value_at(raw, job, row);
-            if (applies(job, v)) {
-                z = within(job, v);
-                along = z - job.middle;
-            } else if (only_line) {
-                continue;
-            }
-        }
-        for (u32 l = 0; l < lanes; l++) {
-            float w;
-            const float lack = lack_of(t, row, first + l, w);
-            const float r = lack - values[l] - slopes[l] * along;
-            own[l * 3] += w;
-            own[l * 3 + 1] += (double)clamp(r, t.delta) * w;
-            own[l * 3 + 2] += (double)z * w;
-        }
-    }
-    __shared__ double sums[3 * LANES];
-    gather<3 * LANES>(own, sums);
-    __syncthreads();
-    for (u32 k = threadIdx.x; k < lanes * 3; k += blockDim.x) {
-        out[((u64)blockIdx.x * t.dims + first) * 3 + k] = sums[k];
-    }
-}
-
-// For every output how strongly the rows pull at the slope of a line, and how far they are spread along
-// it. `levels` and `middles` centre them.
-extern "C" __global__ void pull(const float *raw, const Job *jobs, const Unit *units, const u32 *rows,
-                                Targets t, const float *values, const float *levels, const float *middles,
-                                double *out) {
-    const Unit unit = units[blockIdx.x];
-    const Job job = jobs[unit.job];
-    const u32 first = blockIdx.y * LANES;
-    const u32 lanes = t.dims - first < LANES ? t.dims - first : LANES;
-    const u64 at = (u64)unit.job * t.dims + first;
-    double own[2 * LANES];
-    for (int k = 0; k < 2 * LANES; k++) {
-        own[k] = 0.0;
-    }
-    for (u32 i = unit.start + threadIdx.x; i < unit.end; i += blockDim.x) {
-        const u32 row = rows[i];
-        const float v = value_at(raw, job, row);
-        if (!applies(job, v)) {
-            continue;
-        }
-        for (u32 l = 0; l < lanes; l++) {
-            float w;
-            const float r = lack_of(t, row, first + l, w) - values[at + l] - levels[at + l];
-            const float z = within(job, v) - middles[at + l];
-            own[l * 2] -= w * z * clamp(0.0f - r, t.delta);
-            own[l * 2 + 1] += w * z * z;
-        }
-    }
-    __shared__ double sums[2 * LANES];
-    gather<2 * LANES>(own, sums);
-    __syncthreads();
-    for (u32 k = threadIdx.x; k < lanes * 2; k += blockDim.x) {
-        out[((u64)blockIdx.x * t.dims + first) * 2 + k] = sums[k];
-    }
-}
-
 struct Node {
     Question question;
     // Another node, or a leaf `~child` if negative.
@@ -801,64 +679,204 @@ struct Node {
     int right;
 };
 
-// Adds a tree to the forecasts of all windows. Its outputs go to those from `first` on, and to every
-// `dims` after them.
+// How the trees of a stage move forecasts, if they do not have all outputs of a row; see `Model::add_stage`.
+struct Spread {
+    // What a change of the tree's target is for that and every later one.
+    const float *rates;
+    // What a change of each target is for the next one.
+    const float *across;
+    // Targets of a step, and quantiles or classes of a target.
+    u32 n_targets;
+    u32 each;
+    // Where the tree starts.
+    u32 step;
+    u32 target;
+    u32 chain;
+    u32 causal;
+    int gap_sign;
+    // Whether inputs are constrained.
+    u32 constrained;
+};
+
+// `value` of target `t`, moved to the allowed side of the target `before` it.
+static __device__ __forceinline__ float beyond(const Spread &s, u32 t, float value, float before) {
+    const float limit = before * s.across[t];
+    if (s.gap_sign == 0) {
+        return value;
+    }
+    return s.gap_sign > 0 ? (value > limit ? value : limit) : (value < limit ? value : limit);
+}
+
+// Adds a tree to the forecasts of all rows.
 extern "C" __global__ void add_tree(const u8 *bins, const float *raw, const Node *nodes, u32 n_nodes,
                                     const Job *lines, const float *values, const float *slopes, float *pred,
-                                    u32 n, u32 width, u32 dims, u32 first) {
-    const u32 window = blockIdx.x * blockDim.x + threadIdx.x;
-    if (window >= n) {
+                                    u32 n, u32 width, u32 dims, Spread s) {
+    const u32 row = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= n) {
         return;
     }
     int at = n_nodes == 0 ? ~0 : 0;
     while (at >= 0) {
-        at = goes_left(bins, nodes[at].question, window) ? nodes[at].left : nodes[at].right;
+        at = goes_left(bins, nodes[at].question, row) ? nodes[at].left : nodes[at].right;
     }
     const u32 leaf = ~at;
     const Job line = lines[leaf];
     float along = 0.0f;
     if (line.has_line) {
-        const float v = value_at(raw, line, window);
+        const float v = value_at(raw, line, row);
         along = applies(line, v) ? within(line, v) - line.middle : 0.0f;
     }
-    pred += (u64)window * width;
-    for (u32 d = 0; d < dims; d++) {
-        const float value = values[(u64)leaf * dims + d], slope = slopes[(u64)leaf * dims + d];
-        if (dims == width) {
-            pred[d] = pred[d] + value + slope * along;
+    pred += (u64)row * width;
+    values += (u64)leaf * dims;
+    slopes += (u64)leaf * dims;
+    if (dims == width) {
+        for (u32 d = 0; d < dims; d++) {
+            pred[d] = pred[d] + values[d] + slopes[d] * along;
+        }
+        return;
+    }
+    const u32 per_step = s.n_targets * s.each;
+    // Later steps start from this one.
+    for (u32 step = s.step; step < width / per_step; step++) {
+        float *p = pred + step * per_step;
+        const u32 first = s.chain && !s.causal ? step * s.each : 0;
+        if (!s.chain) {
+            for (u32 d = 0; d < per_step; d++) {
+                p[d] += values[d] + slopes[d] * along;
+            }
             continue;
         }
-        const float change = value + slope * along;
-        for (u32 o = first + d; o < width; o += dims) {
-            pred[o] += change;
+        for (u32 q = 0; q < s.each; q++) {
+            float change = values[first + q] + slopes[first + q] * along;
+            const bool is_cut = s.target > 0 && s.gap_sign != 0;
+            if (is_cut && s.constrained) {
+                // What is cut off here depends on where this target was, and passing that on could move later
+                // ones against a constraint. So each is cut off by itself.
+                for (u32 t = s.target; t < s.n_targets; t++) {
+                    const u32 o = t * s.each + q;
+                    p[o] = beyond(s, t, p[o] + change * s.rates[t - s.target], p[o - s.each]);
+                }
+                continue;
+            }
+            if (is_cut) {
+                const float old = p[s.target * s.each + q];
+                change = beyond(s, s.target, old + change, p[(s.target - 1) * s.each + q]) - old;
+            }
+            // Later targets start from this one.
+            for (u32 t = s.target; t < s.n_targets; t++) {
+                p[t * s.each + q] += change * s.rates[t - s.target];
+            }
         }
     }
 }
 
-// For every `chunk` of the windows the weighted loss, and the weights.
-extern "C" __global__ void loss(const float *y, const float *pred, const float *weight, u32 width, u32 n,
-                                u32 chunk, u32 is_huber, float delta, double *out) {
+#define SQUARED 0
+#define ABSOLUTE 1
+#define HUBER 2
+#define QUANTILE 3
+#define CLASSES 4
+
+// `Objective::class_loss`, with the weight of the class.
+static __device__ __forceinline__ double class_loss(const float *scores, u32 k, u32 y, const Classes &classes) {
+    const float total = normaliser(scores, k);
+    const double ln = scores[y] - total, strength = classes.strength;
+    double loss = -ln;
+    if (classes.kind == FOCAL) {
+        const double rest = 1.0 - exp(ln);
+        loss = -pow(rest > 0.0 ? rest : 0.0, strength) * ln;
+    } else if (classes.kind == OPPOSITE_PENALTY && y != 1) {
+        loss = strength * exp((double)(scores[2 - y] - total)) - ln;
+    } else if (classes.kind == WRONG_SIDE && y != 1) {
+        const float right[2] = {scores[1], scores[y]};
+        loss = -strength * (double)(normaliser(right, 2) - total) - ln;
+    }
+    return classes.weights[y] * loss;
+}
+
+// For every `chunk` of the rows the weighted loss.
+extern "C" __global__ void loss(Targets t, Classes classes, u32 kind, u32 n, u32 chunk, double *out) {
     const u32 first = blockIdx.x * chunk;
     const u32 end = n - first < chunk ? n : first + chunk;
-    double own[2] = {0.0, 0.0};
+    double own[1] = {0.0};
     for (u32 i = first + threadIdx.x; i < end; i += blockDim.x) {
-        for (u32 o = 0; o < width; o++) {
-            const u64 at = (u64)i * width + o;
-            const float target = y[at];
-            if (target != target) {
+        const float *pred = t.pred + (u64)i * t.width;
+        for (u32 a = 0; a < t.y_width; a++, pred += t.each) {
+            const u64 at = (u64)i * t.y_width + a;
+            const float y = t.y[at];
+            if (y != y) {
                 continue;
             }
-            const double w = weight ? weight[at] : 1.0;
-            const double r = pred[at] - target;
-            const double size = r < 0.0 ? -r : r, limit = delta;
-            const double own_loss = !is_huber       ? r * r
-                                    : size <= limit ? 0.5 * r * r
-                                                    : limit * (size - 0.5 * limit);
-            own[0] += w * own_loss;
-            own[1] += w;
+            const double w = t.weight ? t.weight[at] : 1.0;
+            if (kind == CLASSES) {
+                own[0] += w * class_loss(pred, t.each, (u32)y, classes);
+                continue;
+            }
+            for (u32 q = 0; q < t.each; q++) {
+                const double r = pred[q] - y, size = fabs(r), limit = t.delta;
+                double loss = size;
+                if (kind == SQUARED) {
+                    loss = r * r;
+                } else if (kind == HUBER) {
+                    loss = size <= limit ? 0.5 * r * r : limit * (size - 0.5 * limit);
+                } else if (kind == QUANTILE) {
+                    const double share = t.quantiles[q];
+                    loss = r > 0.0 ? (1.0 - share) * r : -share * r;
+                }
+                own[0] += w * loss;
+            }
         }
     }
-    gather<2>(own, out + (u64)blockIdx.x * 2);
+    gather<1>(own, out + blockIdx.x);
+}
+
+// Which of several models the forecasts of a row come from that `neighbors` read: the one that never saw its
+// targets.
+struct Folds {
+    const float *const *preds;
+    u32 n_folds;
+    u32 n_windows;
+    u32 steps;
+    u32 width;
+};
+
+static __device__ __forceinline__ const float *honest(const Folds &f, u32 row) {
+    const u32 fold = (u32)((u64)(row / f.steps) * f.n_folds / f.n_windows);
+    return f.preds[fold] + (u64)row * f.width;
+}
+
+// The forecasts of these rows.
+extern "C" __global__ void read_forecasts(Folds f, const u32 *rows, u32 n, float *out) {
+    const u32 i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        const float *pred = honest(f, rows[i]);
+        for (u32 o = 0; o < f.width; o++) {
+            out[(u64)i * f.width + o] = pred[o];
+        }
+    }
+}
+
+// Writes the bins of all forecasts to where the columns `slots` read, one for each output. They have 256 edges
+// each, the first `n_edges` of which count.
+extern "C" __global__ void bin_forecasts(Folds f, u32 n, const Slot *slots, const float *edges, const u32 *n_edges,
+                                         u8 *bins) {
+    const u32 row = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= n) {
+        return;
+    }
+    const float *pred = honest(f, row);
+    for (u32 o = 0; o < f.width; o++) {
+        const float *own = edges + o * 256;
+        u32 low = 0, high = n_edges[o];
+        while (low < high) {
+            const u32 middle = (low + high) / 2;
+            if (own[middle] < pred[o]) {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+        bins[place_of_row(slots[o], f.steps, row)] = pred[o] != pred[o] ? 0 : 1 + low;
+    }
 }
 
 // Named after the width of the sketch.

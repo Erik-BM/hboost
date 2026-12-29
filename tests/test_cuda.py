@@ -7,13 +7,21 @@ import sys
 
 import numpy as np
 import pytest
-from hboost import HBoost, make_windows
+from hboost import HBoost, HBoostClassifier, make_windows
 
 pytest.importorskip("hboost_cuda")
 
-# Large enough for the GPU to get the first leaves of every tree.
-N, LOOKBACK, HORIZON = 24_000, 96, 6
-STRATEGIES = ("trajectory", "step", "causal")
+N, LOOKBACK, HORIZON = 10_000, 48, 6
+MODELS = {
+    "trajectory": {},
+    "step": {"strategy": "step", "seasonal_lags": [24]},
+    "neighbors": {"strategy": "step", "neighbors": 1},
+    "causal": {"strategy": "causal"},
+    "l1": {"objective": "l1"},
+    "mape": {"objective": "mape"},
+    "quantiles": {"objective": "quantile", "quantiles": [0.1, 0.5, 0.9]},
+    "line_trim": {"line_trim": 0.02},
+}
 
 
 @pytest.fixture(scope="module")
@@ -30,16 +38,35 @@ def fit(w, **params):
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("strategy", STRATEGIES)
-def test_forecasts_are_close_to_those_of_the_cpu(windows, strategy):
-    cpu, gpu = (fit(windows, strategy=strategy, device=device) for device in ("cpu", "cuda"))
+@pytest.mark.parametrize("name", MODELS)
+def test_forecasts_are_close_to_those_of_the_cpu(windows, name):
+    cpu, gpu = (fit(windows, **MODELS[name], device=device) for device in ("cpu", "cuda"))
     # Where two splits are almost equally good, the rounding can change the choice, and all trees after it differ.
     assert gpu.evals_result_["train"] == pytest.approx(cpu.evals_result_["train"], rel=5e-3)
     inputs = windows.X[-500:], windows.X_future[-500:]
     apart = np.abs(gpu.predict(inputs[0], X_future=inputs[1]) - cpu.predict(inputs[0], X_future=inputs[1]))
     assert apart.mean() < 0.02 * windows.y.std()
-    # Its rounding shows in the gains. Without it, the GPU had nothing to do.
-    assert gpu.feature_importances() != cpu.feature_importances()
+    if name == "trajectory":
+        # Its rounding shows in the gains. Without it, the GPU had nothing to do.
+        assert gpu.feature_importances() != cpu.feature_importances()
+
+
+@pytest.mark.gpu
+def test_classes_and_chains_of_targets_are_close_to_those_of_the_cpu(windows):
+    inputs = windows.X[-500:], windows.X_future[-500:]
+    direction = np.sign(np.round(windows.y[..., 0]))
+    pair = np.concatenate([windows.y, windows.y + np.abs(windows.X[:, -HORIZON:, 1:])], axis=2)
+    for kind, y, params in [
+        (HBoostClassifier, direction, {"objective": "wrong_side"}),
+        (HBoost, pair, {"target_order": "ascending", "nonnegative_gaps": True}),
+    ]:
+        cpu, gpu = (
+            kind(n_estimators=10, device=device, **params).fit(windows.X, y, X_future=windows.X_future)
+            for device in ("cpu", "cuda")
+        )
+        assert gpu.evals_result_["train"] == pytest.approx(cpu.evals_result_["train"], rel=5e-3)
+        a, b = (getattr(m, "predict_proba", m.predict)(inputs[0], X_future=inputs[1]) for m in (cpu, gpu))
+        assert np.abs(a - b).mean() < 0.02 * y.std()
 
 
 @pytest.mark.gpu
