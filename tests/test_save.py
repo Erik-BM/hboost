@@ -42,6 +42,7 @@ MODELS = {
     "two sizes": (small(), same),
     "neighbors": (small(strategy="step", neighbors=(2, 1), seasonal_lags=(24,), extrapolate=True), same),
     "causal": (small(strategy="causal", monotone_future={KEY[0]: 1}, n_estimators=2), same),
+    "recursive": (small(strategy="recursive", normalize="mean", lags=(0, 23)), same),
     "ordered": (small(strategy="step", target_order="descending", neighbors=1), same),
     "quantiles": (small(objective="quantile", quantiles=(0.1, 0.9), normalize="median"), same),
     "scaled": (small(normalize="mean", normalize_future={KEY[0]: KEY[1]}), first),

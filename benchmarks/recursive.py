@@ -5,7 +5,7 @@ CatBoost and hBoost both do both, so that the effect of recursion can be told fr
 
   catboost-recursive  hboost-recursive    trained on one step, rolled out over the horizon
   catboost-direct                         one row per (window, step), as `long` in public.py
-  trajectory  step  causal                hBoost's strategies
+  trajectory  step  causal  recursive     hBoost's strategies
 
 All get the same lookback of a week, the same calendar and squared error. Every window is on its own scale, minus its
 mean and divided by its standard deviation, and weights undo that in the loss, as in public.py. A recursive model scales
@@ -14,6 +14,9 @@ its window anew for every step, as it did in training.
 The validation period picks the size of the trees and the number of rounds. For the recursive models it does so by the error
 of the whole rolled out forecast, not that of one step, which is in their favour. They also get more windows: 60,000
 against 10,000, as each has only one target.
+
+`recursive` is the strategy as a user would run it, with `normalize="mean"` and early stopping on the next step. It trains on
+all steps of fewer windows, which are as many targets as `hboost-recursive` has. That one was written before the strategy.
 
   bash   benchmarks/public_download.sh
   python benchmarks/recursive.py --data etth1 --model step --horizon 336
@@ -26,7 +29,7 @@ import time
 from pathlib import Path
 
 DATA = Path(__file__).parent / "data" / "public"
-MODELS = ["naive", "catboost-recursive", "hboost-recursive", "catboost-direct", "trajectory", "step", "causal"]
+MODELS = ["naive", "catboost-recursive", "hboost-recursive", "catboost-direct", "trajectory", "step", "causal", "recursive"]
 parser = argparse.ArgumentParser()
 parser.add_argument("--data", choices=["etth1", "electricity"], default="etth1")
 parser.add_argument("--model", choices=MODELS, required=True)
@@ -136,7 +139,7 @@ def candidates():
         yield dict(), lambda w: w["past"][:, T_IN - 24 + steps % 24]
         return
     val = windows(*origins(VAL, TEST, H, VAL_WINDOWS), H)
-    if args.model.endswith("recursive"):
+    if args.model.endswith("-recursive"):
         train = windows(*origins(T_IN, VAL, 1, ONE_STEP), 1)
         near = windows(*origins(VAL, TEST, 1, ONE_STEP // 4), 1)
         for size in args.sizes:
@@ -154,6 +157,22 @@ def candidates():
                     m = hboost(size, train, None, "trajectory", k, 0)
                     yield dict(size=size, rounds=k), lambda w, m=m: rollout(
                         lambda X, F: m.predict(X[..., None], X_future=F[:, None]).reshape(-1), w)  # fmt: skip
+        return
+    if args.model == "recursive":
+        from hboost import HBoost
+
+        train = windows(*origins(T_IN, VAL, H, ONE_STEP // H), H)
+        near = windows(*origins(VAL, TEST, H, ONE_STEP // 4 // H), H)
+        inputs = [(w["past"][..., None], w["truth"], w["F"], level[w["rows"]] ** -2.0) for w in (train, near)]
+        for size in args.sizes:
+            m = HBoost(
+                strategy="recursive", normalize="mean", n_estimators=MAX_ROUNDS, learning_rate=LR, max_leaves=size,
+                colsample=COLSAMPLE, min_samples_leaf=MIN_LEAF, lambda_l2=L2, max_bins=BINS,
+                early_stopping_rounds=PATIENCE, seed=args.seed, n_jobs=args.threads,
+            )  # fmt: skip
+            X, y, F, weight = inputs[0]
+            m.fit(X, y, X_future=F, sample_weight=weight / inputs[0][3].mean(), eval_set=inputs[1])
+            yield dict(size=size, rounds=m.n_rounds_), lambda w, m=m: m.predict(w["past"][..., None], X_future=w["F"])
         return
     train = windows(*origins(T_IN, VAL, H, WINDOWS), H)
     if args.model == "catboost-direct":

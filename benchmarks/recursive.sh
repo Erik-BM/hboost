@@ -10,7 +10,7 @@ run() {
   esac
 }
 export -f run
-models="trajectory catboost-recursive step hboost-recursive catboost-direct"
+models="trajectory catboost-recursive step hboost-recursive catboost-direct recursive"
 {
   for data in etth1 electricity; do
     echo "--data $data --model naive"

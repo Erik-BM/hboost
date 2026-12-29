@@ -30,9 +30,9 @@ class Thief:
     ----------
     model
         An unfitted ``HBoost`` whose parameters every level uses. The levels above the steps use
-        ``strategy="trajectory"`` unless ``levels`` changes it. Baselines, quantiles, monotonic constraints
-        and a ``target_order`` do not survive the split and are refused. ``transform``, ``normalize``, ``missing`` and
-        encodings apply once, before the split. So does ``validation_fraction``: with early stopping and no
+        ``strategy="trajectory"`` unless ``levels`` changes it. Baselines, quantiles, monotonic constraints,
+        ``strategy="recursive"`` and a ``target_order`` do not survive the split and are refused. ``transform``,
+        ``normalize``, ``missing`` and encodings apply once, before the split. So does ``validation_fraction``: with early stopping and no
         ``eval_set``, all levels train on the same windows and stop on the same later ones.
     blocks
         One label per step of a period; steps with the same label form a block.
@@ -230,6 +230,8 @@ class Thief:
             if level in ("blocks", "steps") and not isinstance(params["boost_from"], str):
                 params["boost_from"] = "zero"  # Differences do not share the level of the target.
             params |= levels.get(level, {})
+            if params["strategy"] == "recursive":
+                raise ValueError("strategy 'recursive' needs the past of its targets, which the levels lack")
             if params["objective"] == "quantile":
                 raise ValueError("quantiles of the levels do not add up; use another objective")
             if params["objective"] == "mape":
