@@ -4,7 +4,7 @@
 
 Training with `linear_leaves`, the default, is faster. With 100,000 windows and a horizon of 24 hours, `strategy="trajectory"` trains 1.8 times as fast on 4 cores, or 1.5 times with `objective="l1"`, and with a horizon of a week 2.4 times; `"step"` and `"causal"` gain about a tenth. Apart from the fixes below, models and forecasts are the same as before, bit for bit.
 
-New: a build for NVIDIA GPUs under Linux, the package `hboost-cuda`. With it, `HBoost(device="cuda")` runs whole boosting rounds on the GPU, with every loss, strategy and parameter. For now it is only in the nightly builds on GitHub and not on PyPI; [the documentation](https://hboost.readthedocs.io/en/latest/gpu/) says how to install it. The default stays `"cpu"`, which this does not change.
+New: a build for NVIDIA GPUs under Linux, the package `hboost-cuda`. With it, `HBoost(device="cuda")` runs whole boosting rounds on the GPU, with every loss, strategy and parameter. With 100,000 windows, a Tesla T4 was 6 to 19 times as fast as the 4 threads of the slow CPU next to it. For now it is only in the nightly builds on GitHub and not on PyPI; [the documentation](https://hboost.readthedocs.io/en/latest/gpu/) says how to install it. The default stays `"cpu"`, which this does not change.
 
 Fixes that change results:
 

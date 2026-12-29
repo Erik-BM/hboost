@@ -30,16 +30,22 @@ Training on 100 000 windows of 576 inputs, with a Tesla T4 and the 4 threads of 
 
 | Model | CPU | GPU | |
 |---|---|---|---|
-| `trajectory` | 15.6 s | 3.0 s | 5.2 times as fast |
-| `trajectory`, `objective="huber"` | 16.1 s | 3.0 s | 5.3 times |
-| `trajectory`, `grow_policy="symmetric"` | 13.9 s | 3.9 s | 3.5 times |
-| `causal`, only 5 rounds | 16.5 s | 3.3 s | 5.0 times |
+| `trajectory` | 16.2 s | 1.2 s | 14 times as fast |
+| `trajectory`, `objective="huber"` | 15.8 s | 1.2 s | 13 times |
+| `trajectory`, `objective="l1"` | 26.9 s | 2.5 s | 11 times |
+| `trajectory`, `objective="mape"` | 27.3 s | 4.5 s | 6 times |
+| `trajectory`, 3 quantiles | 56.7 s | 8.0 s | 7 times |
+| `trajectory`, `grow_policy="symmetric"` | 13.5 s | 1.2 s | 12 times |
+| `trajectory`, 3 classes | 27.9 s | 2.6 s | 11 times |
+| `trajectory`, a chain of 2 targets | 31.0 s | 2.4 s | 13 times |
+| `step` | 51.8 s | 2.7 s | 19 times |
+| `step`, `neighbors=1` | 283.8 s | 16.2 s | 17 times |
+| `causal`, only 5 rounds | 17.9 s | 1.1 s | 16 times |
 
-The times are for 50 rounds, without preparing the data. There are no times yet for the models that moved to the GPU later: `step`, `"l1"`,
-`"mape"`, quantiles, classes, chains of targets and `line_trim`. The absolute errors and quantiles gain less, as their leaves need medians, which
+The times are for 50 rounds, without preparing the data. `"mape"` and quantiles gain least because their leaves need medians, which
 take the GPU several passes over the data.
 
-A better CPU can make up for the GPU: 4 cores of another server, without any GPU, took about 5 s for `trajectory` and 22 s for `step`.
+A better CPU narrows the gap: 4 cores of another server, without any GPU, took about 5 s for `trajectory` and 22 s for `step`.
 To see how much you gain on your machine, run a script from the [repository](https://github.com/Erik-BM/hboost),
 which also compares the forecasts:
 
