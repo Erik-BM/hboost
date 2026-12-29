@@ -140,12 +140,12 @@ pass `eval_set` instead of relying on the automatic hold-out.
 
 ## Benchmarks
 
-hBoost is compared with LightGBM, XGBoost and CatBoost, all with the same inputs, in two benchmarks:
+hBoost has been compared with LightGBM, XGBoost and CatBoost, all with the same inputs:
 
-- [Day-ahead electricity prices](https://hboost.readthedocs.io/en/latest/benchmark/) in five markets, with the settings
-  of hBoost that were tried on them.
-- [Ten public datasets](https://hboost.readthedocs.io/en/latest/public_benchmark/) from different fields, from 2 to 48,000
-  series each.
+- [Ten public datasets](https://hboost.readthedocs.io/en/latest/public_benchmark/) from different fields, with 2 to 48,000
+  series: the four are about equally accurate, and hBoost is usually the fastest to train.
+- [Day-ahead electricity prices](https://hboost.readthedocs.io/en/latest/benchmark/) in five markets: with the L1 loss and
+  linear leaves, the default, hBoost is ahead of the others.
 
 ## Development
 
