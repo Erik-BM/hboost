@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+`hboost-cuda`, the build for NVIDIA GPUs, is on PyPI: `pip install "hboost[cuda]"` installs it next to `hboost`.
+
 ## 0.3.0
 
 Training with `linear_leaves`, the default, is faster. With 100,000 windows and a horizon of 24 hours, `strategy="trajectory"` trains 1.8 times as fast on 4 cores, or 1.5 times with `objective="l1"`, and with a horizon of a week 2.4 times; `"step"` and `"causal"` gain about a tenth. Apart from the fixes below, models and forecasts are the same as before, bit for bit.

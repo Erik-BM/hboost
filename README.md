@@ -37,8 +37,8 @@ pip install hboost
 [releases on GitHub](https://github.com/Erik-BM/hboost/releases). To build from source, install a Rust toolchain and
 run `pip install .` in a clone of the repository.
 
-To train on an NVIDIA GPU, also install the [GPU build](https://hboost.readthedocs.io/en/latest/gpu/) `hboost-cuda`. For now it is only
-among the nightly builds.
+`pip install "hboost[cuda]"` adds the [GPU build](https://hboost.readthedocs.io/en/latest/gpu/) `hboost-cuda`, which trains on an NVIDIA GPU
+under Linux.
 <!-- --8<-- [end:install] -->
 
 ## How it uses the time axis
@@ -100,7 +100,7 @@ Every topic has a page in the [documentation](https://hboost.readthedocs.io/en/l
 | `Thief` and `Ensembler` | [Combined models](https://hboost.readthedocs.io/en/latest/combined/) | [combined_models.py](https://github.com/Erik-BM/hboost/blob/main/examples/combined_models.py) |
 | `HBoostClassifier` and `HBoostExceedance` | [Forecasting classes](https://hboost.readthedocs.io/en/latest/classes/) | [classes.py](https://github.com/Erik-BM/hboost/blob/main/examples/classes.py) |
 | Training for a given time, tuning the parameters | [Training time and tuning](https://hboost.readthedocs.io/en/latest/tuning/) | [tuning.py](https://github.com/Erik-BM/hboost/blob/main/examples/tuning.py) |
-| Training on an NVIDIA GPU (only in nightly builds for now) | [Training on a GPU](https://hboost.readthedocs.io/en/latest/gpu/) | [gpu.py](https://github.com/Erik-BM/hboost/blob/main/examples/gpu.py) |
+| Training on an NVIDIA GPU | [Training on a GPU](https://hboost.readthedocs.io/en/latest/gpu/) | [gpu.py](https://github.com/Erik-BM/hboost/blob/main/examples/gpu.py) |
 | Why a forecast came out as it did | [Explaining forecasts](https://hboost.readthedocs.io/en/latest/explain/) | [explain.py](https://github.com/Erik-BM/hboost/blob/main/examples/explain.py) |
 
 ```bash
@@ -174,7 +174,7 @@ the `--8<--` comments, the examples page from `examples/`, and the API reference
 every script in `examples/`.
 
 To release, set the version in `Cargo.toml`, describe the changes in `CHANGELOG.md` and push a tag such as `v0.1.0`.
-That uploads `hboost` to PyPI and makes a GitHub release, and Read the Docs builds the documentation of that version.
+That uploads `hboost` and `hboost-cuda` to PyPI and makes a GitHub release, and Read the Docs builds the documentation of that version.
 The Nightly workflow makes a prerelease of `main` after every day with new commits.
 
 ## License

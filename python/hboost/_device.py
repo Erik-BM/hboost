@@ -7,7 +7,8 @@ from types import ModuleType
 
 from . import _core
 
-_HELP = "https://hboost.readthedocs.io/en/latest/gpu/"
+# Not --upgrade "hboost[cuda]": pip then keeps an older hboost-cuda.
+_UPGRADE = "pip install --upgrade hboost hboost-cuda"
 
 
 def core(device: str) -> ModuleType:
@@ -21,8 +22,8 @@ def core(device: str) -> ModuleType:
     except ModuleNotFoundError as e:
         if e.name != "hboost_cuda":
             raise
-        raise ImportError(f'device="cuda" needs hboost-cuda, which is not on PyPI yet, see {_HELP}') from None
+        raise ImportError('device="cuda" needs another package: pip install "hboost[cuda]"') from None
     own, other = version("hboost"), hboost_cuda.__version__
     if own != other:
-        raise ImportError(f"hboost {own} cannot use hboost-cuda {other}; they need the same version, see {_HELP}")
+        raise ImportError(f"hboost {own} cannot use hboost-cuda {other}; they need the same version: {_UPGRADE}")
     return hboost_cuda._core

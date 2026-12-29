@@ -63,13 +63,29 @@ jobs:
       - if: ${{ !inputs.apple_silicon }}
         run: echo "::notice::The wheel for Apple silicon was not tested. A run by hand can ask for that."
 
-  pypi:
+  # Goes first, as the extra hboost[cuda] installs whatever has this name. If the upload fails, neither is released.
+  pypi-cuda:
     needs: ready
     if: ${{ !cancelled() && needs.ready.result == 'success' && github.ref_type == 'tag' }}
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
       id-token: write  # PyPI trusts this workflow, so there is no token to store.
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: cuda-*
+          path: dist
+          merge-multiple: true
+      - uses: pypa/gh-action-pypi-publish@release/v1
+
+  pypi:
+    needs: pypi-cuda
+    if: ${{ !cancelled() && needs.pypi-cuda.result == 'success' }}
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
     steps:
       - uses: actions/download-artifact@v8
         with:
@@ -87,7 +103,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with:
-          pattern: dist-*  # Without hboost-cuda, which is not released yet.
+          pattern: "{dist,cuda}-*"
           path: dist
           merge-multiple: true
       - env:
