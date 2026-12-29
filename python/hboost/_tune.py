@@ -5,7 +5,7 @@ from __future__ import annotations
 import itertools
 import math
 import time
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from numbers import Integral, Real
 from typing import Any
@@ -380,10 +380,13 @@ def _named_metrics(model: HBoost, scoring: Any) -> dict[str, Any]:
     return dict(scoring)
 
 
-def _check_loss(model: HBoost, ranges: Iterable[str], several: bool) -> None:
+def _check_loss(model: HBoost, ranges: Mapping[str, Any], several: bool) -> None:
     """Refuse to compare losses that measure different things."""
     balanced = several and not model._labels and model.balance_targets is not False
     changed = [name for name in ranges if name in _LOSS or balanced and name in _START]
+    strategies = {model.strategy, *ranges.get("strategy", ())}
+    if len(strategies) > 1 and "recursive" in strategies:  # Whose loss is that of one step.
+        changed.append("strategy")
     if changed:
         raise ValueError(
             f"the losses of models that differ in {', '.join(changed)} cannot be compared; "

@@ -37,6 +37,7 @@ CASES = {
     "step, neighbors": {"strategy": "step", "neighbors": 1},
     "step, l1": {"strategy": "step", "objective": "l1"},
     "causal": {"strategy": "causal"},
+    "recursive": {"strategy": "recursive"},
     "classes": {},  # Whether the target is low, medium or high.
     "chain of targets": {"target_order": "ascending", "nonnegative_gaps": True},  # The lower of two series first.
 }

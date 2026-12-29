@@ -83,6 +83,7 @@ hBoost never changes to the CPU by itself. `fit` raises an error and leaves the 
     - the series, with 5 bytes per value,
     - the targets, their weights and the forecasts, with 4 bytes each, and with `neighbors` six times the forecasts,
     - 8 bytes for each of `sketch_dim + 2` numbers per window, or with `strategy="step"` per window and step,
+      and with `"recursive"` per [window of one step](strategies.md#recursive-forecasts),
     - the sums of every leaf of a tree: with 576 inputs and otherwise default parameters, about 2 MB per leaf.
 
 `examples/gpu.py` shows how to use the CPU instead [if there is no GPU](examples.md#training-on-a-gpu).

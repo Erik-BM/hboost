@@ -86,12 +86,12 @@ on x86, a GPU from 2018 (Turing) or newer and driver 525 or newer, but no CUDA t
 ## Choosing a strategy
 
 <!-- --8<-- [start:strategy] -->
-| | `"trajectory"` (default) | `"step"` | `"causal"` |
-|---|---|---|---|
-| Tree row | one window | one (window, step) pair | one window, with a tree per step |
-| Leaf | `(T_out, K)` trajectory | `K` values | `K` values, added to this step and all later ones |
-| Future inputs | any step can split the whole trajectory | each step sees its own value | each step sees values up to its own |
-| Use it when | the horizon moves together, or training speed matters | known future inputs drive the target | a step must not depend on later ones |
+| | `"trajectory"` (default) | `"step"` | `"causal"` | `"recursive"` |
+|---|---|---|---|---|
+| Tree row | one window | one (window, step) pair | one window, with a tree per step | one window of a single step |
+| Leaf | `(T_out, K)` trajectory | `K` values | `K` values, added to this step and all later ones | `K` values of the next step |
+| Future inputs | any step can split the whole trajectory | each step sees its own value | each step sees values up to its own | each step sees its own value, and earlier ones through the forecasts |
+| Use it when | the horizon moves together, or training speed matters | known future inputs drive the target | a step must not depend on later ones | the first steps matter most, and the target follows its own past |
 <!-- --8<-- [end:strategy] -->
 
 ## Guide

@@ -31,6 +31,9 @@ sum over a feature is more reliable than a single lag. Results by lag can also t
 The forecast step is never an input, although the trees of `strategy="step"` can split on it. Every number is for a given step,
 and `base` differs between steps.
 
+With `strategy="recursive"`, the past of a later step holds the forecasts of the steps before it. What they add counts as the past
+of the target, not as the inputs that those forecasts came from.
+
 ## An example: a normal day and a price spike
 
 Two days of German day-ahead prices from the test year of the [benchmark](benchmark.md), forecast by `strategy="step"` with
