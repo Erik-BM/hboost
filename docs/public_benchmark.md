@@ -120,5 +120,5 @@ python benchmarks/public_summarize.py
 
 The download is about 450 MB. On 4 cores the speed runs took half an hour and the accuracy runs a little over two hours.
 `benchmarks/public.py` runs a single case, such as `accuracy --data m4 --model hboost --layout long --objective l1`, with
-`--bins` for the check above. The results here are of hBoost 0.2.0 and the unreleased changes on `main` on 29 December 2026, LightGBM
-4.7.0, XGBoost 3.5.0 and CatBoost 1.2.10.
+`--bins` for the check above. The results here are of the code of hBoost 0.3.0, shortly before its release, LightGBM 4.7.0, XGBoost
+3.5.0 and CatBoost 1.2.10.
