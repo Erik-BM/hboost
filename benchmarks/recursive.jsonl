@@ -1,0 +1,2 @@
+{"data": "etth1", "model": "naive", "horizon": 336, "seed": 0, "lr": 0.1, "mae": 0.5008039316774312, "mse": 0.6499047693290494, "val_mse": 1.4969739692525066, "tune_s": 0.0, "predict_s": 0.1}
+{"data": "etth1", "model": "catboost-recursive", "horizon": 336, "seed": 0, "lr": 0.1, "mae": 0.45846660315204313, "mse": 0.49716389522212706, "val_mse": 1.3389905766054766, "size": 64, "rounds": 50, "tune_s": 70.0, "predict_s": 6.7}
