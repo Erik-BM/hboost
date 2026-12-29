@@ -1,6 +1,33 @@
 # Benchmark: day-ahead electricity prices
 
---8<-- "README.md:benchmark"
+Five markets from the [open-access EPF dataset](https://zenodo.org/records/4624805), 24 hourly
+prices per day. Every model gets the same inputs: 168 hours of price and two exogenous series,
+day-ahead forecasts of those two series, and the weekday. The last 364 days are the test set. The
+364 days before them choose the tree size, column sampling and number of rounds, and each model is
+then refitted once. Numbers are the error relative to the naive forecast, averaged over the markets.
+
+| Layout | Model | MAE, L2 loss | RMSE, L2 loss | MAE, L1 loss | RMSE, L1 loss |
+|---|---|---|---|---|---|
+| one row per (day, hour) | hBoost `step`, linear leaves | **0.745** | **0.776** | **0.682** | **0.712** |
+| | hBoost `step` | 0.749 | 0.815 | 0.743 | 0.777 |
+| | CatBoost | 0.758 | 0.807 | 0.708 | 0.756 |
+| | XGBoost | 0.752 | 0.816 | 0.751 | 0.790 |
+| | LightGBM | 0.796 | 0.907 | 0.735 | 0.783 |
+| one row per day | hBoost `trajectory`, linear leaves | 0.810 | 0.791 | **0.720** | **0.727** |
+| | hBoost `trajectory` | 0.841 | 0.824 | 0.790 | 0.779 |
+| | CatBoost `MultiRMSE` | **0.808** | **0.790** | n/a | n/a |
+| | XGBoost `multi_output_tree` | 0.850 | 0.817 | 0.781 | 0.768 |
+| | LightGBM, 24 models | 0.833 | 0.807 | 0.799 | 0.783 |
+
+![Error relative to the naive forecast by market. Average: hBoost 0.682, CatBoost 0.708, LightGBM 0.735, XGBoost 0.751.](images/error.svg)
+
+![Training time in seconds. One row per hour: hBoost 2.7, LightGBM 3.9, XGBoost 5.4, CatBoost 9.9. One row per day: hBoost 0.8, CatBoost 6.7, LightGBM 12.5, XGBoost 20.7.](images/training_time.svg)
+
+*First: one row per (day, hour), L1 loss, hBoost `step` with linear leaves. Second: L2 loss, 1,456 days and up to 32 leaves. LightGBM\* is 24 models, one per hour.*
+
+![Hourly German prices for 16 to 22 October 2017 with the hBoost forecast and the naive forecast](images/week.svg)
+
+*A week of the test year, picked because its error relative to the naive forecast (0.48) equals that of the full year.*
 
 With constant leaves hBoost is on par with the established libraries. With linear leaves,
 the default, and the L1 loss it is ahead of them: 0.027 below CatBoost, the runner-up (95% interval 0.012 to 0.042,
