@@ -37,8 +37,22 @@ pip install hboost
 [releases on GitHub](https://github.com/Erik-BM/hboost/releases). To build from source, install a Rust toolchain and
 run `pip install .` in a clone of the repository.
 
-`pip install "hboost[cuda]"` adds the [GPU build](https://hboost.readthedocs.io/en/latest/gpu/) `hboost-cuda`, which trains on an NVIDIA GPU
-under Linux.
+### Optional: train on a GPU
+
+With many windows, an NVIDIA GPU makes training faster. Add the GPU build, and choose the device:
+
+```bash
+pip install "hboost[cuda]"
+```
+
+```python
+model = HBoost(device="cuda")   # the default is "cpu"
+```
+
+With 100,000 windows, a Tesla T4 was 5 times as fast as 4 cores of a recent server for `strategy="trajectory"`, and 9 times for
+`"step"`. Every loss, strategy and parameter works, and forecasting does not need the GPU. It takes 64-bit Linux
+on x86, a GPU from 2018 (Turing) or newer and driver 525 or newer, but no CUDA toolkit.
+[Training on a GPU](https://hboost.readthedocs.io/en/latest/gpu/) has the details and more times.
 <!-- --8<-- [end:install] -->
 
 ## How it uses the time axis
@@ -72,12 +86,12 @@ under Linux.
 ## Choosing a strategy
 
 <!-- --8<-- [start:strategy] -->
-| | `"trajectory"` (default) | `"step"` | `"causal"` |
-|---|---|---|---|
-| Tree row | one window | one (window, step) pair | one window, with a tree per step |
-| Leaf | `(T_out, K)` trajectory | `K` values | `K` values, added to this step and all later ones |
-| Future inputs | any step can split the whole trajectory | each step sees its own value | each step sees values up to its own |
-| Use it when | the horizon moves together, or training speed matters | known future inputs drive the target | a step must not depend on later ones |
+| | `"trajectory"` (default) | `"step"` | `"causal"` | `"recursive"` |
+|---|---|---|---|---|
+| Tree row | one window | one (window, step) pair | one window, with a tree per step | one window of a single step |
+| Leaf | `(T_out, K)` trajectory | `K` values | `K` values, added to this step and all later ones | `K` values of the next step |
+| Future inputs | any step can split the whole trajectory | each step sees its own value | each step sees values up to its own | each step sees its own value, and earlier ones through the forecasts |
+| Use it when | the horizon moves together, or training speed matters | known future inputs drive the target | a step must not depend on later ones | the first steps matter most, and the target follows its own past |
 <!-- --8<-- [end:strategy] -->
 
 ## Guide
@@ -124,40 +138,14 @@ Windows from several series can be concatenated. The model then cannot infer the
 pass `eval_set` instead of relying on the automatic hold-out.
 <!-- --8<-- [end:more] -->
 
-## Benchmark: day-ahead electricity prices
+## Benchmarks
 
-<!-- --8<-- [start:benchmark] -->
-Five markets from the [open-access EPF dataset](https://zenodo.org/records/4624805), 24 hourly
-prices per day. Every model gets the same inputs: 168 hours of price and two exogenous series,
-day-ahead forecasts of those two series, and the weekday. The last 364 days are the test set. The
-364 days before them choose the tree size, column sampling and number of rounds, and each model is
-then refitted once. Numbers are the error relative to the naive forecast, averaged over the markets.
+hBoost has been compared with LightGBM, XGBoost and CatBoost, all with the same inputs:
 
-| Layout | Model | MAE, L2 loss | RMSE, L2 loss | MAE, L1 loss | RMSE, L1 loss |
-|---|---|---|---|---|---|
-| one row per (day, hour) | hBoost `step`, linear leaves | **0.745** | **0.776** | **0.682** | **0.712** |
-| | hBoost `step` | 0.749 | 0.815 | 0.743 | 0.777 |
-| | CatBoost | 0.758 | 0.807 | 0.708 | 0.756 |
-| | XGBoost | 0.752 | 0.816 | 0.751 | 0.790 |
-| | LightGBM | 0.796 | 0.907 | 0.735 | 0.783 |
-| one row per day | hBoost `trajectory`, linear leaves | 0.810 | 0.791 | **0.720** | **0.727** |
-| | hBoost `trajectory` | 0.841 | 0.824 | 0.790 | 0.779 |
-| | CatBoost `MultiRMSE` | **0.808** | **0.790** | n/a | n/a |
-| | XGBoost `multi_output_tree` | 0.850 | 0.817 | 0.781 | 0.768 |
-| | LightGBM, 24 models | 0.833 | 0.807 | 0.799 | 0.783 |
-
-<img src="https://raw.githubusercontent.com/Erik-BM/hboost/main/docs/images/error.svg" width="49%" alt="Error relative to the naive forecast by market. Average: hBoost 0.682, CatBoost 0.708, LightGBM 0.735, XGBoost 0.751."> <img src="https://raw.githubusercontent.com/Erik-BM/hboost/main/docs/images/training_time.svg" width="49%" alt="Training time in seconds. One row per hour: hBoost 2.7, LightGBM 3.9, XGBoost 5.4, CatBoost 9.9. One row per day: hBoost 0.8, CatBoost 6.7, LightGBM 12.5, XGBoost 20.7.">
-
-*Left: one row per (day, hour), L1 loss, hBoost `step` with linear leaves. Right: L2 loss, 1,456 days and up to 32 leaves. LightGBM\* is 24 models, one per hour.*
-
-![Hourly German prices for 16 to 22 October 2017 with the hBoost forecast and the naive forecast](https://raw.githubusercontent.com/Erik-BM/hboost/main/docs/images/week.svg)
-
-*A week of the test year, picked because its error relative to the naive forecast (0.48) equals that of the full year.*
-<!-- --8<-- [end:benchmark] -->
-
-With constant leaves hBoost is on par with the established libraries. With linear leaves, the default, and the L1
-loss it is ahead of them, and a single model trains fastest in every setup.
-[The benchmark page](https://hboost.readthedocs.io/en/latest/benchmark/) has the intervals, the speed, price spikes and lows, the other hBoost settings, and the scripts that reproduce the runs.
+- [Ten public datasets](https://hboost.readthedocs.io/en/latest/public_benchmark/) from different fields, with 2 to 48,000
+  series: the four are about equally accurate, and hBoost is usually the fastest to train.
+- [Day-ahead electricity prices](https://hboost.readthedocs.io/en/latest/benchmark/) in five markets: with the L1 loss and
+  linear leaves, the default, hBoost is ahead of the others.
 
 ## Development
 
@@ -169,7 +157,7 @@ pip install -r docs/requirements.txt && mkdocs serve
 
 `crates/hboost-core` is plain Rust without Python dependencies, `crates/hboost-py` holds
 the bindings, `python/hboost` the user-facing API, and `packages/cuda` the package `hboost-cuda`. `docs/` builds the
-documentation for Read the Docs. Its home page and the two tables above take their text from this file, between
+documentation for Read the Docs. Its home page and the table of strategies take their text from this file, between
 the `--8<--` comments, the examples page from `examples/`, and the API reference from the docstrings. The tests run
 every script in `examples/`.
 

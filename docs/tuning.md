@@ -75,7 +75,7 @@ It needs `pip install scikit-learn optuna`: scikit-learn for the default split a
 | `HBoostExceedance` | `"log_loss"`, `"brier"` |
 
 or a function of the true targets and what `predict` returns for them. Given several, `tune` minimises the first and
-reports the others in `trials_`:
+reports the others in `trials_`. It needs one to compare `strategy="recursive"` with others, as its own loss is that of the next step:
 
 ```python
 def cost(y, forecast):                      # Too low costs three times as much as too high.

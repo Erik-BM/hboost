@@ -14,13 +14,14 @@ from typing import Any
 
 import numpy as np
 
-from . import _budget, _core, _device, _transform
+from . import _budget, _core, _device, _recursive, _transform
 from ._encode import Categorical, Encoders
 from ._explain import Explanation, grouped
 from ._prepare import Samples, fit_scaler, read, same_length, samples, scaled, translated, windows
 from ._scale import KINDS, Levels, Scaler
 
 _OBJECTIVES = ("l2", "l1", "huber", "mape", "quantile")
+_STRATEGIES = ("trajectory", "step", "causal", "recursive")
 _GROW_POLICIES = ("leafwise", "symmetric")
 _BASELINES = ("none", "last", "mean")
 _STARTS = ("auto", "mean", "median", "mode", "zero")
@@ -44,7 +45,10 @@ class HBoost:
         trajectory. ``"step"`` treats every (window, step) pair as a row, which lets splits use the forecast
         step, step-aligned ``X_future`` and ``seasonal_lags``. ``"causal"`` grows one tree per step and
         round. Each step starts from the forecast of the step before and boosts what is left, so no step
-        depends on a later one or its inputs.
+        depends on a later one or its inputs. ``"recursive"`` trains one model of the next step, whose
+        forecasts take the place of the past for the steps that follow. The other features of ``X`` are missing
+        there. The losses and early stopping are those of one step, and ``normalize`` scales the past anew for
+        every step. Not for ``"quantile"``, classes, tables, ``Thief`` or ``Ensembler``.
     grow_policy
         ``"leafwise"`` always splits the leaf that gains the most. ``"symmetric"`` asks one question per level,
         the same for all leaves, except that leaves which it would leave too small stay whole.
@@ -147,7 +151,7 @@ class HBoost:
         at the end.
     subsample, subsample_block
         Fraction of windows per tree, drawn in blocks of consecutive windows. The default block covers one
-        horizon.
+        horizon. With ``strategy="recursive"`` these are windows of one step.
     bagging_temperature
         Weigh the blocks for every tree by random numbers ``(-ln u) ** bagging_temperature``. 1 gives the
         Bayesian bootstrap, 0 equal weights.
@@ -327,10 +331,17 @@ class HBoost:
         horizon, n_targets = data.y.shape[1:]
         params = self._core_params(n_targets)
         history = params["target_features"]
+        recursive = self.strategy == "recursive"
+        if recursive:
+            _recursive.check(self, data, history, table)
+            # To the core, a window of one step is a whole trajectory. A block still covers a horizon.
+            params |= {"strategy": "trajectory", "subsample_block": self.subsample_block or horizon}
         sizes = [a.shape[2] if a is not None else 0 for a in (data.X, data.X_future)]
         params["monotone"] = _directions(self.monotone, sizes[0], "monotone")
         params["monotone_future"] = _directions(self.monotone_future, sizes[1], "monotone_future")
         self._check_scaling(params["monotone"])
+        if recursive:
+            _recursive.check_monotone(params["monotone"], params["monotone_future"], history)
         encoders = Encoders.fit(self, data.X, data.X_future)
         data = translated(self, encoders, data, history, check=True)
 
@@ -343,12 +354,20 @@ class HBoost:
         elif self.early_stopping_rounds:
             data, held_out = data.hold_out(self.validation_fraction)
 
+        counts = [len(data.X), 0 if held_out is None else len(held_out.X)]
+        steps = horizon  # That the core forecasts at once.
+        if recursive:
+            steps, share = 1, self.normalize == "none"
+            data = _recursive.one_step(data, history, self.seed, share=share)
+            if held_out is not None:
+                held_out = _recursive.one_step(held_out, history, self.seed, share=share)
+
         scaler, units = None, [1.0, 1.0]
         if self.normalize != "none":
             scaler, levels = fit_scaler(self, encoders, data, history)
-            data, units[0] = self._scaled(scaler, levels, data, horizon)
+            data, units[0] = self._scaled(scaler, levels, data, steps)
             if held_out is not None:
-                held_out, units[1] = self._scaled(scaler, scaler.levels(held_out.X), held_out, horizon)
+                held_out, units[1] = self._scaled(scaler, scaler.levels(held_out.X), held_out, steps)
         # Encoding and scaling add features, which are free to move the forecast either way.
         for signs, a in (("monotone", data.X), ("monotone_future", data.X_future)):
             if params[signs]:
@@ -357,7 +376,7 @@ class HBoost:
         train_set, eval_data = data.packed(), None if held_out is None else held_out.packed()
 
         def train_core(changed: dict[str, Any], on_round: Callable[..., bool]) -> _core.Model:
-            shape = (horizon, n_targets)
+            shape = (steps, n_targets)
             return core.fit(
                 json.dumps(params | changed), train_set, eval_data, *shape, self._threads(), on_round
             )
@@ -403,8 +422,7 @@ class HBoost:
         self._start_loss = None if start is None else start * units[1]
         self.n_trees_ = self._model.n_trees
         self.n_rounds_ = self._model.n_rounds
-        self.n_train_ = len(data.X)
-        self.n_validation_ = 0 if held_out is None else len(held_out.X)
+        self.n_train_, self.n_validation_ = counts
         return self
 
     def predict(
@@ -417,10 +435,14 @@ class HBoost:
         """Forecasts laid out like the training ``y``, plus a last axis for ``quantiles``. A model
         that was trained from an ``init_score`` needs one here too."""
         model = self._fitted()
-        inputs, levels, full = self._prepared(X, X_future, init_score)
-        out = model.predict(*inputs, self._threads()).reshape(*full, *self._last_axis())
-        if levels is not None and not self._labels:
-            out = self._scaler.restore(out, levels)
+        data, full = self._prepared(X, X_future, init_score)
+
+        def forecast(data: Samples) -> tuple[np.ndarray]:
+            inputs, levels, shape = self._packed(data)
+            out = model.predict(*inputs, self._threads()).reshape(shape)
+            return (out if levels is None or self._labels else self._scaler.restore(out, levels),)
+
+        (out,) = self._forecast(data, forecast)
         if self.transform is not None:
             out = _transform.restore(self.transform, out)
         out = self._sorted(out)
@@ -447,15 +469,20 @@ class HBoost:
         """
         model = self._fitted()
         named, groups = grouped(self.feature_importances(), self._sizes, by)
-        inputs, levels, full = self._prepared(X, X_future, init_score)
-        got = model.explain(*inputs, groups, len(named), self._threads())
-        shape = (*full, *self._last_axis())
-        base, forecast = (a.reshape(shape) for a in got[::2])
-        values = got[1].reshape(*shape, len(named))
-        if levels is not None and not self._labels:
-            scale = levels[1][:, self._scaler.targets]
-            values *= scale.reshape(len(scale), 1, -1, *[1] * (values.ndim - 3)).astype(np.float32)
-            base, forecast = (self._scaler.restore(a, levels) for a in (base, forecast))
+        data, full = self._prepared(X, X_future, init_score)
+
+        def explained(data: Samples) -> tuple[np.ndarray, ...]:
+            inputs, levels, shape = self._packed(data)
+            got = model.explain(*inputs, groups, len(named), self._threads())
+            base, forecast = (a.reshape(shape) for a in got[::2])
+            values = got[1].reshape(*shape, len(named))
+            if levels is not None and not self._labels:
+                scale = levels[1][:, self._scaler.targets]
+                values *= scale.reshape(len(scale), 1, -1, *[1] * (values.ndim - 3)).astype(np.float32)
+                base, forecast = (self._scaler.restore(a, levels) for a in (base, forecast))
+            return forecast, base, values
+
+        forecast, base, values = self._forecast(data, explained)
         if self.nonnegative_gaps:
             gap = forecast - base - values.sum(axis=-1)
             named, values = [*named, {"kind": "gap"}], np.concatenate([values, gap[..., None]], axis=-1)
@@ -469,23 +496,39 @@ class HBoost:
         outer = self._outer(full) + base.shape[3:]
         return Explanation(base.reshape(outer), values.reshape(*outer, len(named)), named)
 
-    def _prepared(self, X: np.ndarray, X_future: np.ndarray | None, init_score: np.ndarray | None) -> tuple:
-        """What the core needs for a forecast, the center and scale of every window if the model normalises,
-        and the ``(N, T_out, K)`` shape of the forecast."""
+    def _prepared(
+        self, X: np.ndarray, X_future: np.ndarray | None, init_score: np.ndarray | None
+    ) -> tuple[Samples, tuple[int, int, int]]:
+        """The inputs of a forecast, encoded and transformed, and its ``(N, T_out, K)`` shape."""
         X = samples(X, "X", self._table, self.missing)
         full = (len(X), *self._shape)
         init = self._starts(init_score, self._outer(full), full)
         X_future = None if X_future is None else windows(X_future, "X_future", self.missing)
         same_length(X=X, X_future=X_future)
-        horizon, n_targets = self._shape
         data = Samples(X, X_future=X_future, init=init)
-        data = translated(self, self._encoders, data, self._history(n_targets))
+        return translated(self, self._encoders, data, self._history(self._shape[1])), full
+
+    def _packed(self, data: Samples) -> tuple[tuple, Levels | None, tuple[int, ...]]:
+        """What the core needs for a forecast, the center and scale of every window if the model normalises, and the
+        shape of what the core returns."""
+        horizon, n_targets = self._shape
+        if self.strategy == "recursive":
+            horizon = 1
         levels = None
         if self._scaler is not None:
             levels = self._scaler.levels(data.X)
             data, _ = self._scaled(self._scaler, levels, data, horizon)
         X, ahead, _, _, init = data.packed()
-        return (X, ahead, init), levels, full
+        return (X, ahead, init), levels, (len(data.X), horizon, n_targets, *self._last_axis())
+
+    def _forecast(
+        self, data: Samples, run: Callable[[Samples], tuple[np.ndarray, ...]]
+    ) -> tuple[np.ndarray, ...]:
+        """What ``run`` returns for all steps, the forecast first."""
+        if self.strategy != "recursive":
+            return run(data)
+        horizon, n_targets = self._shape
+        return _recursive.roll(data, horizon, self._history(n_targets), run, self._sorted)
 
     def _read(self, table: bool, name: str, X, y, X_future=None, weight=None, init=None) -> Samples:
         """What ``fit`` gets, with all axes and the targets in order."""
@@ -684,6 +727,8 @@ class HBoost:
             raise ValueError(f"baseline must be one of {_BASELINES} or ('seasonal', s), got {baseline!r}")
         if self.grow_policy not in _GROW_POLICIES:
             raise ValueError(f"grow_policy must be one of {_GROW_POLICIES}, got {self.grow_policy!r}")
+        if self.strategy not in _STRATEGIES:
+            raise ValueError(f"strategy must be one of {_STRATEGIES}, got {self.strategy!r}")
         neighbors = (self.neighbors,) * 2 if np.ndim(self.neighbors) == 0 else tuple(self.neighbors)
         if len(neighbors) != 2 or min(neighbors) < 0:
             raise ValueError(f"neighbors must be n or (before, after), got {self.neighbors!r}")

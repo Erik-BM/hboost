@@ -1,4 +1,4 @@
-"""Compare the three strategies, and neighbours, on the same windows.
+"""Compare the strategies, and neighbours, on the same windows.
 
     python examples/strategies.py
 """
@@ -23,6 +23,7 @@ train, test = slice(None, -30), slice(-30, None)
 setups = {
     "trajectory": dict(strategy="trajectory"),  # one leaf holds all 24 hours
     "causal": dict(strategy="causal"),  # an hour starts from the forecast of the hour before
+    "recursive": dict(strategy="recursive"),  # one model of the next hour, which reads its own forecasts
     "step": dict(strategy="step"),  # one row per (day, hour), each sees its own temperature
     "step, seasonal_lags": dict(strategy="step", seasonal_lags=[24, 168]),  # and the same hour before
     "step, neighbors=(2, 0)": dict(strategy="step", neighbors=(2, 0)),  # and the forecasts of two hours before

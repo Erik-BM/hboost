@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+Training on the CPU is faster, most of all for `strategy="step"` and `"causal"` with one target: with 100,000 windows and `"step"` about a quarter less time on an Apple M2 Pro, and with `"trajectory"` a few percent. Models and forecasts are the same as before, bit for bit. Training on the GPU does less work per round as well; how much that gains has not been measured.
+
+New: `strategy="recursive"` trains one model of the next step, whose forecasts take the place of the past for the steps that follow. It trains on the GPU as well. [The documentation](https://hboost.readthedocs.io/en/latest/strategies/#recursive-forecasts) says when it does better than forecasting the whole horizon at once, and what it does not support. Models with other strategies are the same as before.
+
+An unknown `strategy` now raises an error that names the known ones.
+
 ## 0.3.0
 
 Training with `linear_leaves`, the default, is faster. With 100,000 windows and a horizon of 24 hours, `strategy="trajectory"` trains 1.8 times as fast on 4 cores, or 1.5 times with `objective="l1"`, and with a horizon of a week 2.4 times; `"step"` and `"causal"` gain about a tenth. Apart from the fixes below, models and forecasts are the same as before, bit for bit.

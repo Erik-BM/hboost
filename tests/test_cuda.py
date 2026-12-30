@@ -17,6 +17,7 @@ MODELS = {
     "step": {"strategy": "step", "seasonal_lags": [24]},
     "neighbors": {"strategy": "step", "neighbors": 1},
     "causal": {"strategy": "causal"},
+    "recursive": {"strategy": "recursive"},
     "l1": {"objective": "l1"},
     "mape": {"objective": "mape"},
     "quantiles": {"objective": "quantile", "quantiles": [0.1, 0.5, 0.9]},

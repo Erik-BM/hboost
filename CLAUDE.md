@@ -19,14 +19,17 @@ Parameters go from Python to Rust as JSON, which `Params` in `params.rs` reads. 
 ## Python
 
 `HBoost.fit` in `_model.py` prepares the data in a fixed order: missing values, order of the targets, categorical encoding,
-`transform`, hold-out for early stopping, `normalize`. `predict` applies the same to the inputs, and then
-undoes `normalize` and `transform` in the forecast. A new step needs its place in both. `explain` shares `_prepared` with
+`transform`, hold-out for early stopping, windows of one step for `strategy="recursive"`, `normalize`. `predict` applies the
+same to the inputs, and then undoes `normalize` and `transform` in the forecast. A new step needs its place in both. `explain` shares `_prepared` with
 `predict`, but undoes `normalize` and the order of the targets by itself.
 
 The steps are in `_prepare.py`, which `HBoost`, `Thief` and `Ensembler` share: `read` checks what the user gives and makes
 `Samples` of it, `translated` encodes and transforms, `Samples.hold_out` splits and `scaled` normalises. `Thief` does all of
 it once, so the models of its levels must not repeat it; `whole` in `_new_models` turns it off for them.
 
+- `strategy="recursive"` is only known to Python, in `_recursive.py`. `one_step` cuts the data into windows of one step after the
+  hold-out and before `normalize`, so the core trains a `trajectory` with a horizon of 1, on either device. `roll` feeds the forecasts
+  back for `predict` and `explain`.
 - `HBoostClassifier` extends `HBoost`, and `HBoostExceedance` extends that. They override hooks such as
   `_core_objective`, `_core_start` and `_last_axis`.
 - `Thief` and `Ensembler` are not subclasses. They train several `HBoost` models and take no classifiers.

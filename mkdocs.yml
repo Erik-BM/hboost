@@ -31,7 +31,9 @@ nav:
       - gpu.md
       - explain.md
   - examples.md
-  - benchmark.md
+  - Benchmarks:
+      - benchmark.md
+      - public_benchmark.md
   - api.md
 extra_css: [extra.css]
 markdown_extensions:

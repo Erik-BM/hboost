@@ -381,6 +381,19 @@ fn the_gpu_does_the_same_with_unit_weights() {
 }
 
 #[test]
+fn the_gpu_does_the_same_with_windows_of_one_step() {
+    // What strategy "recursive" trains on: some of the windows have no target at all.
+    let mut series = Series::new(6000, 48, 1);
+    let absent = (0..6000).filter(|i| i % 60 >= 12);
+    absent.for_each(|i| series.y[i] = f32::NAN);
+    let some = ["plain", "samples", "trimmed lines", "l1", "mape"];
+    let cases: Vec<Case> = (cases().into_iter())
+        .filter(|c| some.contains(&c.0))
+        .collect();
+    compare_all(&series, &cases);
+}
+
+#[test]
 fn the_gpu_does_the_same_with_chains_of_targets() {
     compare_all(&Series::new(3000, 48, 6).uneven(3), &chains());
 }
