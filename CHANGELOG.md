@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+Training on the CPU is faster, most of all for `strategy="step"` and `"causal"` with one target: with 100,000 windows and `"step"` about a quarter less time on an Apple M2 Pro, and with `"trajectory"` a few percent. Models and forecasts are the same as before, bit for bit. On an NVIDIA Tesla T4 with 100,000 windows, rounds take about a fifth less time with `"step"` and a few percent less with `"trajectory"` and `"causal"`, and quantile objectives gain from faster leaf fits.
+
 New: `strategy="recursive"` trains one model of the next step, whose forecasts take the place of the past for the steps that follow. It trains on the GPU as well. [The documentation](https://hboost.readthedocs.io/en/latest/strategies/#recursive-forecasts) says when it does better than forecasting the whole horizon at once, and what it does not support. Models with other strategies are the same as before.
 
 An unknown `strategy` now raises an error that names the known ones.

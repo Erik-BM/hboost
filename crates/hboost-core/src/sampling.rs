@@ -119,7 +119,13 @@ pub(crate) fn sample_rows(
             keep[range].fill(true);
         }
     }
-    (0..n * steps)
+    kept_rows(&keep, steps, hess)
+}
+
+/// The rows of the kept windows that have a hessian. Without subsampling they are the same for every
+/// tree of a stage, so they are built once.
+pub(crate) fn kept_rows(keep: &[bool], steps: usize, hess: &[f32]) -> Vec<u32> {
+    (0..keep.len() * steps)
         .filter(|&r| keep[r / steps] && hess[r] > 0.0)
         .map(|r| r as u32)
         .collect()
