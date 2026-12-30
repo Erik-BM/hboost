@@ -24,6 +24,26 @@ The model depends on how fast the machine is at that moment. To get the same one
 The other models take a `budget` too; `Thief` and `Ensembler` divide it among their models. Do not
 pass the `rounds_` of an `Ensembler` trained that way to a new one, since its models had learning rates of their own.
 
+## Quantiles that are too narrow
+
+A quantile model can overfit. Its band may cover about the right share of the training windows and much less of the
+later ones, so compare the coverage on both.
+
+With `strategy="trajectory"`, the default, a tree has one row per window. That leaves few rows for the many values in
+each leaf, so settings that suit one model per step and quantile can be too strong for all quantiles in one model.
+
+Remedies: `early_stopping_rounds` stops on the pinball loss averaged over all quantiles, measured on the latest
+`validation_fraction` of the windows, which are held out. Or lower the `learning_rate`, and try fewer `max_leaves` or
+more `min_samples_leaf`.
+
+Even then, coverage on later windows can stay below the nominal level, so measure it on windows kept aside:
+
+```python
+model = HBoost(objective="quantile", quantiles=[0.05, 0.5, 0.95], n_estimators=1000, early_stopping_rounds=50)
+model.fit(X, y, X_future=X_future)
+model.n_rounds_
+```
+
 ## Tuning the parameters
 
 `tune` searches for the parameters that forecast best in cross-validation. Say how to search and for how long:
