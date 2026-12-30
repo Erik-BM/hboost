@@ -6,6 +6,7 @@ use crate::booster::Model;
 use crate::grower::{Grower, Node, Table, Tree};
 use crate::leaves::LeafFit;
 use crate::sampling::Draw;
+use std::sync::Arc;
 
 pub(crate) enum Trainer {}
 
@@ -24,7 +25,7 @@ impl Trainer {
         _: &Grower<W>,
         _: &Draw<W>,
         _: usize,
-        _: Vec<u32>,
+        _: Arc<Vec<u32>>,
     ) -> Option<(Vec<Node>, Vec<LeafFit>, Vec<f64>)> {
         match *self {}
     }

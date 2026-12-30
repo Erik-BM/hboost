@@ -281,22 +281,57 @@ impl Table {
     /// Adds the cell of each of `rows` to the histogram of every column in `group`, which all
     /// share an anchor. Several columns per pass look each row up once, and additions to one
     /// histogram need not wait for those to another.
-    pub fn fill<const N: usize, const W: usize>(
+    pub fn fill<const N: usize, const W: usize, T: Acc<W>>(
         &self,
-        group: &mut [Scanned<W>; N],
+        slots: [Slot; N],
+        mut hists: [&mut [T]; N],
         rows: &[u32],
-        cells: &[Cell<W>],
+        cells: &[T],
     ) {
         let bins = &self.bins[..];
-        let anchor = &self.anchors[group[0].slot.anchor as usize][..];
-        let offsets = group.each_ref().map(|c| c.slot.offset);
-        let mut hists = group.each_mut().map(|c| &mut *c.own);
+        let anchor = &self.anchors[slots[0].anchor as usize][..];
+        let offsets = slots.map(|slot| slot.offset);
         for (&r, &cell) in rows.iter().zip(cells) {
             let at = anchor[r as usize] as usize;
             for (hist, offset) in hists.iter_mut().zip(offsets) {
-                hist[bins[at.wrapping_add(offset)] as usize].add(&cell);
+                // The position stays checked: the anchors and offsets that give it are not
+                // argued here, so an out-of-range one must still panic.
+                let bin = bins[at.wrapping_add(offset)] as usize;
+                debug_assert!(bin < hist.len(), "bin {bin} of {} bins", hist.len());
+                // SAFETY: `bin` is a bin of this column. `Binner::bin` returns at most
+                // `n_bins() - 1`, forecasts and step bins are below `n_bins` by construction,
+                // and `hist` has `n_bins` cells for this column (`by_column`), so `bin < hist.len()`.
+                unsafe { hist.get_unchecked_mut(bin) }.add(&cell);
             }
         }
+    }
+
+    /// `fill` for a group of 1, 2, 4 or 8 columns, which share an anchor.
+    pub fn fill_group<const W: usize, T: Acc<W>>(
+        &self,
+        slots: &[Slot],
+        hists: Vec<&mut [T]>,
+        rows: &[u32],
+        cells: &[T],
+    ) {
+        match slots.len() {
+            8 => self.fill_n::<8, W, T>(slots, hists, rows, cells),
+            4 => self.fill_n::<4, W, T>(slots, hists, rows, cells),
+            2 => self.fill_n::<2, W, T>(slots, hists, rows, cells),
+            _ => self.fill_n::<1, W, T>(slots, hists, rows, cells),
+        }
+    }
+
+    fn fill_n<const N: usize, const W: usize, T: Acc<W>>(
+        &self,
+        slots: &[Slot],
+        hists: Vec<&mut [T]>,
+        rows: &[u32],
+        cells: &[T],
+    ) {
+        let slots: [Slot; N] = slots.try_into().unwrap();
+        let hists: [&mut [T]; N] = hists.try_into().ok().unwrap();
+        self.fill(slots, hists, rows, cells)
     }
 
     /// The values that `rows` have in a past or future column.
@@ -576,8 +611,108 @@ impl<const W: usize> Cell<W> {
     }
 }
 
+/// A cell of a leaf whose rows all have a hessian of 1. Its count is its hessian, so only the
+/// gradients and the hessian are summed; `Cell::n` is set from `h` once the histogram is filled.
+#[derive(Clone, Copy)]
+pub(crate) struct Slim<const W: usize> {
+    pub g: [f64; W],
+    pub h: f64,
+}
+
+/// What histograms are filled with: a full `Cell`, or a `Slim` one for a leaf of unit hessian.
+pub(crate) trait Acc<const W: usize>: Copy + Send + Sync {
+    const ZERO: Self;
+    fn add(&mut self, o: &Self);
+    /// Runs `f`, which fills the histograms of `group`, and leaves them as `Cell`s.
+    fn with_hists<R>(group: &mut [Scanned<'_, W>], f: impl FnOnce(Vec<&mut [Self]>) -> R) -> R;
+}
+
+impl<const W: usize> Acc<W> for Cell<W> {
+    const ZERO: Self = Cell::ZERO;
+
+    #[inline]
+    fn add(&mut self, o: &Self) {
+        Cell::add(self, o)
+    }
+
+    fn with_hists<R>(group: &mut [Scanned<'_, W>], f: impl FnOnce(Vec<&mut [Self]>) -> R) -> R {
+        let hists = group
+            .iter_mut()
+            .map(|c| {
+                c.own.fill(Cell::ZERO);
+                &mut *c.own
+            })
+            .collect();
+        f(hists)
+    }
+}
+
+impl<const W: usize> Acc<W> for Slim<W> {
+    const ZERO: Self = Slim {
+        g: [0.0; W],
+        h: 0.0,
+    };
+
+    #[inline]
+    fn add(&mut self, o: &Self) {
+        for w in 0..W {
+            self.g[w] += o.g[w];
+        }
+        self.h += o.h;
+    }
+
+    fn with_hists<R>(group: &mut [Scanned<'_, W>], f: impl FnOnce(Vec<&mut [Self]>) -> R) -> R {
+        let mut scratch = vec![Slim::ZERO; group.iter().map(|c| c.own.len()).sum()];
+        let result = {
+            let mut rest = &mut scratch[..];
+            let hists = group
+                .iter()
+                .map(|c| {
+                    let (hist, tail) = std::mem::take(&mut rest).split_at_mut(c.own.len());
+                    rest = tail;
+                    hist
+                })
+                .collect();
+            f(hists)
+        };
+        let mut at = 0;
+        for c in group.iter_mut() {
+            let n = c.own.len();
+            for (own, s) in c.own.iter_mut().zip(&scratch[at..at + n]) {
+                *own = Cell {
+                    g: s.g,
+                    h: s.h,
+                    n: s.h,
+                };
+            }
+            at += n;
+        }
+        result
+    }
+}
+
 /// Columns whose histograms are built in one pass over the rows.
-pub(crate) const GROUP: usize = 4;
+pub(crate) const GROUP: usize = 8;
+
+/// Splits columns that share an anchor into groups of `GROUP`, then of 4, 2 and 1 for the rest,
+/// so that no column goes alone while a pair or four could be done together.
+fn groups_of<'a, 'h, const W: usize>(
+    mut same: &'a mut [Scanned<'h, W>],
+) -> Vec<&'a mut [Scanned<'h, W>]> {
+    let mut out = vec![];
+    while !same.is_empty() {
+        let n = match same.len() {
+            n if n >= GROUP => GROUP,
+            n if n >= 4 => 4,
+            n if n >= 2 => 2,
+            _ => 1,
+        };
+        let (head, tail) = same.split_at_mut(n);
+        out.push(head);
+        same = tail;
+    }
+    out
+}
 
 /// A column during a scan: where it reads, and the histograms of the scanned leaf and, if it is
 /// wanted, of its sibling.
@@ -1037,19 +1172,39 @@ impl<const W: usize> Grower<'_, W> {
         parent: Option<&mut [Cell<W>]>,
         draws: [Option<Draw>; 2],
     ) -> [Option<Split>; 2] {
-        // Gather once so that every column reads gradients sequentially.
-        let cells: Vec<Cell<W>> = rows
-            .par_iter()
-            .with_min_len(PIECE)
-            .map(|&r| Cell {
+        // With unit hessians the histograms count rows in `h`, so they fill `Slim` cells.
+        if rows.iter().all(|&r| self.hess[r as usize] == 1.0) {
+            self.scan_with(rows, hist, parent, draws, |r| Slim {
+                g: self.grad[r as usize].map(f64::from),
+                h: 1.0,
+            })
+        } else {
+            self.scan_with(rows, hist, parent, draws, |r| Cell {
                 g: self.grad[r as usize].map(f64::from),
                 h: self.hess[r as usize] as f64,
                 n: 1.0,
             })
+        }
+    }
+
+    /// `scan` with the cell of each row given by `cell`.
+    fn scan_with<T: Acc<W>>(
+        &self,
+        rows: &[u32],
+        hist: &mut [Cell<W>],
+        parent: Option<&mut [Cell<W>]>,
+        draws: [Option<Draw>; 2],
+        cell: impl Fn(u32) -> T + Sync,
+    ) -> [Option<Split>; 2] {
+        // Gather once so that every column reads gradients sequentially.
+        let cells: Vec<T> = rows
+            .par_iter()
+            .with_min_len(PIECE)
+            .map(|&r| cell(r))
             .collect();
         // Columns that are constant within a window only need one entry per window.
         let steps = self.table.rows_per_window;
-        let windowed = (steps > 1).then(|| sum_windows(rows, &cells, steps));
+        let windowed = (steps > 1).then(|| sum_windows::<W, T>(rows, &cells, steps));
         let (window_rows, window_cells) = windowed
             .as_ref()
             .map_or((rows, &cells), |(r, c)| (&r[..], c));
@@ -1065,7 +1220,7 @@ impl<const W: usize> Grower<'_, W> {
             .collect();
         let groups: Vec<_> = columns
             .chunk_by_mut(|a, b| a.slot.anchor == b.slot.anchor)
-            .flat_map(|same| same.chunks_mut(GROUP))
+            .flat_map(|same| groups_of(same))
             .collect();
         let min_len = (16384 / GROUP / (rows.len() + 512)).max(1);
         groups
@@ -1077,13 +1232,10 @@ impl<const W: usize> Grower<'_, W> {
                 } else {
                     (rows, &cells)
                 };
-                group.iter_mut().for_each(|c| c.own.fill(Cell::ZERO));
-                match <&mut [_; GROUP]>::try_from(&mut *group) {
-                    Ok(group) => self.table.fill(group, rows, cells),
-                    Err(_) => group.iter_mut().for_each(|c| {
-                        self.table.fill(std::array::from_mut(c), rows, cells);
-                    }),
-                }
+                let slots: Vec<Slot> = group.iter().map(|c| c.slot).collect();
+                <T as Acc<W>>::with_hists(group, |hists| {
+                    self.table.fill_group::<W, T>(&slots, hists, rows, cells)
+                });
                 let mut found = [None; 2];
                 for Scanned {
                     col, own, sibling, ..
@@ -1378,14 +1530,14 @@ fn split_rows(rows: &mut [u32], goes_left: impl Fn(u32) -> bool + Sync) -> usize
 
 /// Sums the cells of consecutive rows that belong to the same window of `steps` rows. Returns the
 /// first row of every window, and its sum.
-fn sum_windows<const W: usize>(
+fn sum_windows<const W: usize, T: Acc<W>>(
     rows: &[u32],
-    cells: &[Cell<W>],
+    cells: &[T],
     steps: usize,
-) -> (Vec<u32>, Vec<Cell<W>>) {
+) -> (Vec<u32>, Vec<T>) {
     let window = |k: usize| rows[k] / steps as u32;
     let sum = |range: Range<usize>| {
-        let mut out: (Vec<u32>, Vec<Cell<W>>) = (vec![], vec![]);
+        let mut out: (Vec<u32>, Vec<T>) = (vec![], vec![]);
         let mut current = u32::MAX;
         for k in range {
             if window(k) == current {
@@ -1409,7 +1561,7 @@ fn sum_windows<const W: usize>(
         return sum(0..rows.len());
     }
     let parts: Vec<_> = (starts.par_windows(2).map(|s| sum(s[0]..s[1]))).collect();
-    let mut out = (vec![], vec![]);
+    let mut out: (Vec<u32>, Vec<T>) = (vec![], vec![]);
     for (firsts, sums) in parts {
         out.0.extend(firsts);
         out.1.extend(sums);
@@ -1517,7 +1669,7 @@ mod tests {
                 n: 1.0,
             };
             let cells: Vec<Cell<2>> = rows.iter().map(cell).collect();
-            let (firsts, sums) = sum_windows(&rows, &cells, steps);
+            let (firsts, sums) = sum_windows::<2, _>(&rows, &cells, steps);
             let windows: Vec<&[u32]> = rows
                 .chunk_by(|a, b| a / steps as u32 == b / steps as u32)
                 .collect();

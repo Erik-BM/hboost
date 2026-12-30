@@ -245,6 +245,21 @@ extern "C" __global__ void tally(const float *raw, const Job *jobs, const Unit *
     }
     __syncthreads();
     const u32 shift = 24 - 8 * round;
+    // What does not depend on the row, read once per lane.
+    double scale_d[LANES];
+    float scale_f[LANES];
+    bool scale_exact[LANES];
+    u32 digits[LANES];
+    bool found[LANES];
+    for (u32 l = 0; l < lanes; l++) {
+        const u32 d = first + l;
+        const State state = states[at + d];
+        scale_d[l] = p.scales[at + d];
+        scale_f[l] = (float)scale_d[l];
+        scale_exact[l] = (double)scale_f[l] == scale_d[l];
+        digits[l] = state.digits;
+        found[l] = state.found;
+    }
     for (u32 i = unit.start + threadIdx.x; i < unit.end; i += blockDim.x) {
         const u32 row = rows[i];
         const float z = job.has_line ? value_at(raw, job, row) : 0.0f;
@@ -260,12 +275,21 @@ extern "C" __global__ void tally(const float *raw, const Job *jobs, const Unit *
                 continue;
             }
             const u32 key = key_of(v);
-            const State &state = states[at + d];
-            if (round > 0 && (!state.found || (key >> shift) >> 8 != state.digits)) {
+            if (round > 0 && (!found[l] || (key >> shift) >> 8 != digits[l])) {
                 continue;
             }
+            // `(u32)(w * scale + 0.5)`. A scale is a power of two, so `w * scale` is exact in float unless it
+            // overflows or turns subnormal; the float path is then the same, and `v - f` is exact too. Otherwise
+            // (the scale is not a float, or the product is out of the normal range) the double path is kept.
+            const float product = w * scale_f[l];
+            u32 whole;
+            if (scale_exact[l] && product >= 1.17549435e-38f && product < 2147483648.0f) {
+                const float f = floorf(product);
+                whole = (u32)f + (product - f >= 0.5f ? 1u : 0u);
+            } else {
+                whole = (u32)(w * scale_d[l] + 0.5);
+            }
             // Whatever counts at all counts something.
-            const u32 whole = (u32)(w * p.scales[at + d] + 0.5);
             atomicAdd(sums + l * DIGITS + ((key >> shift) & (DIGITS - 1)), whole > 0 ? whole : 1);
         }
     }

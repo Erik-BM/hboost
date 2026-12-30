@@ -145,6 +145,7 @@ unsafe impl DeviceRepr for Folds {}
 struct Kernels {
     histogram: CudaFunction,
     count_windows: CudaFunction,
+    gather: CudaFunction,
     add_windows: CudaFunction,
     class_terms: CudaFunction,
     gradients: CudaFunction,
@@ -170,6 +171,7 @@ impl Kernels {
         Ok(Self {
             histogram: histogram.load_function(&format!("histogram_{width}"))?,
             count_windows: histogram.load_function("count_windows")?,
+            gather: histogram.load_function("gather_values")?,
             add_windows: histogram.load_function(&format!("add_windows_{width}"))?,
             class_terms: plain("class_terms")?,
             gradients: by_width("gradients")?,
@@ -288,11 +290,15 @@ pub(crate) struct Trainer {
     /// Gradients and weights of the tree, and the integers that histograms add up.
     grad: CudaSlice<f32>,
     values: CudaSlice<u32>,
+    /// The values of the rows of a leaf in its order, for the columns that read them by row.
+    gathered: CudaSlice<u32>,
+    /// Whether every weight of the tree is one, so that the count is the weight.
+    unit_weight: u32,
     windows: Option<Windows>,
     pub(super) bag: Option<CudaSlice<f32>>,
     /// The rows that the last tree of every model started with, here and there. They are often the same for
     /// the next one.
-    first_rows: Vec<(Vec<u32>, CudaSlice<u32>)>,
+    first_rows: Vec<(Arc<Vec<u32>>, CudaSlice<u32>)>,
     n_rows: usize,
     pub(super) rows: CudaSlice<u32>,
     moved: CudaSlice<u32>,
@@ -448,6 +454,8 @@ impl Trainer {
             },
             grad: unsafe { room(&stream, n * (width + 1)) }?,
             values: unsafe { room(&stream, n * (width + 2)) }?,
+            gathered: unsafe { room(&stream, n * (width + 2)) }?,
+            unit_weight: 0,
             windows: match steps {
                 1 => None,
                 _ => Some(Windows {
@@ -460,7 +468,7 @@ impl Trainer {
             rows: unsafe { room(&stream, n) }?,
             moved: unsafe { room(&stream, n) }?,
             counts: unsafe { room(&stream, n.div_ceil(CHUNK)) }?,
-            first_rows: (models.map(|_| Ok((vec![], unsafe { room(&stream, n) }?))))
+            first_rows: (models.map(|_| Ok((Arc::default(), unsafe { room(&stream, n) }?))))
                 .collect::<Result<_, DriverError>>()?,
             n_rows: 0,
             stages,
@@ -524,7 +532,7 @@ impl Trainer {
         tree: &Grower<W>,
         draw: &sampling::Draw<W>,
         of: usize,
-        rows: Vec<u32>,
+        rows: Arc<Vec<u32>>,
     ) -> Option<(Vec<Node>, Vec<LeafFit>, Vec<f64>)> {
         self.attempt(|t| t.begin_tree(tree, draw, of, rows))?;
         let n_rows = self.n_rows;
@@ -548,7 +556,7 @@ impl Trainer {
         tree: &Grower<W>,
         draw: &sampling::Draw<W>,
         of: usize,
-        rows: Vec<u32>,
+        rows: Arc<Vec<u32>>,
     ) -> Result<(), String> {
         assert_eq!(W, self.width);
         let stream = &self.stream;
@@ -564,10 +572,12 @@ impl Trainer {
             return Ok(());
         }
         let (first_rows, device_first_rows) = &mut self.first_rows[of];
-        if *first_rows != rows {
-            let mut to = device_first_rows.slice_mut(..n_rows);
-            let copy = || stream.memcpy_htod(&rows, &mut to);
-            clock::span(stream, Cpu::Send, Some("copy there"), copy).map_err(wrong)?;
+        if !Arc::ptr_eq(first_rows, &rows) {
+            if **first_rows != *rows {
+                let mut to = device_first_rows.slice_mut(..n_rows);
+                let copy = || stream.memcpy_htod(&**rows, &mut to);
+                clock::span(stream, Cpu::Send, Some("copy there"), copy).map_err(wrong)?;
+            }
             *first_rows = rows;
         }
         let from = device_first_rows.slice(..n_rows);
@@ -652,6 +662,8 @@ impl Trainer {
             return Err("gradients and weights must be finite to train on a GPU".into());
         }
         self.spread = (all[W + 2] / all[W + 1].max(f64::MIN_POSITIVE)).sqrt();
+        // Weights of at most one that add up to the number of rows are all one, so the count is the weight.
+        self.unit_weight = (all[W] == 1.0 && all[W + 1] == n_rows as f64) as u32;
 
         // The sums over a block have 32 bits.
         let limit = ((1 << 31) / CHUNK - 1) as f64;
@@ -731,18 +743,28 @@ impl Trainer {
             by_row: 1,
             shift: 0,
         };
+        // Columns that are not all in one block read the values of every row, so they are copied in the order
+        // of the leaf once.
+        let by_row =
+            (windowed > 0 && self.windows.is_none() && windowed > self.per_block(self.window_bins))
+                || (others > 0 && others > self.per_block(self.step_bins));
+        // `add_windows` still reads by row, so it gets `own` as it is.
+        let in_order = match by_row && own.n > 0 {
+            true => self.gather(&own)?,
+            false => own,
+        };
         if windowed > 0 {
             // A window counts as a single row where columns are constant within it.
             let entries = match &self.windows {
                 Some(_) => self.add_windows(&own)?,
-                None => own,
+                None => in_order,
             };
             self.fill(&sums, 0..windowed, 0, self.window_bins, entries)?;
         }
         if others > 0 {
             let start = windowed * self.window_bins * values;
             let columns = windowed..windowed + others;
-            self.fill(&sums, columns, start, self.step_bins, own)?;
+            self.fill(&sums, columns, start, self.step_bins, in_order)?;
         }
         Ok(sums)
     }
@@ -805,8 +827,7 @@ impl Trainer {
         let slots = &self.columns.as_ref().expect("a tree has begun").slots;
         // 255 bins of 18 values take 18 KB, and every GPU offers 48 KB.
         let column = bins * (self.width + 2) * size_of::<u32>();
-        let per_block = self.tuning.shared.min(self.max_shared) / column;
-        let per_block = per_block.clamp(1, columns.len());
+        let per_block = self.per_block(bins).clamp(1, columns.len());
         let slots = slots.slice(columns.clone());
         launch!(
             self.stream,
@@ -827,8 +848,38 @@ impl Trainer {
             &(bins as u32),
             &(per_block as u32),
             &(CHUNK as u32),
+            &self.unit_weight,
             &address(&sums.slice(start..), &self.stream)
         )
+    }
+
+    /// How many columns with `bins` bins fit in the shared memory of a block of histograms.
+    fn per_block(&self, bins: usize) -> usize {
+        let column = bins * (self.width + 2) * size_of::<u32>();
+        (self.tuning.shared.min(self.max_shared) / column).max(1)
+    }
+
+    /// Copies the values of the rows of a leaf into the order of the leaf, which `fill` reads by position.
+    fn gather(&mut self, rows: &Entries) -> Result<Entries, DriverError> {
+        let (n, channels) = (rows.n as u32, (self.width + 2) as u32);
+        let gathered = address(&self.gathered, &self.stream);
+        launch!(
+            self.stream,
+            self.kernels.gather,
+            blocks(rows.n * (self.width + 2)),
+            &rows.values,
+            &rows.stride,
+            &rows.rows,
+            &n,
+            &channels,
+            &gathered
+        )?;
+        Ok(Entries {
+            values: gathered,
+            stride: n,
+            by_row: 0,
+            ..*rows
+        })
     }
 
     /// The threads of a block that searches splits, and the bytes that they share.

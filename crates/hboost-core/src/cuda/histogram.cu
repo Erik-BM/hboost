@@ -18,8 +18,10 @@ extern __shared__ u32 cells[];
 template <int V>
 static __device__ __forceinline__ void fill(const u8 *bins, const Slot *slots, u32 columns, const u32 *rows, u32 n,
                                             const u32 *found, u32 steps, const u32 *values, u32 stride, u32 by_row,
-                                            u32 shift, u32 max_bins, u32 per_block, u32 chunk, u64 *sums) {
+                                            u32 shift, u32 max_bins, u32 per_block, u32 chunk, u32 unit, u64 *sums) {
     const u32 thread = threadIdx.x, threads = blockDim.x;
+    // With `unit`, every weight is one, so it is the count: the weight is not added up, and is taken from the count.
+    const u32 weight = V - 2;
     const u32 first_column = blockIdx.x * per_block;
     const u32 own = columns - first_column < per_block ? columns - first_column : per_block;
     const u32 first = blockIdx.y * chunk;
@@ -50,6 +52,9 @@ static __device__ __forceinline__ void fill(const u8 *bins, const Slot *slots, u
             const u64 at = place_of(slots[first_column + c], window, step);
             u32 *cell = cells + (c * max_bins + bins[at]) * V;
             for (int v = 0; v < V; v++) {
+                if (unit && v == (int)weight) {
+                    continue;
+                }
                 atomicAdd(cell + v, (u32)own_values[v]);
             }
             c = c + 1 == own ? 0 : c + 1;
@@ -59,11 +64,25 @@ static __device__ __forceinline__ void fill(const u8 *bins, const Slot *slots, u
 
     u64 *out = sums + (u64)first_column * max_bins * V;
     for (u32 i = thread; i < size; i += threads) {
-        const u64 sum = (u64)(i64)(int)cells[i] << shift;
+        // The weight of a unit is the count, which is the next number of its bin.
+        const bool from_count = unit && i % V == weight;
+        const u64 sum = (u64)(i64)(int)cells[from_count ? i + 1 : i] << shift;
         if (sum != 0) {
             atomicAdd(out + i, sum);
         }
     }
+}
+
+// Copies the values of the rows of a leaf into the order of the leaf: `out[v * n + i]` is value `v` of the
+// `i`-th row. Columns that read the values by row would otherwise each read them again.
+extern "C" __global__ void gather_values(const u32 *values, u32 stride, const u32 *rows, u32 n, u32 channels,
+                                         u32 *out) {
+    const u64 at = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (at >= (u64)channels * n) {
+        return;
+    }
+    const u32 v = (u32)(at / n), i = (u32)(at % n);
+    out[at] = values[(u64)v * stride + rows[i]];
 }
 
 static __device__ __forceinline__ bool starts_window(const u32 *rows, u32 i, u32 steps) {
@@ -151,9 +170,9 @@ static __device__ __forceinline__ void add_windows(const u32 *rows, u32 n, u32 s
     extern "C" __global__ void histogram_##W(                                                                 \
         const u8 *bins, const Slot *slots, u32 columns, const u32 *rows, u32 n, const u32 *found, u32 steps,  \
         const u32 *values, u32 stride, u32 by_row, u32 shift, u32 max_bins, u32 per_block, u32 chunk,         \
-        u64 *sums) {                                                                                          \
+        u32 unit, u64 *sums) {                                                                                          \
         fill<W + 2>(bins, slots, columns, rows, n, found, steps, values, stride, by_row, shift, max_bins,     \
-                    per_block, chunk, sums);                                                                  \
+                    per_block, chunk, unit, sums);                                                                  \
     }                                                                                                         \
     extern "C" __global__ void add_windows_##W(const u32 *rows, u32 n, u32 steps, const u32 *values,          \
                                                u32 stride, u32 shift, u32 chunk, const u32 *counts,           \

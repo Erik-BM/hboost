@@ -370,6 +370,17 @@ fn the_gpu_does_the_same_with_weights_and_missing_targets() {
 }
 
 #[test]
+fn the_gpu_does_the_same_with_unit_weights() {
+    // Weights of one are the count, which the GPU takes instead of adding them up.
+    let mut series = Series::new(3000, 48, 6);
+    series.weight = Some(vec![1.0; series.y.len()]);
+    compare_all(&series, &cases());
+    let mut series = Series::new(3000, 48, 6).uneven(2);
+    series.weight = Some(vec![1.0; series.y.len()]);
+    compare_all(&series, &cases());
+}
+
+#[test]
 fn the_gpu_does_the_same_with_chains_of_targets() {
     compare_all(&Series::new(3000, 48, 6).uneven(3), &chains());
 }

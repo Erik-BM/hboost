@@ -9,13 +9,14 @@ use crate::monotone::enforce;
 use crate::objective::softmax;
 use crate::params::{Params, Strategy};
 use crate::rng::Rng;
-use crate::sampling::{bag_weights, projection, sample_rows, Candidates, Draw, Gains};
+use crate::sampling::{bag_weights, kept_rows, projection, sample_rows, Candidates, Draw, Gains};
 use crate::targets::Targets;
 use crate::{ensure, Error, Result};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 #[derive(Clone, Copy)]
 pub struct FitData<'a> {
@@ -603,7 +604,8 @@ impl Model {
         hess: &'a [f32],
         all: bool,
         rng: &mut Rng,
-    ) -> (Vec<u32>, Draw<'a, W>) {
+        fixed: Option<&Arc<Vec<u32>>>,
+    ) -> (Arc<Vec<u32>>, Draw<'a, W>) {
         let (params, x, steps) = (&self.params, targets.train.x, targets.steps);
         let mut projection = projection::<W>(targets.dims, rng);
         let mut average = [1.0; W];
@@ -612,7 +614,10 @@ impl Model {
             projection.iter_mut().for_each(|p| p[0] = p[0].abs());
             average = std::array::from_fn(|k| f64::from(k == 0));
         }
-        let rows = sample_rows(params, x, self.horizon, steps, hess, rng);
+        let rows = match fixed {
+            Some(rows) => Arc::clone(rows),
+            None => Arc::new(sample_rows(params, x, self.horizon, steps, hess, rng)),
+        };
         let bag = bag_weights(params, x, self.horizon, rng);
         let hess: Cow<[f32]> = match bag.is_empty() {
             true => Cow::Borrowed(hess),
@@ -719,7 +724,7 @@ impl Model {
         table: &Table,
         targets: &Targets,
         draw: &Draw<W>,
-        rows: Vec<u32>,
+        rows: Arc<Vec<u32>>,
         gains: &mut Gains,
         device: Device<W>,
     ) -> Tree {
@@ -753,7 +758,7 @@ impl Model {
                 fitted.unwrap_or_else(|| (vec![], vec![(vec![0.0; targets.dims], None)], vec![0.0]))
             }
             Device::Cpu(pred, pool) => {
-                let grown = grower.grow(rows, pool);
+                let grown = grower.grow(rows.to_vec(), pool);
                 let fitter = LeafFitter::new(self, table, targets, draw.stage, &draw.bag, pred);
                 let weight = |r: &Vec<u32>| r.iter().map(|&r| draw.hess[r as usize] as f64).sum();
                 let weights: Vec<f64> = grown.leaves.iter().map(weight).collect();
@@ -861,6 +866,24 @@ impl Model {
         let mut gains_without = vec![gains.clone(); folds];
         // A screened tree that finds no split says nothing about the columns it left out.
         let mut look_again = vec![false; stages];
+        // Without subsampling, the rows of a stage are the same in every tree, and so are those of each
+        // fold's models: they are built once and shared.
+        let fixed: Vec<Fixed> = match params.subsample == 1.0 {
+            true => (0..stages)
+                .map(|stage| {
+                    let keep = vec![true; train.x.n_samples];
+                    let rows = kept_rows(&keep, steps, &hess[stage]);
+                    let seen = (0..folds)
+                        .map(|k| {
+                            let seen = rows.iter().copied().filter(|&r| fold(r as usize) != k);
+                            Arc::new(seen.collect())
+                        })
+                        .collect();
+                    (Arc::new(rows), seen)
+                })
+                .collect(),
+            false => vec![],
+        };
         let mut pool = vec![];
         for round in 1..=params.n_estimators {
             // A round makes many short parallel calls. Running it inside the pool spares each of them
@@ -890,11 +913,29 @@ impl Model {
                 for stage in 0..stages {
                     let all = full_round || look_again[stage];
                     let (columns, hess, rng) = (&columns[stage], &hess[stage], &mut rngs[stage]);
-                    let (rows, draw) =
-                        self.draw::<W>(&targets, stage, round, columns, &binners, hess, all, rng);
+                    let fixed = fixed.get(stage);
+                    let (rows, draw) = self.draw::<W>(
+                        &targets,
+                        stage,
+                        round,
+                        columns,
+                        &binners,
+                        hess,
+                        all,
+                        rng,
+                        fixed.map(|f| &f.0),
+                    );
                     for (k, gains) in gains_without.iter_mut().enumerate() {
-                        let seen = rows.iter().copied().filter(|&r| fold(r as usize) != k);
-                        let (seen, gains) = (seen.collect(), &mut gains[stage]);
+                        let seen = match fixed {
+                            Some(f) => Arc::clone(&f.1[k]),
+                            None => Arc::new(
+                                rows.iter()
+                                    .copied()
+                                    .filter(|&r| fold(r as usize) != k)
+                                    .collect(),
+                            ),
+                        };
+                        let gains = &mut gains[stage];
                         match &mut trainer {
                             Some(trainer) => {
                                 let on = Device::Gpu(trainer, k + 1);
@@ -1253,6 +1294,9 @@ fn check_future(future: &Windows, x: &Windows, horizon: usize) -> Result<()> {
     );
     Ok(())
 }
+
+/// The rows of a stage that every tree of it has without subsampling, and those of each fold's models.
+type Fixed = (Arc<Vec<u32>>, Vec<Arc<Vec<u32>>>);
 
 /// The tree rows whose forecasts set the bin edges. They are drawn at random, as rows at regular
 /// distances could all be of the same few steps.
