@@ -812,6 +812,21 @@ pub(crate) trait Place<const W: usize> {
         draws: [Option<Draw>; 2],
     ) -> [(Self::Hist, Option<Split>); 2];
 
+    /// Starts work on the leaf with `rows`, which is split after the one with `splitting`. Its
+    /// division and the search of its smaller child may then be done before the split is needed.
+    /// Nothing is returned: what is done is kept for `divide` and `children`. The default does
+    /// nothing, as the CPU does its work when it is needed.
+    fn speculate(
+        &mut self,
+        _: &Grower<W>,
+        _splitting: Range<usize>,
+        _rows: Range<usize>,
+        _node: &Node,
+        _hist: &mut Self::Hist,
+        _child_depth_ok: bool,
+    ) {
+    }
+
     /// The split that gains the most over all of these leaves together.
     fn question(&mut self, tree: &Grower<W>, leaves: &[&Self::Hist], draw: &Draw) -> Option<Split>;
 
@@ -1016,6 +1031,34 @@ impl<const W: usize> Grower<'_, W> {
                 .filter_map(|i| leaves[i].split.map(|s| (i, s)))
                 .reduce(|a, b| if b.1.gain > a.1.gain { b } else { a });
             let Some((at, split)) = best else { break };
+            // Speculation needs the split of the other leaf to be the same as it is when it is split,
+            // which only holds without noise and without draws of columns.
+            let speculate = self.noise == 0.0 && self.params.colsample_split == 1.0;
+            if speculate && leaves.len() + 2 <= max_leaves {
+                let second = (0..leaves.len())
+                    .filter(|&i| i != at)
+                    .filter_map(|i| leaves[i].split.map(|s| (i, s)))
+                    .reduce(|a, b| if b.1.gain > a.1.gain { b } else { a });
+                if let Some((b, s)) = second {
+                    let node = Node {
+                        col: self.cols[s.col],
+                        threshold: s.threshold,
+                        missing_left: s.missing_left,
+                        left: 0,
+                        right: 0,
+                        gain: s.gain,
+                    };
+                    let child_depth_ok = match self.params.max_depth {
+                        0 => true,
+                        max => leaves[b].depth + 1 < max,
+                    };
+                    let splitting = leaves[at].start..leaves[at].end;
+                    let rows = leaves[b].start..leaves[b].end;
+                    if let Some(hist) = leaves[b].hist.as_mut() {
+                        place.speculate(self, splitting, rows, &node, hist, child_depth_ok);
+                    }
+                }
+            }
             let last = leaves.len() + 1 == max_leaves;
             let wanted = |leaf: &Leaf<P::Hist>| !last && self.splittable(leaf);
             let (left, right) =

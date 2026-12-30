@@ -244,6 +244,22 @@ pub(crate) struct Hist {
     left: usize,
 }
 
+/// A leaf that was divided ahead of time. `own` is the histogram of its smaller child, and `sides` the best
+/// splits of the smaller child and of the other one.
+struct Cached {
+    rows: Range<usize>,
+    own: CudaSlice<i64>,
+    sides: [Option<(Split, usize)>; 2],
+}
+
+/// The search of a speculated child whose result is not downloaded yet.
+struct Pending {
+    rows: Range<usize>,
+    own: CudaSlice<i64>,
+    found: CudaSlice<Found>,
+    draws: [Option<Draw>; 2],
+}
+
 /// Everything that training changes and reads.
 pub(crate) struct Trainer {
     pub(super) stream: Arc<CudaStream>,
@@ -302,6 +318,8 @@ pub(crate) struct Trainer {
     n_rows: usize,
     pub(super) rows: CudaSlice<u32>,
     moved: CudaSlice<u32>,
+    /// The rows of a leaf that `speculate` moves, which `rows` keeps in their order until the leaf is divided.
+    spec_rows: CudaSlice<u32>,
     counts: CudaSlice<u32>,
     columns: Option<Columns>,
     /// What every search of the tree has in common, and the spread of the gradients.
@@ -309,6 +327,11 @@ pub(crate) struct Trainer {
     spread: f64,
     /// Histogram buffers that are free.
     pool: Vec<CudaSlice<i64>>,
+    /// The search of a speculated child that is launched, and the leaves whose division is done.
+    pending: Option<Pending>,
+    cached: Vec<Cached>,
+    /// The leaf that `divide` has cached, for the `children` that follow it.
+    divided: Option<Cached>,
     /// The first thing that went wrong, after which nothing is done any more.
     error: Option<String>,
 }
@@ -467,6 +490,7 @@ impl Trainer {
             },
             rows: unsafe { room(&stream, n) }?,
             moved: unsafe { room(&stream, n) }?,
+            spec_rows: unsafe { room(&stream, n) }?,
             counts: unsafe { room(&stream, n.div_ceil(CHUNK)) }?,
             first_rows: (models.map(|_| Ok((Arc::default(), unsafe { room(&stream, n) }?))))
                 .collect::<Result<_, DriverError>>()?,
@@ -505,6 +529,9 @@ impl Trainer {
             },
             spread: 0.0,
             pool: vec![],
+            pending: None,
+            cached: vec![],
+            divided: None,
             error: None,
             stream,
         })
@@ -541,6 +568,7 @@ impl Trainer {
             n_rows,
         };
         let (nodes, leaves) = tree.grow_in(&mut place);
+        self.end_speculation();
         let targets = self.targets(draw.stage, of);
         let fitted = self.attempt(|t| match n_rows {
             0 => Ok((vec![(vec![0.0; t.dims], None)], vec![0.0])),
@@ -719,8 +747,9 @@ impl Trainer {
         }
     }
 
-    /// The histogram of these rows. Columns that are constant within a window come first.
-    fn histogram(&mut self, rows: Range<usize>) -> Result<CudaSlice<i64>, DriverError> {
+    /// The histogram of these rows, which start at `from` on the GPU. Columns that are constant within a window
+    /// come first.
+    fn histogram(&mut self, rows: Range<usize>, from: u64) -> Result<CudaSlice<i64>, DriverError> {
         let columns = self.columns.as_ref().expect("a tree has begun");
         let (values, windowed) = (self.width + 2, columns.windowed);
         let others = columns.cols.len() - windowed;
@@ -734,7 +763,7 @@ impl Trainer {
         clock::span(&self.stream, Cpu::Start, Some("set to zero"), zero)?;
 
         let own = Entries {
-            rows: address(&self.rows.slice(rows.clone()), &self.stream),
+            rows: from,
             n: rows.len(),
             found: 0,
             steps: self.steps as u32,
@@ -897,6 +926,17 @@ impl Trainer {
         parent: Option<&CudaSlice<i64>>,
         draws: &[Option<Draw>; 2],
     ) -> Result<[Option<(Split, usize)>; 2], DriverError> {
+        let found = self.search_launch(own, parent, draws)?;
+        self.pick(&found, draws)
+    }
+
+    /// Launches the search of `search`, without waiting for it. The splits are in the buffer that it returns.
+    fn search_launch(
+        &mut self,
+        own: &CudaSlice<i64>,
+        parent: Option<&CudaSlice<i64>>,
+        draws: &[Option<Draw>; 2],
+    ) -> Result<CudaSlice<Found>, DriverError> {
         let columns = self.columns.as_ref().expect("a tree has begun");
         let n = columns.cols.len();
         let of = |d: &Option<Draw>| d.as_ref().map_or((0.0, 0, 0), |d| (d.noise, d.seed, 1));
@@ -924,13 +964,131 @@ impl Trainer {
             &columns.signs,
             &mut found
         )?;
+        Ok(found)
+    }
+
+    /// Waits for the splits of a search that `search_launch` started, and picks the best of each side that
+    /// has a draw.
+    fn pick(
+        &self,
+        found: &CudaSlice<Found>,
+        draws: &[Option<Draw>; 2],
+    ) -> Result<[Option<(Split, usize)>; 2], DriverError> {
         if draws.iter().all(Option::is_none) {
             return Ok([None, None]);
         }
-        let found = download(&self.stream, &found)?;
+        let n = self.columns.as_ref().expect("a tree has begun").cols.len();
+        let found = download(&self.stream, found)?;
         let (first, second) = found.split_at(n);
         let best = |draw: &Option<Draw>, found| best(found, draw.as_ref()?);
         Ok([best(&draws[0], first), best(&draws[1], second)])
+    }
+
+    /// Waits for the pending search, if any, and caches its results.
+    fn settle(&mut self) -> Result<(), DriverError> {
+        let Some(pending) = self.pending.take() else {
+            return Ok(());
+        };
+        let sides = self.pick(&pending.found, &pending.draws)?;
+        self.cached.push(Cached {
+            rows: pending.rows,
+            own: pending.own,
+            sides,
+        });
+        Ok(())
+    }
+
+    /// Moves the rows of the leaf `rows` as if it were split, and searches its smaller child, so that its
+    /// `divide` and `children` need no kernels or downloads. `splitting` is the leaf that is split now, and
+    /// `parent` the histogram of `rows`.
+    fn speculate(
+        &mut self,
+        question: Question,
+        splitting: Range<usize>,
+        rows: Range<usize>,
+        parent: &Hist,
+        child_depth_ok: bool,
+        min_rows: usize,
+    ) -> Result<(), DriverError> {
+        self.settle()?;
+        if self
+            .cached
+            .iter()
+            .any(|c| c.rows == splitting || c.rows == rows)
+        {
+            return Ok(());
+        }
+        let (Some(sums), left) = (parent.sums.as_ref(), parent.left) else {
+            return Ok(());
+        };
+        // As in `Grower::divide`, the left side is the smaller one if it has no more rows than the right.
+        let mid = rows.start + left;
+        let (small, large) = match left <= rows.len() - left {
+            true => (rows.start..mid, mid..rows.end),
+            false => (mid..rows.end, rows.start..mid),
+        };
+        let wanted = |r: &Range<usize>| child_depth_ok && r.len() >= min_rows;
+        let draw = |r: &Range<usize>| {
+            wanted(r).then(|| Draw {
+                seed: 0,
+                allowed: vec![],
+                noise: 0.0,
+            })
+        };
+        let draws = [draw(&small), draw(&large)];
+        if draws.iter().all(Option::is_none) {
+            return Ok(());
+        }
+        // The rows of `rows` are moved into `spec_rows` as `divide` moves them, but `rows` keeps its order.
+        let (n, chunk) = (rows.len() as u32, CHUNK as u32);
+        let blocks = (rows.len().div_ceil(CHUNK), 1);
+        let from: CudaView<u32> = self.rows.slice(rows.clone());
+        launch!(
+            self.stream,
+            self.kernels.count_left,
+            blocks,
+            &self.bins,
+            &question,
+            &from,
+            &n,
+            &chunk,
+            &mut self.counts
+        )?;
+        let mut to = self.spec_rows.slice_mut(rows.start..);
+        launch!(
+            self.stream,
+            self.kernels.move_rows,
+            blocks,
+            &self.bins,
+            &question,
+            &from,
+            &n,
+            &chunk,
+            &self.counts,
+            &(left as u32),
+            &mut to
+        )?;
+        let from = address(&self.spec_rows.slice(small.clone()), &self.stream);
+        let own = self.histogram(small, from)?;
+        // The search turns `sums` into the sibling's histogram in place, so it is changed before this leaf is
+        // split. That is harmless: under leafwise growth it is only used again when this leaf is split.
+        let found = self.search_launch(&own, Some(sums), &draws)?;
+        self.pending = Some(Pending {
+            rows,
+            own,
+            found,
+            draws,
+        });
+        Ok(())
+    }
+
+    /// Frees the histograms of speculation that was not used. Used at the end of a tree.
+    fn end_speculation(&mut self) {
+        let mut owns: Vec<CudaSlice<i64>> =
+            self.divided.take().map(|c| c.own).into_iter().collect();
+        owns.extend(self.cached.drain(..).map(|c| c.own));
+        owns.extend(self.pending.take().map(|p| p.own));
+        self.pool.extend(owns);
     }
 
     /// Starts to move the rows of a leaf to the sides that they go to. `left` of them go left.
@@ -940,6 +1098,23 @@ impl Trainer {
         rows: Range<usize>,
         left: usize,
     ) -> Result<(), DriverError> {
+        // The histogram of a child that was not wanted, after a division with no `children` after it.
+        if let Some(stale) = self.divided.take() {
+            self.pool.push(stale.own);
+        }
+        if self.pending.as_ref().is_some_and(|p| p.rows == rows) {
+            self.settle()?;
+        }
+        if let Some(at) = self.cached.iter().position(|c| c.rows == rows) {
+            // The rows were moved ahead of time into `spec_rows`, which they are copied from.
+            let entry = self.cached.swap_remove(at);
+            let from = self.spec_rows.slice(rows.clone());
+            let mut to = self.rows.slice_mut(rows);
+            let copy = || self.stream.memcpy_dtod(&from, &mut to);
+            clock::span(&self.stream, Cpu::Start, Some("copy within"), copy)?;
+            self.divided = Some(entry);
+            return Ok(());
+        }
         let (n, chunk) = (rows.len() as u32, CHUNK as u32);
         let blocks = (rows.len().div_ceil(CHUNK), 1);
         let from: CudaView<u32> = self.rows.slice(rows.clone());
@@ -1223,7 +1398,8 @@ impl<const W: usize> Place<W> for OnGpu<'_> {
     fn root(&mut self, _: &Grower<W>, draw: Option<Draw>) -> (Hist, Option<Split>) {
         let rows = 0..self.n_rows;
         let done = self.trainer.attempt(|t| {
-            let sums = t.histogram(rows).map_err(failed)?;
+            let from = address(&t.rows.slice(rows.clone()), &t.stream);
+            let sums = t.histogram(rows, from).map_err(failed)?;
             let found = match draw {
                 Some(_) => t.search(&sums, None, &[draw, None]).map_err(failed)?[0],
                 None => None,
@@ -1249,17 +1425,50 @@ impl<const W: usize> Place<W> for OnGpu<'_> {
         parent: Hist,
         draws: [Option<Draw>; 2],
     ) -> [(Hist, Option<Split>); 2] {
-        let done = self.trainer.attempt(|t| {
-            let own = t.histogram(rows).map_err(failed)?;
+        let trainer = &mut *self.trainer;
+        // Its division was speculated, so both children are there already. A side without a draw is not
+        // wanted, and gets no split.
+        if let Some(cached) = trainer.divided.take() {
+            let [own_split, sibling_split] = cached.sides;
+            let own_split = own_split.filter(|_| draws[0].is_some());
+            let sibling_split = sibling_split.filter(|_| draws[1].is_some());
+            return [
+                hist(Some(cached.own), own_split),
+                hist(parent.sums, sibling_split),
+            ];
+        }
+        let done = trainer.attempt(|t| {
+            let from = address(&t.rows.slice(rows.clone()), &t.stream);
+            let own = t.histogram(rows, from).map_err(failed)?;
             let found = t
                 .search(&own, parent.sums.as_ref(), &draws)
                 .map_err(failed)?;
+            // The download above has waited for the search that was speculated before this division.
+            t.settle().map_err(failed)?;
             Ok((own, found))
         });
         match done {
             Some((own, [a, b])) => [hist(Some(own), a), hist(parent.sums, b)],
             None => [hist(None, None), hist(None, None)],
         }
+    }
+
+    fn speculate(
+        &mut self,
+        tree: &Grower<W>,
+        splitting: Range<usize>,
+        rows: Range<usize>,
+        node: &Node,
+        hist: &mut Hist,
+        child_depth_ok: bool,
+    ) {
+        let trainer = &mut *self.trainer;
+        let question = question(tree.table, trainer.steps, node);
+        let min_rows = 2 * tree.params.min_samples_leaf.max(1);
+        trainer.attempt(|t| {
+            t.speculate(question, splitting, rows, hist, child_depth_ok, min_rows)
+                .map_err(failed)
+        });
     }
 
     fn question(&mut self, _: &Grower<W>, leaves: &[&Hist], draw: &Draw) -> Option<Split> {
