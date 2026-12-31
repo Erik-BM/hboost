@@ -1,4 +1,4 @@
-# Quantiles
+# Quantiles and calibration
 
 `objective="quantile", quantiles=[0.1, 0.5, 0.9]` forecasts each of these quantiles, sorted so that they never cross.
 `predict` returns them in a last axis.
@@ -9,6 +9,24 @@ A quantile model can fit its training data closely while its ranges are far too 
 rounds make the training days look ever better. Small trees, `strategy="step"`, `linear_leaves=False` and
 early stopping help, but early stopping picks the rounds by the loss, not by how often the targets fall in the range.
 Check that on data the model has not seen.
+
+## Calibrating in `fit`
+
+`fit(..., calibrate=2000)` holds out the latest 2,000 windows from training and shifts every quantile of a
+target by what its errors on them say it was off by. `predict` applies the shift from then on, and `save`
+keeps it. With early stopping, its windows come before those.
+
+```python
+model.fit(X, y, X_future=X_future, calibrate=90)
+```
+
+`HBoostClassifier` and `HBoostExceedance` take it too: their probabilities are rescaled until the mean
+probability of each class on the held-out windows is its share there. That follows classes that have become
+more or less frequent, and undoes what `class_weight` does to the probabilities. It does not correct
+probabilities that are too sure in both directions. `Thief` and `Ensembler` do not take `calibrate`.
+
+The correction is the same for every step and stays as it is until the next `fit`. The model has not learnt
+from the held-out windows, so choose no more of them than the shares need.
 
 ## Rolling calibration
 

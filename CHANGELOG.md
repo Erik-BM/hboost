@@ -2,7 +2,9 @@
 
 ## Unreleased
 
-New: `calibrate` corrects quantile forecasts by their errors on the latest windows, so that a range that should hold 80% of the targets does so on new data too. Models and their forecasts are unchanged.
+New: `calibrate` corrects quantile forecasts by their errors on the latest windows, so that a range that should hold 80% of the targets does so on new data too.
+
+New: `fit(..., calibrate=n)` holds out the latest `n` windows and corrects all later forecasts by what was seen there: the quantiles of a quantile model, or the class probabilities of `HBoostClassifier` and `HBoostExceedance`. Without it, models and forecasts are unchanged.
 
 ## 0.5.0
 

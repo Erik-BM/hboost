@@ -79,3 +79,41 @@ def calibrate(
                     at = (t, ...) if y.ndim < 3 else (t, slice(None), k)
                     out[(*at, q)] += np.quantile(column, level)
     return np.sort(out, axis=-1)
+
+
+def quantile_shifts(forecast: np.ndarray, y: np.ndarray, quantiles: Sequence[float]) -> np.ndarray:
+    """What to add to every quantile of every target, ``(K, Q)``, given ``(N, T_out, K, Q)`` forecasts of
+    ``(N, T_out, K)`` targets."""
+    errors = y[..., None] - forecast
+    shifts = np.zeros(forecast.shape[2:])
+    for k, q in np.ndindex(shifts.shape):
+        column = errors[:, :, k, q]
+        column = column[~np.isnan(column)]
+        if len(column):
+            shifts[k, q] = np.quantile(column, quantiles[q])
+    return shifts
+
+
+def class_factors(forecast: np.ndarray, codes: np.ndarray) -> np.ndarray:
+    """What to multiply the probability of every class of every target with, ``(K, C)``, so that after
+    renormalising their means are the shares of the classes in ``codes``. Given ``(N, T_out, K, C)``
+    probabilities of ``(N, T_out, K)`` classes."""
+    n_targets, n_classes = forecast.shape[2:]
+    factors = np.ones((n_targets, n_classes))
+    for k in range(n_targets):
+        known = ~np.isnan(codes[:, :, k])
+        if not known.any():
+            continue
+        p = forecast[:, :, k][known].astype(float)
+        count = np.bincount(codes[:, :, k][known].astype(int), minlength=n_classes)
+        # Half a case of every class, so that one that did not occur stays possible.
+        share = (count + 0.5) / (count.sum() + 0.5 * n_classes)
+        for _ in range(1000):
+            scaled = p * factors[k]
+            mean = (scaled / scaled.sum(axis=1, keepdims=True)).mean(axis=0)
+            if np.abs(mean - share).max() < 1e-8:
+                break
+            factors[k] *= share / np.maximum(mean, 1e-300)
+            factors[k] /= factors[k].max()
+        factors[k] = np.maximum(factors[k], 1e-12)
+    return factors

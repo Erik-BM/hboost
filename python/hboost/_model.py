@@ -14,6 +14,7 @@ from typing import Any
 
 import numpy as np
 
+from ._calibrate import class_factors, quantile_shifts
 from . import _budget, _core, _device, _recursive, _transform
 from ._encode import Categorical, Encoders
 from ._explain import Explanation, grouped
@@ -26,6 +27,22 @@ _GROW_POLICIES = ("leafwise", "symmetric")
 _BASELINES = ("none", "last", "mean")
 _STARTS = ("auto", "mean", "median", "mode", "zero")
 _ORDERS = {"none": 0, "ascending": 1, "descending": -1}
+
+
+def _keeps_state_on_error(fit: Callable) -> Callable:
+    """For a ``fit`` that sets attributes before it is done: if it fails, the model stays as it was."""
+
+    @functools.wraps(fit)
+    def wrapped(model: Any, *args: Any, **kwargs: Any) -> Any:
+        before = model.__dict__.copy()
+        try:
+            return fit(model, *args, **kwargs)
+        except BaseException:  # Ctrl-C too.
+            model.__dict__.clear()
+            model.__dict__.update(before)
+            raise
+
+    return wrapped
 
 
 class HBoost:
@@ -298,6 +315,7 @@ class HBoost:
         changed = {k: v for k, v in self.get_params().items() if _plain(v) != defaults[k]}
         return f"{type(self).__name__}({', '.join(f'{k}={v!r}' for k, v in changed.items())})"
 
+    @_keeps_state_on_error
     def fit(
         self,
         X: np.ndarray,
@@ -310,6 +328,7 @@ class HBoost:
         budget: float | None = None,
         verbose: int = 0,
         callback: Callable[[int, float, float | None], Any] | None = None,
+        calibrate: int = 0,
     ) -> HBoost:
         """Train on windows in time order.
 
@@ -337,6 +356,12 @@ class HBoost:
 
         ``verbose=n`` prints the loss every ``n`` rounds, and ``callback(round, train_loss, eval_loss)`` may
         raise to abort.
+
+        ``calibrate=n`` holds out the latest ``n`` windows, after those of early stopping, and corrects later
+        forecasts by what was seen there: every quantile of a target is shifted by that quantile of its errors,
+        and the probabilities of classes are rescaled until their mean is the share of each class. The
+        correction is that of all steps together and stays fixed until the next ``fit``. It needs
+        ``objective="quantile"`` or a model of classes.
         """
         end = None if budget is None else _budget.deadline(budget)
         core = _device.core(self.device)
@@ -346,8 +371,15 @@ class HBoost:
         if table and self.normalize != "none":
             raise ValueError("normalize needs windows with a past, not a table")
         squeeze = np.ndim(y) == (1 if table else 2)
+        if calibrate < 0 or calibrate != int(calibrate):
+            raise ValueError(f"calibrate must be a number of windows, got {calibrate}")
+        if calibrate and not (self._labels or self.objective == "quantile"):
+            raise ValueError("calibrate needs objective='quantile' or a model of classes")
         data = self._read(table, "", X, y, X_future, sample_weight, init_score)
         horizon, n_targets = data.y.shape[1:]
+        latest = None
+        if calibrate:
+            data, latest = data.hold_out_last(int(calibrate))
         params = self._core_params(n_targets)
         history = params["target_features"]
         recursive = self.strategy == "recursive"
@@ -442,6 +474,17 @@ class HBoost:
         self.n_trees_ = self._model.n_trees
         self.n_rounds_ = self._model.n_rounds
         self.n_train_, self.n_validation_ = counts
+        self._calibration = None
+        if latest is not None:
+            last = slice(-len(latest.X), None)
+            ahead, init = (None if a is None else np.asarray(a)[last] for a in (X_future, init_score))
+            forecast = HBoost.predict(self, np.asarray(X)[last], X_future=ahead, init_score=init)
+            forecast = forecast.reshape(*latest.y.shape, *self._last_axis())
+            if self._labels:
+                found = class_factors(forecast, latest.y)
+            else:
+                found = quantile_shifts(forecast, latest.y, self.quantiles)
+            self._calibration = found.tolist()
         return self
 
     @property
@@ -469,8 +512,18 @@ class HBoost:
         (out,) = self._forecast(data, forecast)
         if self.transform is not None:
             out = _transform.restore(self.transform, out)
-        out = self._sorted(out)
+        out = self._sorted(self._calibrated(out))
         return out.reshape(self._outer(full) + out.shape[3:])
+
+    def _calibrated(self, forecast: np.ndarray) -> np.ndarray:
+        """``(N, T_out, K, Q or classes)`` forecasts, corrected by what ``fit`` saw in its latest windows."""
+        if self._calibration is None:
+            return forecast
+        found = np.asarray(self._calibration)
+        if self._labels:
+            scaled_up = forecast * found
+            return (scaled_up / scaled_up.sum(axis=-1, keepdims=True)).astype(forecast.dtype)
+        return np.sort(forecast + found, axis=-1).astype(forecast.dtype)
 
     def explain(
         self,
@@ -507,6 +560,11 @@ class HBoost:
             return forecast, base, values
 
         forecast, base, values = self._forecast(data, explained)
+        if self._calibration is not None:
+            # Classes are sums of scores, whose softmax is the probability.
+            shift = np.asarray(self._calibration)
+            base = base + (np.log(shift) if self._labels else shift).astype(base.dtype)
+            forecast = self._calibrated(forecast)
         if self.nonnegative_gaps:
             gap = forecast - base - values.sum(axis=-1)
             named, values = [*named, {"kind": "gap"}], np.concatenate([values, gap[..., None]], axis=-1)
@@ -696,6 +754,7 @@ class HBoost:
         new |= {"chain_targets": True, "nonnegative_gaps": False, "line_trim": 0.0, "device": "cpu"}
         new |= {"drop_rate": 0.0, "max_drop": 50}
         new["early_stopping_per_output"] = False
+        new["_calibration"] = None
         state = new | {"boost_from": self._defaults()["boost_from"]} | state
         if "_model" in state:
             state["_model"] = _core.Model.from_json(state["_model"])
@@ -810,22 +869,6 @@ def constant(boost_from: Any, normalize: str, transform: _transform.Transform | 
         return boost_from
     value = 0.0 if boost_from == "zero" else float(boost_from)
     return value if transform is None else float(_transform.apply(transform[0], np.array([value]), "transform")[0])
-
-
-def _keeps_state_on_error(fit: Callable) -> Callable:
-    """For a ``fit`` that sets attributes before it is done: if it fails, the model stays as it was."""
-
-    @functools.wraps(fit)
-    def wrapped(model: Any, *args: Any, **kwargs: Any) -> Any:
-        before = model.__dict__.copy()
-        try:
-            return fit(model, *args, **kwargs)
-        except BaseException:  # Ctrl-C too.
-            model.__dict__.clear()
-            model.__dict__.update(before)
-            raise
-
-    return wrapped
 
 
 def _directions(given: Any, n_features: int, name: str) -> list[int]:
