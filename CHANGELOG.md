@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.0
 
 Training on the CPU is faster, most of all for `strategy="step"` and `"causal"` with one target: with 100,000 windows and `"step"` about a quarter less time on an Apple M2 Pro, and with `"trajectory"` a few percent. Models and forecasts are the same as before, bit for bit. On an NVIDIA Tesla T4 with 100,000 windows, rounds take about a fifth less time with `"step"` and a few percent less with `"trajectory"` and `"causal"`, and quantile objectives gain from faster leaf fits.
 

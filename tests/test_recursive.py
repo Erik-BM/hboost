@@ -252,6 +252,7 @@ def test_models_and_data_without_a_past_of_the_target_are_rejected():
 
 
 def test_tuning_does_not_compare_the_loss_of_one_step_with_that_of_a_horizon():
+    pytest.importorskip("sklearn.model_selection")  # for the default split
     data, _ = series(600)
     w = make_windows(data[:, :1], 24, 6)
     space = {"strategy": ["trajectory", "recursive"]}
