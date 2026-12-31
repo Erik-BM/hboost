@@ -127,6 +127,9 @@ pub struct Model {
     /// The loss on the evaluation data before the first tree. Not saved.
     #[serde(skip)]
     pub(crate) start_loss: Option<f64>,
+    /// With `early_stopping_per_output`, the best round of every group of outputs, as `group` numbers them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) best_rounds: Vec<usize>,
 }
 
 /// Why there is no model.
@@ -213,6 +216,13 @@ pub(crate) fn fit_with(
             params.early_stopping_rounds == 0 || !model.loss(e, &model.start(e.x, e.init)).is_nan(),
             "every evaluation target is missing or has zero weight, but early stopping needs some"
         );
+        if params.early_stopping_rounds > 0 && params.early_stopping_per_output {
+            let losses = model.group_losses(e, &model.start(e.x, e.init));
+            ensure!(
+                losses.iter().all(|l| !l.is_nan()),
+                "early_stopping_per_output needs evaluation data for every target"
+            );
+        }
     }
     ensure!(
         params.early_stopping_rounds == 0 || eval.is_some(),
@@ -288,6 +298,7 @@ impl Model {
             needs_init: d.init.is_some(),
             sizes: vec![],
             start_loss: None,
+            best_rounds: vec![],
         };
         model.bias = model.fit_bias(d)?;
         if params.balance > 0 {
@@ -842,6 +853,15 @@ impl Model {
             eval.map(|e| (e, self.table(e.x, e.future, None), self.start(e.x, e.init)));
         self.start_loss = held_out.as_ref().map(|(e, _, p)| self.loss(e, p));
         let mut best = (0, self.start_loss);
+        let per_output = params.early_stopping_rounds > 0 && params.early_stopping_per_output;
+        // The best round of every group of outputs, and its loss.
+        let mut groups: Vec<(usize, f64)> = match &held_out {
+            Some((e, _, p)) if per_output => {
+                let losses = self.group_losses(e, p);
+                losses.into_iter().map(|l| (0, l)).collect()
+            }
+            _ => vec![],
+        };
         // A stream per stage, so that no step depends on how many follow it.
         let mut rngs: Vec<Rng> = (0..stages as u64)
             .map(|stage| Rng::stream(params.seed, stage))
@@ -985,6 +1005,13 @@ impl Model {
                 if eval_loss < best.1 {
                     best = (round, eval_loss);
                 }
+                if let Some((e, _, p)) = held_out.as_ref().filter(|_| per_output) {
+                    for (group, loss) in groups.iter_mut().zip(self.group_losses(e, p)) {
+                        if loss < group.1 {
+                            *group = (round, loss);
+                        }
+                    }
+                }
                 Some(Progress {
                     round,
                     train_loss,
@@ -996,15 +1023,100 @@ impl Model {
             }
             let go = progress.is_some_and(&mut *on_round);
             let patience = params.early_stopping_rounds;
-            if !go || (patience > 0 && round - best.0 >= patience) {
+            // Per output, training goes on while any group still has patience.
+            let last = groups.iter().map(|g| g.0).max().unwrap_or(best.0);
+            if !go || (patience > 0 && round - last >= patience) {
                 break;
             }
+        }
+        if per_output {
+            self.best_rounds = groups.iter().map(|g| g.0).collect();
+            best.0 = self.best_rounds.iter().copied().max().unwrap_or(0);
         }
         if params.early_stopping_rounds > 0 {
             self.trees.truncate(best.0 * stages);
             self.forecast_bins.truncate(best.0);
         }
+        if per_output {
+            self.silence_stopped();
+        }
         Ok(())
+    }
+
+    /// The group that stops as one with output `o` of a window: a target and quantile, or a target
+    /// for classes, whose scores only mean something together.
+    fn group(&self, o: usize) -> usize {
+        let (nq, k) = (self.n_quantiles(), self.n_targets);
+        match self.params.objective.is_classes() {
+            true => o / nq % k,
+            false => o % (k * nq),
+        }
+    }
+
+    /// `loss` of every group.
+    fn group_losses(&self, d: &FitData, pred: &[f32]) -> Vec<f64> {
+        let (nq, outputs) = (self.n_quantiles(), self.outputs());
+        let y_dims = outputs / nq;
+        let classes = self.params.objective.is_classes();
+        let n_groups = self.n_targets * if classes { 1 } else { nq };
+        let mut sums = vec![(0.0, 0.0); n_groups];
+        for (i, p) in pred.chunks(outputs).enumerate() {
+            let y = &d.y[i * y_dims..][..y_dims];
+            let w = |t: usize| d.weight.map_or(1.0, |w| w[i * y_dims + t]) as f64;
+            let mut add = |o: usize, loss: f64, own: f64| {
+                let sum = &mut sums[self.group(o)];
+                (sum.0, sum.1) = (sum.0 + loss, sum.1 + own);
+            };
+            for (t, &target) in y.iter().enumerate().filter(|(_, y)| !y.is_nan()) {
+                let p = &p[t * nq..][..nq];
+                if classes {
+                    let (loss, own) = self.params.objective.class_loss(p, target);
+                    add(t * nq, w(t) * loss, w(t) * own);
+                    continue;
+                }
+                for (q, &p) in p.iter().enumerate() {
+                    let o = t * nq + q;
+                    add(o, w(t) * self.params.objective.loss(p, target, o), w(t));
+                }
+            }
+        }
+        sums.into_iter().map(|(sum, n)| sum / n).collect()
+    }
+
+    /// Takes from every tree what it would add to a group after that group's best round.
+    fn silence_stopped(&mut self) {
+        let (stages, dims, nq) = (
+            self.trees_per_round(),
+            self.leaf_outputs(),
+            self.n_quantiles(),
+        );
+        // The group behind every output of the trees of each stage.
+        let behind: Vec<Vec<usize>> = (0..stages)
+            .map(|s| {
+                let targets = self.stage_targets(s);
+                (0..dims)
+                    .map(|d| self.group(targets[d / nq] * nq + d % nq))
+                    .collect()
+            })
+            .collect();
+        for (i, tree) in self.trees.iter_mut().enumerate() {
+            let stopped: Vec<bool> = behind[i % stages]
+                .iter()
+                .map(|&g| i / stages >= self.best_rounds[g])
+                .collect();
+            for values in [&mut tree.values, &mut tree.slopes] {
+                for leaf in values.chunks_mut(dims) {
+                    let silent = leaf.iter_mut().zip(&stopped).filter(|(_, s)| **s);
+                    silent.for_each(|(v, _)| *v = 0.0);
+                }
+            }
+        }
+    }
+
+    /// The best round of every group of outputs with `early_stopping_per_output`, else none:
+    /// `n_targets x n_quantiles`, row-major, with one column for classes.
+    pub fn best_rounds(&self) -> &[usize] {
+        &self.best_rounds
     }
 
     /// Weighted mean loss over observed targets.

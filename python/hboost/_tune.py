@@ -279,6 +279,8 @@ def _ranges(model: HBoost, method: str, space: Mapping[str, Any] | None) -> dict
     unknown = space.keys() - model.get_params().keys()
     if unknown:
         raise ValueError(f"unknown parameters in space: {', '.join(sorted(unknown))}")
+    if model.early_stopping_per_output:
+        raise ValueError("tune refits with a number of rounds, so it takes no early_stopping_per_output")
     if "early_stopping_rounds" in space:
         raise ValueError("early_stopping_rounds cannot be in space, since every trial stops early")
     out = {name: _values(name, given) for name, given in space.items()}
