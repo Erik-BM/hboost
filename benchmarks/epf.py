@@ -88,6 +88,7 @@ parser.add_argument("--variant", choices=list(VARIANTS), help="accuracy of one s
 parser.add_argument("--residual", type=float, help="DE only: add load minus this share of wind and solar")
 parser.add_argument("--threads", type=int, default=6)
 parser.add_argument("--seed", type=int, default=0, help="of hBoost")
+parser.add_argument("--drop-rate", type=float, default=0.0, help="of hBoost")
 parser.add_argument("--rounds", type=int, default=300, help="rounds for the speed task")
 args = parser.parse_args()
 os.environ["RAYON_NUM_THREADS"] = os.environ["OMP_NUM_THREADS"] = str(args.threads)
@@ -223,7 +224,7 @@ def fit_setup(setup, train, rounds, size, colsample, val):
         **{"learning_rate": LR, "linear_leaves": False} | setup,
         n_estimators=1 if several else rounds, max_leaves=size, colsample=colsample,
         min_samples_leaf=MIN_LEAF, lambda_l2=L2, max_bins=BINS,
-        early_stopping_rounds=PATIENCE if val else 0, seed=args.seed,
+        early_stopping_rounds=PATIENCE if val else 0, seed=args.seed, drop_rate=args.drop_rate,
     )  # fmt: skip
     names, blocks = ["period", "blocks", "steps", "direct"], [8 <= h < 20 for h in range(H)]
     if every:
@@ -395,4 +396,4 @@ else:
         view = lambda s: (X[cut(s)], y[cut(s)])  # noqa: E731
     result = {"accuracy": accuracy, "speed": speed, "forecast": forecast}[args.task](w, view, globals()[f"fit_{args.model}"])
 print(json.dumps(dict(task=args.task, market=args.market, model=args.model, layout=args.layout, objective=args.objective)
-                 | {k: getattr(args, k) for k in ("inputs", "variant", "residual", "seed") if getattr(args, k)} | result))
+                 | {k: getattr(args, k) for k in ("inputs", "variant", "residual", "seed", "drop_rate") if getattr(args, k)} | result))

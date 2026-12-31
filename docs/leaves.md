@@ -61,6 +61,10 @@ most `max_drop` of them at once (50 by default, 0 for no limit). If `k` were lef
 Rounds get slower, as the trees that are left out are evaluated twice, and a `budget` can be exceeded by more. It does
 not work with `neighbors`, `nonnegative_gaps` or `early_stopping_per_output`.
 
+On [ten public datasets](public_benchmark.md#dropout-of-trees), a rate picked on validation data lowers the error by
+1 to 2% on average; on [day-ahead prices](benchmark.md#dropout-of-trees) there is no clear gain. Try small rates, such
+as 0.01 and 0.02.
+
 `colsample_gain=0.2` is there for speed. With `strategy="step"` on the price benchmark, where trees choose among some 500
 inputs, a round takes about half as long. Tuned as in the benchmark, the mean absolute error of the test year changes by
 +0.1% and the root mean squared error by -0.5%, with standard errors of 0.3 and 0.2 over ten seeds. It leaves out inputs from those that

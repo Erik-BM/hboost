@@ -43,6 +43,7 @@ parser.add_argument("--threads", type=int, default=4)
 parser.add_argument("--bins", type=int, default=64)
 parser.add_argument("--rounds", type=int, default=100, help="of the speed task")
 parser.add_argument("--seed", type=int, default=0)
+parser.add_argument("--drop-rate", type=float, default=0.0, help="of hBoost")
 args = parser.parse_args()
 os.environ["RAYON_NUM_THREADS"] = os.environ["OMP_NUM_THREADS"] = str(args.threads)
 
@@ -229,7 +230,7 @@ def fit_hboost(train, val, rounds, size, colsample):
         objective=args.objective, strategy="step" if step else "trajectory", seasonal_lags=data.seasons if step else [],
         n_estimators=rounds, learning_rate=LR, max_leaves=size, colsample=colsample, min_samples_leaf=MIN_LEAF,
         lambda_l2=L2, max_bins=args.bins, linear_leaves=args.model == "hboost",
-        early_stopping_rounds=PATIENCE if val else 0, seed=args.seed, n_jobs=args.threads,
+        early_stopping_rounds=PATIENCE if val else 0, seed=args.seed, n_jobs=args.threads, drop_rate=args.drop_rate,
     )  # fmt: skip
     held = val and (val["X"], val["y"], val["F"], val["weight"])
     m.fit(train["X"], train["y"], X_future=train["F"], sample_weight=train["weight"], eval_set=held)
@@ -301,6 +302,7 @@ def errors(forecast, w):
     folder = DATA / "errors"
     folder.mkdir(exist_ok=True)
     name = "-".join([args.data, args.model, args.layout, args.objective, f"bins{args.bins}", f"seed{args.seed}"])
+    name += f"-drop{args.drop_rate}" if args.drop_rate else ""
     frame.groupby("key").mean().to_csv(folder / f"{name}.csv")
     result = dict(mae=frame.mae.mean(), mse=frame.mse.mean())
     if args.data == "m4":
@@ -348,6 +350,8 @@ def speed(view, fit):
 
 data = load(args.data)
 key = dict(task=args.task, data=args.data, model=args.model, layout=args.layout, objective=args.objective, bins=args.bins, seed=args.seed)
+if args.drop_rate:
+    key["drop_rate"] = args.drop_rate
 if args.task == "describe":
     sizes = [len(p[0]) for p in data.parts]
     key = dict(data=args.data, series=len(data.target), steps=data.target.shape[1], t_in=data.t_in, horizon=data.h,
