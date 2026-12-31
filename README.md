@@ -110,7 +110,7 @@ Every topic has a page in the [documentation](https://hboost.readthedocs.io/en/l
 | Transforming the target, normalising windows | [Preparing the data](https://hboost.readthedocs.io/en/latest/data/#transforming-the-target) | [transform_and_normalize.py](https://github.com/Erik-BM/hboost/blob/main/examples/transform_and_normalize.py) |
 | Categorical inputs | [Preparing the data](https://hboost.readthedocs.io/en/latest/data/#categorical-inputs) | [categorical.py](https://github.com/Erik-BM/hboost/blob/main/examples/categorical.py) |
 | Where training starts: `boost_from` and `init_score` | [Preparing the data](https://hboost.readthedocs.io/en/latest/data/#choosing-where-training-starts) | [starting_point.py](https://github.com/Erik-BM/hboost/blob/main/examples/starting_point.py) |
-| Quantiles | [Also supported](#also-supported) | [quantiles.py](https://github.com/Erik-BM/hboost/blob/main/examples/quantiles.py) |
+| Quantiles and their calibration | [Quantiles](https://hboost.readthedocs.io/en/latest/quantiles/) | [quantiles.py](https://github.com/Erik-BM/hboost/blob/main/examples/quantiles.py) |
 | `Thief` and `Ensembler` | [Combined models](https://hboost.readthedocs.io/en/latest/combined/) | [combined_models.py](https://github.com/Erik-BM/hboost/blob/main/examples/combined_models.py) |
 | `HBoostClassifier` and `HBoostExceedance` | [Forecasting classes](https://hboost.readthedocs.io/en/latest/classes/) | [classes.py](https://github.com/Erik-BM/hboost/blob/main/examples/classes.py) |
 | Training for a given time, tuning the parameters | [Training time and tuning](https://hboost.readthedocs.io/en/latest/tuning/) | [tuning.py](https://github.com/Erik-BM/hboost/blob/main/examples/tuning.py) |

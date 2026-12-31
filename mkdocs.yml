@@ -25,6 +25,7 @@ nav:
       - strategies.md
       - leaves.md
       - data.md
+      - quantiles.md
       - combined.md
       - classes.md
       - tuning.md

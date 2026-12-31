@@ -44,6 +44,13 @@ class Samples(NamedTuple):
             )
         return self.part(slice(0, start - gap)), self.part(slice(start, n))
 
+    def hold_out_last(self, count: int) -> tuple[Samples, Samples]:
+        """The windows to train on and the latest ``count`` of them, without those that overlap the latest."""
+        start, gap = len(self.X) - count, overlap(self.X, self.y.shape[1])
+        if start - gap < 1:
+            raise ValueError(f"{len(self.X)} windows are too few to hold out {count} and drop {gap} overlapping ones")
+        return self.part(slice(0, start - gap)), self.part(slice(start, len(self.X)))
+
     def packed(self) -> tuple:
         """What the core takes."""
         X, y, X_future, weight, init = self

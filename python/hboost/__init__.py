@@ -1,5 +1,6 @@
 from importlib.metadata import version
 
+from ._calibrate import calibrate
 from ._classifier import HBoostClassifier
 from ._ensembler import Ensembler
 from ._exceedance import HBoostExceedance
@@ -20,6 +21,7 @@ __all__ = [
     "Thief",
     "TuneResult",
     "WindowSet",
+    "calibrate",
     "make_windows",
     "rolling_origin_splits",
     "tune",

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+New: `calibrate` corrects quantile forecasts by their errors on the latest windows, so that a range that should hold 80% of the targets does so on new data too.
+
+New: `fit(..., calibrate=n)` holds out the latest `n` windows and corrects all later forecasts by what was seen there: the quantiles of a quantile model, or the class probabilities of `HBoostClassifier` and `HBoostExceedance`. Without it, models and forecasts are unchanged.
+
 ## 0.5.0
 
 New: `drop_rate` and `max_drop`, dropout of trees (DART): every round is fitted without a random share of the earlier ones. It is off by default, which leaves models and forecasts as before, bit for bit.
