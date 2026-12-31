@@ -36,6 +36,10 @@ Remedies: `early_stopping_rounds` stops on the pinball loss averaged over all qu
 `validation_fraction` of the windows, which are held out. Or lower the `learning_rate`, and try fewer `max_leaves` or
 more `min_samples_leaf`.
 
+`early_stopping_per_output=True` lets every quantile stop at its own best round, as quantiles can differ a lot in how
+many rounds they can use. It does not always forecast better than one stop for all: each quantile has less to judge its
+round by, so compare the two on windows kept aside.
+
 Even then, coverage on later windows can stay below the nominal level, so measure it on windows kept aside:
 
 ```python

@@ -172,12 +172,18 @@ class HBoost:
         Dropout of trees (DART), in [0, 1). The trees of every round are fitted without a random share of the
         earlier rounds, each left out with this chance, so that later trees lean less on particular ones. The new
         and the left-out trees are then scaled down to share what they both explain. 0 disables it. Training
-        takes longer, and ``neighbors`` and ``nonnegative_gaps`` rule it out.
+        takes longer, and ``neighbors``,
+        ``nonnegative_gaps`` and ``early_stopping_per_output`` rule it out.
     max_drop
         The most rounds left out at once; 0 means no limit.
     early_stopping_rounds
         0 disables it. Without an ``eval_set``, the latest ``validation_fraction`` of the windows is held
         out and training windows whose targets overlap it are dropped.
+    early_stopping_per_output
+        With ``early_stopping_rounds``, every target and quantile stops at its own best round, judged by its
+        loss over the whole horizon; the classes of a target stop together. Training goes on while any of them
+        improves. The trees are those of ordinary training, and after its best round they add nothing to an
+        output. It cannot be used with ``neighbors`` or with a chain of targets.
     n_jobs
         Threads for training and forecasting; 0 or -1 uses all cores. The model does not depend on it.
     device
@@ -192,6 +198,9 @@ class HBoost:
         ``X_future``. ``feature_importances()`` tells the lags apart.
     n_rounds_
         Number of boosting rounds kept.
+    best_rounds_
+        With ``early_stopping_per_output``, the number of rounds behind every output, of shape
+        ``(n_targets, n_quantiles)``, with a last axis of 1 for classes. None without it.
     n_trees_
         Number of trees, which differs from ``n_rounds_`` for ``strategy="causal"`` and for a chain
         of targets.
@@ -257,6 +266,7 @@ class HBoost:
         drop_rate: float = 0.0,
         max_drop: int = 50,
         early_stopping_rounds: int = 0,
+        early_stopping_per_output: bool = False,
         validation_fraction: float = 0.1,
         seed: int = 0,
         n_jobs: int = 0,
@@ -433,6 +443,11 @@ class HBoost:
         self.n_rounds_ = self._model.n_rounds
         self.n_train_, self.n_validation_ = counts
         return self
+
+    @property
+    def best_rounds_(self) -> np.ndarray | None:
+        best = self._model.best_rounds
+        return np.array(best).reshape(self._shape[1], -1) if best else None
 
     def predict(
         self,
@@ -680,6 +695,7 @@ class HBoost:
         new = {"missing": None, "balance_targets": False, "target_order": "none"}
         new |= {"chain_targets": True, "nonnegative_gaps": False, "line_trim": 0.0, "device": "cpu"}
         new |= {"drop_rate": 0.0, "max_drop": 50}
+        new["early_stopping_per_output"] = False
         state = new | {"boost_from": self._defaults()["boost_from"]} | state
         if "_model" in state:
             state["_model"] = _core.Model.from_json(state["_model"])
@@ -761,7 +777,7 @@ class HBoost:
             "strategy n_estimators learning_rate grow_policy max_leaves max_depth min_samples_leaf "
             "min_leaf_weight lambda_l1 lambda_l2 min_split_gain max_bins subsample subsample_block "
             "bagging_temperature colsample colsample_split colsample_gain random_strength sketch_dim "
-            "early_stopping_rounds seed extrapolate linear_leaves line_trim drop_rate max_drop"
+            "early_stopping_rounds early_stopping_per_output seed extrapolate linear_leaves line_trim drop_rate max_drop"
         ).split()
         params = {name: _plain(getattr(self, name)) for name in same}
         return params | {

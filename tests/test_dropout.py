@@ -37,7 +37,12 @@ def test_classifiers_drop_trees_too():
 
 
 @pytest.mark.parametrize(
-    "params, name", [({"neighbors": 1, "strategy": "step"}, "neighbors"), ({"nonnegative_gaps": True}, "gaps")]
+    "params, name",
+    [
+        ({"neighbors": 1, "strategy": "step"}, "neighbors"),
+        ({"nonnegative_gaps": True}, "gaps"),
+        ({"early_stopping_per_output": True, "early_stopping_rounds": 5}, "per_output"),
+    ],
 )
 def test_dropout_refuses_what_it_cannot_undo(params, name):
     X, y = _data()

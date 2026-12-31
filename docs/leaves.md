@@ -59,7 +59,7 @@ With `drop_rate`, every earlier round is left out with this chance while the tre
 most `max_drop` of them at once (50 by default, 0 for no limit). If `k` were left out, the new trees are scaled by
 `1 / (k + learning_rate)` and those `k` rounds by `k / (k + learning_rate)`, so that together they do not overshoot. Forecasts use all trees.
 Rounds get slower, as the trees that are left out are evaluated twice, and a `budget` can be exceeded by more. It does
-not work with `neighbors` or `nonnegative_gaps`.
+not work with `neighbors`, `nonnegative_gaps` or `early_stopping_per_output`.
 
 `colsample_gain=0.2` is there for speed. With `strategy="step"` on the price benchmark, where trees choose among some 500
 inputs, a round takes about half as long. Tuned as in the benchmark, the mean absolute error of the test year changes by

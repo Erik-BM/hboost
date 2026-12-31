@@ -196,6 +196,11 @@ impl PyModel {
     }
 
     #[getter]
+    fn best_rounds(&self) -> Vec<usize> {
+        self.0.best_rounds().to_vec()
+    }
+
+    #[getter]
     fn start_loss(&self) -> Option<f64> {
         self.0.start_loss()
     }

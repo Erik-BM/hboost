@@ -181,6 +181,10 @@ pub struct Params {
     pub max_drop: usize,
     /// 0 disables early stopping.
     pub early_stopping_rounds: usize,
+    /// Every target and quantile stops at its own best round, or every target for classes: later trees
+    /// add nothing to it. Only with `early_stopping_rounds`.
+    #[serde(default)]
+    pub early_stopping_per_output: bool,
     pub seed: u64,
 }
 
@@ -231,6 +235,7 @@ impl Default for Params {
             drop_rate: 0.0,
             max_drop: default_max_drop(),
             early_stopping_rounds: 0,
+            early_stopping_per_output: false,
             seed: 0,
         }
     }
@@ -321,6 +326,20 @@ impl Params {
         ensure!(
             matches!(self.sketch_dim, 1 | 2 | 4 | 8 | 16),
             "sketch_dim must be 1, 2, 4, 8 or 16"
+        );
+        // Both make later trees depend on values that stopping would take away.
+        ensure!(
+            !self.early_stopping_per_output || self.neighbors == (0, 0),
+            "early_stopping_per_output cannot be used with neighbors"
+        );
+        ensure!(
+            !self.early_stopping_per_output || !self.chain || k == 1,
+            "early_stopping_per_output cannot be used with a chain of targets; set chain_targets=False"
+        );
+        // Later rounds rescale earlier trees, so a group's best round cannot be had back by silencing later ones.
+        ensure!(
+            !self.early_stopping_per_output || self.drop_rate == 0.0,
+            "early_stopping_per_output cannot be used with drop_rate"
         );
         if let Some(lags) = &self.lags {
             ensure!(
