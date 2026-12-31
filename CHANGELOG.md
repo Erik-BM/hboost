@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.0
 
 New: `drop_rate` and `max_drop`, dropout of trees (DART): every round is fitted without a random share of the earlier ones. It is off by default, which leaves models and forecasts as before, bit for bit.
 
