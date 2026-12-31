@@ -163,6 +163,23 @@ three setups have linear leaves:
 | `normalize="mean"` | 4.63 to 4.21 | 4.46 to 4.26 | -4.1% / -3.2% |
 | `normalize="mean"`, `Thief` | 4.42 to **4.15** | 4.40 to **4.23** | -4.1% / -2.2% |
 
+## Dropout of trees
+
+[`drop_rate`](leaves.md#shape-and-randomness-of-trees) trained on the five markets in both layouts, `step` and
+`trajectory`, with constant leaves and the L2 loss. Tree size, column sampling and rounds are picked as above, for every
+rate. The change in test-year error against no dropout, as a geometric mean over the ten cases:
+
+| `drop_rate` | MAE | RMSE | Cases with a lower MAE |
+|---|---|---|---|
+| 0.01 | -1.0% | +0.3% | 7 |
+| 0.02 | +0.7% | +1.3% | 5 |
+| 0.1 | +2.6% | +0.6% | 4 |
+| picked on the tuning year | -1.1% | +0.3% | 6 |
+
+There is no clear gain here: single cases go from 5.5% lower to 12.8% higher MAE. The median number of rounds rose from
+112 without dropout to 995 at 0.1. On the [public datasets](public_benchmark.md#dropout-of-trees) it helps a little more.
+`benchmarks/dropout.sh` repeats both.
+
 `benchmarks/accuracy.sh` and `benchmarks/speed.sh` reproduce the runs, and
 `benchmarks/summarize.py` prints the tables per market. `benchmarks/forecasts.sh` then saves the
 hourly test-year forecasts, `benchmarks/spikes.py` prints the spike and low results,

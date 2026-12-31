@@ -80,6 +80,29 @@ No library beats the last value on exchange rates.
 - **More bins** make no difference: with 254 or 255, the MAE with the L1 loss changes by 0.1% or less on average over five of the
   datasets, for every library.
 
+## Dropout of trees
+
+[`drop_rate`](leaves.md#shape-and-randomness-of-trees) is off in everything above. Here hBoost, with linear leaves and
+the L2 loss, is trained with and without it in both layouts. The change in test error against no dropout, as a geometric
+mean over 20 cases, ten datasets in two layouts, and with `max_drop=50`:
+
+| `drop_rate` | MAE | MSE | Cases with a lower MAE |
+|---|---|---|---|
+| 0.01 | -0.7% | -1.3% | 15 |
+| 0.02 | -1.2% | -1.4% | 16 |
+| 0.1 | -0.2% | -0.6% | 11 |
+| picked on the validation period | -1.3% | -1.9% | 14; 3 pick no dropout and 3 are higher |
+
+- **A small gain on average**, from one seed and without intervals. Picked on the validation period, the MAE is up to 4.5%
+  lower on traffic, influenza and electricity prices, and changes little on exchange rates, ETTh1, groceries and M4.
+- **It can hurt.** With a `drop_rate` of 0.1, electricity with one row per window has a 10% higher MAE.
+- **It costs training time.** Trials with both tree sizes until early stopping took 1.4 times as long at 0.01, 2.1 times at
+  0.02 and 14 times at 0.1, as medians. These times are rough, as other runs shared the machine. The median number of
+  rounds rose from 79 to 104, 139 and 633, and 8 of the 20 runs at 0.1 were still improving near the limit of 1000.
+
+These runs are of the code of hBoost 0.5.0. `bash benchmarks/dropout.sh 4` repeats them and those on
+[day-ahead prices](benchmark.md#dropout-of-trees), and `python benchmarks/dropout_summarize.py` prints the tables.
+
 ## Training speed
 
 Seconds for 50 rounds of up to 32 leaves with the L2 loss, on 4 cores of an Intel Xeon at 2.1 GHz. Each is the better of two runs,
