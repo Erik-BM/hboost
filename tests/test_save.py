@@ -50,6 +50,7 @@ MODELS = {
     "categories": (small(**CODES), same),
     "own encoding": (small(**CUSTOM), same),
     "held out": (small(early_stopping_rounds=2), same),
+    "stopped per output": (small(early_stopping_rounds=2, early_stopping_per_output=True), same),
     "words": (small(HBoostClassifier, class_weight={"up": 2.0}), names(["down", "flat", "up"])),
     "numbers": (small(HBoostClassifier, class_weight={KEY[2]: 2.0}), names([0, 1, 2])),
     "yes or no": (small(HBoostClassifier, normalize="mean", boost_from="minority"), names([False, True])),

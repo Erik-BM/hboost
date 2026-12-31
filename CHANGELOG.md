@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+New: `early_stopping_per_output=True` lets every target and quantile stop at its own best round; the classes of a target stop together. It does not work with `neighbors`, with a chain of targets or with `tune`. Forecasts without it are the same as before, and saved models still load.
+
 ## 0.4.0
 
 Training on the CPU is faster, most of all for `strategy="step"` and `"causal"` with one target: with 100,000 windows and `"step"` about a quarter less time on an Apple M2 Pro, and with `"trajectory"` a few percent. Models and forecasts are the same as before, bit for bit. On an NVIDIA Tesla T4 with 100,000 windows, rounds take about a fifth less time with `"step"` and a few percent less with `"trajectory"` and `"causal"`, and quantile objectives gain from faster leaf fits.
