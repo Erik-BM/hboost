@@ -12,9 +12,13 @@ Check that on data the model has not seen.
 
 ## Calibrating in `fit`
 
-`fit(..., calibrate=2000)` holds out the latest 2,000 windows from training and shifts every quantile of a
-target by what its errors on them say it was off by. `predict` applies the shift from then on, and `save`
-keeps it. With early stopping, its windows come before those.
+`fit(..., calibrate=90)` holds out the latest 90 windows from training and shifts every quantile of a target by
+what its errors on them say it was off by. `predict` applies the shift from then on, and `save` keeps it. With
+early stopping, its windows come before those.
+
+The number counts windows, the rows of `X`, not steps. Day-ahead windows of hourly data, with `stride=24`, make
+90 of them 90 days, or 2,160 targets. With `stride=1` they are 90 starting times, less than four days apart, so
+take far more. Windows that overlap the held-out ones are not trained on either. For a table they are rows.
 
 ```python
 model.fit(X, y, X_future=X_future, calibrate=90)
@@ -31,7 +35,8 @@ from the held-out windows, so choose no more of them than the shares need.
 ## Rolling calibration
 
 [`calibrate`](api.md) shifts each quantile by what its errors on the latest windows say it was off by. The
-forecasts of the 90 days before a day decide its correction, so it follows when the errors change:
+`window` windows before one decide its correction, 90 days with one window a day and `window=90`, so it follows
+when the errors change:
 
 ```python
 # Forecasts and targets of consecutive days that the model did not train on, oldest first.
