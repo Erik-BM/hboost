@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+New: `drop_rate` and `max_drop`, dropout of trees (DART): every round is fitted without a random share of the earlier ones. It is off by default, which leaves models and forecasts as before, bit for bit.
+
 New: `early_stopping_per_output=True` lets every target and quantile stop at its own best round; the classes of a target stop together. It does not work with `neighbors`, with a chain of targets or with `tune`. Forecasts without it are the same as before, and saved models still load.
 
 ## 0.4.0

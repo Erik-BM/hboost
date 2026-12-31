@@ -168,6 +168,14 @@ class HBoost:
         grows.
     sketch_dim
         Gradient dimensions used to search splits (1, 2, 4, 8 or 16). Leaf values always use every output.
+    drop_rate
+        Dropout of trees (DART), in [0, 1). The trees of every round are fitted without a random share of the
+        earlier rounds, each left out with this chance, so that later trees lean less on particular ones. The new
+        and the left-out trees are then scaled down to share what they both explain. 0 disables it. Training
+        takes longer, and ``neighbors``,
+        ``nonnegative_gaps`` and ``early_stopping_per_output`` rule it out.
+    max_drop
+        The most rounds left out at once; 0 means no limit.
     early_stopping_rounds
         0 disables it. Without an ``eval_set``, the latest ``validation_fraction`` of the windows is held
         out and training windows whose targets overlap it are dropped.
@@ -255,6 +263,8 @@ class HBoost:
         target_order: str = "none",
         chain_targets: bool = True,
         nonnegative_gaps: bool = False,
+        drop_rate: float = 0.0,
+        max_drop: int = 50,
         early_stopping_rounds: int = 0,
         early_stopping_per_output: bool = False,
         validation_fraction: float = 0.1,
@@ -684,6 +694,7 @@ class HBoost:
         # Models from before these parameters took every number as it is.
         new = {"missing": None, "balance_targets": False, "target_order": "none"}
         new |= {"chain_targets": True, "nonnegative_gaps": False, "line_trim": 0.0, "device": "cpu"}
+        new |= {"drop_rate": 0.0, "max_drop": 50}
         new["early_stopping_per_output"] = False
         state = new | {"boost_from": self._defaults()["boost_from"]} | state
         if "_model" in state:
@@ -766,7 +777,7 @@ class HBoost:
             "strategy n_estimators learning_rate grow_policy max_leaves max_depth min_samples_leaf "
             "min_leaf_weight lambda_l1 lambda_l2 min_split_gain max_bins subsample subsample_block "
             "bagging_temperature colsample colsample_split colsample_gain random_strength sketch_dim "
-            "early_stopping_rounds early_stopping_per_output seed extrapolate linear_leaves line_trim"
+            "early_stopping_rounds early_stopping_per_output seed extrapolate linear_leaves line_trim drop_rate max_drop"
         ).split()
         params = {name: _plain(getattr(self, name)) for name in same}
         return params | {

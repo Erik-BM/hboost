@@ -172,6 +172,13 @@ pub struct Params {
     /// With `chain`, whether every target may only lie above (1) or only below (-1) the one before.
     #[serde(default)]
     pub gap_sign: i8,
+    /// Chance of every earlier round to be left out while the trees of a round are fitted (DART).
+    /// 0 disables it.
+    #[serde(default)]
+    pub drop_rate: f32,
+    /// The most rounds left out at once; 0 means no limit.
+    #[serde(default = "default_max_drop")]
+    pub max_drop: usize,
     /// 0 disables early stopping.
     pub early_stopping_rounds: usize,
     /// Every target and quantile stops at its own best round, or every target for classes: later trees
@@ -179,6 +186,10 @@ pub struct Params {
     #[serde(default)]
     pub early_stopping_per_output: bool,
     pub seed: u64,
+}
+
+fn default_max_drop() -> usize {
+    50
 }
 
 impl Default for Params {
@@ -221,6 +232,8 @@ impl Default for Params {
             balance: 0,
             chain: false,
             gap_sign: 0,
+            drop_rate: 0.0,
+            max_drop: default_max_drop(),
             early_stopping_rounds: 0,
             early_stopping_per_output: false,
             seed: 0,
@@ -322,6 +335,11 @@ impl Params {
         ensure!(
             !self.early_stopping_per_output || !self.chain || k == 1,
             "early_stopping_per_output cannot be used with a chain of targets; set chain_targets=False"
+        );
+        // Later rounds rescale earlier trees, so a group's best round cannot be had back by silencing later ones.
+        ensure!(
+            !self.early_stopping_per_output || self.drop_rate == 0.0,
+            "early_stopping_per_output cannot be used with drop_rate"
         );
         if let Some(lags) = &self.lags {
             ensure!(
@@ -450,6 +468,20 @@ impl Params {
         ensure!(
             matches!(self.gap_sign, -1..=1) && (self.gap_sign == 0 || self.chain),
             "gap_sign must be -1, 0 or 1, and needs a chain of targets"
+        );
+        ensure!(
+            (0.0..1.0).contains(&self.drop_rate),
+            "drop_rate must be at least 0 and below 1"
+        );
+        // Later trees read the forecasts of earlier rounds, which dropping changes.
+        ensure!(
+            self.drop_rate == 0.0 || self.neighbors == (0, 0),
+            "drop_rate does not work with neighbors"
+        );
+        // Forecasts are cut off tree by tree, so a tree cannot be taken out again.
+        ensure!(
+            self.drop_rate == 0.0 || self.gap_sign == 0,
+            "drop_rate does not work with nonnegative_gaps"
         );
         let n_future = d.future.map_or(0, |f| f.n_features);
         for (signs, n, name) in [

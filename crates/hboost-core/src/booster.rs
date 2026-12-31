@@ -2,6 +2,7 @@ use crate::binning::Binner;
 use crate::channels::{aligned, BinnedChannel, BIN_SAMPLE};
 use crate::cuda::{Start, Trainer, Tuning};
 use crate::data::Windows;
+use crate::dropout::{scale, scaled, Dropout};
 use crate::features::{Channel, Stat};
 use crate::grower::{step_bins, Cell, Column, Grower, Layout, Node, Table, Tree};
 use crate::leaves::{LeafFit, LeafFitter};
@@ -905,6 +906,9 @@ impl Model {
             false => vec![],
         };
         let mut pool = vec![];
+        let mut dropout = Dropout::new(&params);
+        // What the trees weighed in the best round.
+        let mut best_factors = vec![];
         for round in 1..=params.n_estimators {
             // A round makes many short parallel calls. Running it inside the pool spares each of them
             // a hand-over to a sleeping worker thread. `on_round` stays on the caller's thread.
@@ -928,6 +932,16 @@ impl Model {
                 }
                 if let Some((_, table, p)) = &mut held_out {
                     table.set_forecasts(p, &binners);
+                }
+                // Trees are kept as grown; `dropout` has what each round of them weighs now.
+                let dropped = dropout.draw();
+                for stage in 0..stages {
+                    let taken: Vec<Tree> = dropped
+                        .iter()
+                        .map(|&r| scaled(&self.trees[r * stages + stage], -dropout.factors[r]))
+                        .collect();
+                    let held_out = held_out.as_mut().map(|(_, table, p)| (&*table, p));
+                    self.shift(&table, &taken, stage, &mut trainer, &mut pred, held_out);
                 }
                 let (mut grew, mut saw_all) = (false, true);
                 for stage in 0..stages {
@@ -988,13 +1002,38 @@ impl Model {
                         self.add_stage(table, &tree, stage, p);
                     }
                 }
+                // The new trees were fitted to what the dropped ones explain too, so they share it. They have
+                // `learning_rate` of it, and this way the sum of both keeps all that the dropped ones had.
+                let (k, rate) = (dropped.len() as f32, params.learning_rate);
+                let share = if dropped.is_empty() {
+                    1.0
+                } else {
+                    1.0 / (k + rate)
+                };
+                for stage in 0..stages {
+                    let mut back = vec![];
+                    for &r in &dropped {
+                        let factor = dropout.factors[r] * k * share;
+                        back.push(scaled(&self.trees[r * stages + stage], factor));
+                    }
+                    if !dropped.is_empty() {
+                        let new = &self.trees[(round - 1) * stages + stage];
+                        back.push(scaled(new, share - 1.0));
+                    }
+                    let held_out = held_out.as_mut().map(|(_, table, p)| (&*table, p));
+                    self.shift(&table, &back, stage, &mut trainer, &mut pred, held_out);
+                }
+                dropped
+                    .iter()
+                    .for_each(|&r| dropout.factors[r] *= k * share);
+                dropout.factors.push(share);
                 let loss = match &mut trainer {
                     Some(trainer) => trainer.loss(),
                     None => self.loss(train, &pred),
                 };
                 let last_loss = std::mem::replace(&mut train_loss, loss);
                 let moved = train_loss < last_loss * (1.0 - 1e-6);
-                if !grew && saw_all && exact && !moved {
+                if !grew && saw_all && exact && !moved && params.drop_rate == 0.0 {
                     self.trees.truncate((round - 1) * stages);
                     return None; // Every later round would repeat this one.
                 }
@@ -1004,6 +1043,7 @@ impl Model {
                 let eval_loss = held_out.as_ref().map(|(e, _, p)| self.loss(e, p));
                 if eval_loss < best.1 {
                     best = (round, eval_loss);
+                    best_factors.clone_from(&dropout.factors);
                 }
                 if let Some((e, _, p)) = held_out.as_ref().filter(|_| per_output) {
                     for (group, loss) in groups.iter_mut().zip(self.group_losses(e, p)) {
@@ -1036,11 +1076,41 @@ impl Model {
         if params.early_stopping_rounds > 0 {
             self.trees.truncate(best.0 * stages);
             self.forecast_bins.truncate(best.0);
+            dropout.factors = best_factors;
+        }
+        for (round, factor) in self.trees.chunks_mut(stages).zip(dropout.factors) {
+            round.iter_mut().for_each(|tree| scale(tree, factor));
         }
         if per_output {
             self.silence_stopped();
         }
         Ok(())
+    }
+
+    /// Adds `trees`, all of them the `stage`-th tree of their round, to the forecasts of the training and
+    /// evaluation data.
+    fn shift(
+        &self,
+        table: &Table,
+        trees: &[Tree],
+        stage: usize,
+        trainer: &mut Option<Trainer>,
+        pred: &mut [f32],
+        held_out: Option<(&Table, &mut Vec<f32>)>,
+    ) {
+        if trees.is_empty() {
+            return;
+        }
+        let all: Vec<&Tree> = trees.iter().collect();
+        match trainer {
+            Some(trainer) => all
+                .iter()
+                .for_each(|t| trainer.add_tree(table, t, stage, 0)),
+            None => self.add_stage(table, &all, stage, pred),
+        }
+        if let Some((table, pred)) = held_out {
+            self.add_stage(table, &all, stage, pred);
+        }
     }
 
     /// The group that stops as one with output `o` of a window: a target and quantile, or a target
