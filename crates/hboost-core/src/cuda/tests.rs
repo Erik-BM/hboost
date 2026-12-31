@@ -166,6 +166,7 @@ fn cases() -> Vec<Case> {
                 (p.monotone, p.monotone_future) = (vec![1, 0], vec![-1]);
             }),
         ),
+        ("dropout", with(|p| (p.drop_rate, p.max_drop) = (0.3, 4))),
         (
             "noise",
             with(|p| (p.random_strength, p.colsample_split) = (1.0, 0.4)),

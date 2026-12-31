@@ -49,10 +49,17 @@ linear leaves. Two limits:
 | `colsample`, `colsample_split` | Draw some of the inputs for every tree, and again for every split or level. |
 | `colsample_gain` | Trains faster on hundreds of lags: in nine of ten rounds, trees only look at this fraction of all inputs, mostly those that gained the most so far. See below. |
 | `random_strength` | Adds noise when splits are compared, which fades as the model grows. |
+| `drop_rate`, `max_drop` | Dropout of trees (DART): each round is fitted without a random share of the earlier ones. See below. |
 
 On the price benchmark none of the settings that are off by default clearly helps: over five markets they change the
 error in the tuning year by -1.3 to +1.4% on average, about as much as another random seed does. Try them when a
 model overfits.
+
+With `drop_rate`, every earlier round is left out with this chance while the trees of a new round are fitted, at
+most `max_drop` of them at once (50 by default, 0 for no limit). If `k` were left out, the new trees are scaled by
+`1 / (k + learning_rate)` and those `k` rounds by `k / (k + learning_rate)`, so that together they do not overshoot. Forecasts use all trees.
+Rounds get slower, as the trees that are left out are evaluated twice, and a `budget` can be exceeded by more. It does
+not work with `neighbors` or `nonnegative_gaps`.
 
 `colsample_gain=0.2` is there for speed. With `strategy="step"` on the price benchmark, where trees choose among some 500
 inputs, a round takes about half as long. Tuned as in the benchmark, the mean absolute error of the test year changes by

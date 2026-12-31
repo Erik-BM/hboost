@@ -8,6 +8,7 @@ mod booster;
 mod channels;
 mod cuda;
 mod data;
+mod dropout;
 mod explain;
 mod features;
 mod grower;
