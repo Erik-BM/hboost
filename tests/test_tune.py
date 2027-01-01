@@ -13,6 +13,8 @@ from hboost import (
     tune,
 )
 from hboost._metrics import score
+from hboost._tune import _spacing, _thinned
+from hboost._windows import compact
 
 model_selection = pytest.importorskip("sklearn.model_selection")
 HORIZON = 6
@@ -450,3 +452,213 @@ def test_metrics_skip_the_same_targets_as_training():
     gaps = np.where(y == np.float32(-999.9), np.nan, y)
     want = tune(small(), X, gaps, method="random", n_trials=1, scoring="mae", cv=FOLD)
     assert result.best_score_ == want.best_score_
+
+
+@pytest.mark.parametrize("screen, k", [(0.2, 5), (0.1, 11), (0.05, 23), (1 / 11, 11), (0.01, 101)])
+def test_windows_are_spaced_so_that_hours_and_weekdays_stay_mixed(screen, k):
+    assert _spacing(screen) == k
+
+
+def test_thinned_windows_still_share_the_series():
+    series = np.random.default_rng(0).normal(size=(500, 2))
+    w = make_windows(series, 48, HORIZON)
+    X = w.X[_thinned(slice(3, 300), 11, None)]
+    assert len(X) == 27 and np.shares_memory(X, series)
+    np.testing.assert_array_equal(w.X[_thinned(np.arange(3, 300), 11, None)], X)
+    stride = compact(w.X[_thinned(slice(3, 300), 11, None)])[4]
+    assert stride == 11 < 48
+    assert len(w.X[_thinned(slice(3, 5), 11, None)]) == 1
+
+
+def test_a_table_is_thinned_to_random_rows_in_order():
+    rows = _thinned(slice(100, 400), 11, np.random.default_rng(0))
+    assert len(rows) == 28 and (np.diff(rows) > 0).all() and rows[0] >= 100 and rows[-1] < 400
+    assert len(set(np.diff(rows))) > 1
+    assert len(_thinned(np.arange(3), 11, np.random.default_rng(0))) == 1
+
+
+def fits(monkeypatch):
+    """The number of training windows and the parameters of every fit."""
+    seen, fit = [], HBoost.fit
+
+    def spy(self, X, *args, **kwargs):
+        seen.append((len(X), self.get_params()))
+        return fit(self, X, *args, **kwargs)
+
+    monkeypatch.setattr(HBoost, "fit", spy)
+    return seen
+
+
+SCALED = dict(min_samples_leaf=40, min_leaf_weight=5.0, lambda_l1=2.0, lambda_l2=3.0, min_split_gain=1.0)
+
+
+def test_sums_over_rows_are_scaled_for_the_screening_fits_only(monkeypatch):
+    X, y, _ = windows()
+    seen = fits(monkeypatch)
+    model = small(**SCALED, subsample=0.5, subsample_block=44)
+    space = {"min_samples_leaf": [40, 3]}
+    result = tune(model, X, y, method="grid", space=space, cv=FOLD, screen=0.1, finalists=1, refit=False)
+    assert [n for n, _ in seen] == [19, 19, 200]
+    first, second, full = (params for _, params in seen)
+    for name, value in SCALED.items():
+        if name != "min_samples_leaf":
+            assert first[name] == second[name] == pytest.approx(value / 11)
+        assert full[name] == (value if name != "min_samples_leaf" else result.best_params_[name])
+    assert (first["min_samples_leaf"], second["min_samples_leaf"]) == (4, 1)
+    assert (first["subsample_block"], full["subsample_block"]) == (4, 44)
+    assert [t["params"] for t in result.trials_[:2]] == [{"min_samples_leaf": 40}, {"min_samples_leaf": 3}]
+
+
+def few_windows(truth, forecast):
+    """Lower in screening, where there are fewer test windows."""
+    return float(len(truth) + forecast.std())
+
+
+def test_only_a_full_run_can_win():
+    X, y, _ = windows()
+    result = tune(small(), X, y, method="grid", space=LEAVES, cv=FOLD, scoring=few_windows, screen=0.2, finalists=1)
+    assert [t["share"] for t in result.trials_] == [0.2, 0.2, 1.0]
+    full = result.trials_[-1]
+    assert result.best_score_ == full["score"] > max(t["score"] for t in result.trials_[:-1])
+    assert result.best_params_["n_estimators"] == round(np.mean(full["rounds"]))
+    assert full["params"] == min(result.trials_[:-1], key=lambda t: t["score"])["params"]
+
+
+def test_the_finalists_are_the_best_of_different_parameters():
+    X, y, _ = windows()
+    space = {"max_leaves": [4, 8, 16]}
+    result = tune(small(), X, y, method="random", n_trials=9, space=space, cv=2, screen=0.2, finalists=10)
+    screened, full = result.trials_[:9], result.trials_[9:]
+    assert all(t["share"] == 0.2 for t in screened) and all(t["share"] == 1.0 for t in full)
+    order = [t["params"]["max_leaves"] for t in sorted(screened, key=lambda t: t["score"])]
+    assert [t["params"]["max_leaves"] for t in full] == list(dict.fromkeys(order))
+    assert len(full) == 3
+
+
+@pytest.mark.parametrize("method", ["random", "tpe"])
+def test_staged_search_repeats_with_the_seed_and_learns_only_from_screening(method):
+    if method == "tpe":
+        pytest.importorskip("optuna")
+    X, y, _ = windows()
+    X, y = X[:, -1], y[:, 0]  # A table, whose rows are drawn.
+
+    def run(finalists):
+        given = dict(method=method, n_trials=14, space={"lambda_l2": (0.01, 100.0, "log")}, cv=2)
+        return tune(small(), X, y, screen=0.2, finalists=finalists, **given)
+
+    one, again, five = run(1), run(1), run(5)
+    assert scores(one) == scores(again) and one.best_params_ == again.best_params_
+    assert scores(one)[:14] == scores(five)[:14] and len(five.trials_) == 19
+
+
+def test_without_screen_every_trial_runs_on_everything():
+    X, y, _ = windows()
+    result = tune(small(), X, y, method="grid", space=LEAVES, cv=2, finalists=1)
+    assert [t["share"] for t in result.trials_] == [1.0, 1.0]
+    assert scores(result) == scores(tune(small(), X, y, method="grid", space=LEAVES, cv=2, screen=None))
+
+
+def test_a_tiny_budget_still_gives_one_full_run():
+    X, y, _ = windows()
+    result = tune(small(), X, y, method="random", budget=1e-6, screen=0.1)
+    assert [t["share"] for t in result.trials_] == [1 / 11, 1.0]
+    assert result.best_model_.predict(X).shape == y.shape
+
+
+def test_screening_ends_at_half_the_budget(monkeypatch):
+    X, y, _ = windows()
+    now = [0.0]
+    monkeypatch.setattr(time, "perf_counter", lambda: now[0])
+
+    def slow(truth, forecast):  # A run takes one second per split.
+        now[0] += 1.0
+        return float(forecast.std())
+
+    given = dict(method="random", cv=FOLD, scoring=slow, screen=0.2, refit=False)
+    result = tune(small(), X, y, budget=10.0, **given)
+    assert [t["share"] for t in result.trials_] == [0.2] * 5 + [1.0] * 5
+
+
+def test_a_finalist_that_the_budget_ends_does_not_count(monkeypatch):
+    X, y, _ = windows()
+    now = [0.0]
+    monkeypatch.setattr(time, "perf_counter", lambda: now[0])
+
+    def slow(truth, forecast):  # A run takes one second per split.
+        now[0] += 1.0
+        return float(forecast.std())
+
+    given = dict(method="random", cv=FOLD * 2, scoring=slow, screen=0.2, refit=False)
+    result = tune(small(), X, y, budget=11.0, **given)
+    assert [t["share"] for t in result.trials_] == [0.2] * 3 + [1.0] * 2
+
+
+def test_screening_without_any_finite_score_is_an_error():
+    X, y, _ = windows()
+
+    def never(truth, forecast):
+        return np.nan if len(truth) < 50 else 1.0
+
+    with pytest.raises(ValueError, match="screened.*nan"):
+        tune(small(), X, y, method="grid", space=LEAVES, cv=FOLD, scoring=never, screen=0.2)
+    with pytest.raises(ValueError, match="finalist.*nan"):
+        given = dict(method="grid", space=LEAVES, cv=FOLD, screen=0.2)
+        tune(small(), X, y, scoring=lambda t, f: np.nan if len(t) > 50 else 1.0, **given)
+
+
+@pytest.mark.parametrize("method", ["grid", "tpe"])
+def test_the_model_may_fail_in_screening_if_others_do_not(method):
+    if method == "tpe":
+        pytest.importorskip("optuna")
+    X, y, _ = windows()
+    calls = []
+
+    def first_fails(truth, forecast):
+        calls.append(1)
+        return np.nan if len(calls) == 1 else 1.0
+
+    space = {"max_leaves": [4, 8]}
+    result = tune(small(), X, y, method=method, n_trials=12 if method == "tpe" else None, space=space, cv=FOLD,
+                  scoring=first_fails, screen=0.2)
+    assert result.trials_[0]["score"] == np.inf and result.best_score_ == 1.0
+
+
+def test_a_target_that_screening_leaves_without_data_names_screen():
+    X, y, _ = windows()
+    y = np.stack([y, y], axis=-1)
+    y[200:, :, 1] = np.nan
+    y[298, :, 1] = 0.0  # Only in a window that thinning leaves out.
+    model = small(early_stopping_per_output=True)
+    given = dict(method="grid", space=LEAVES, cv=[(np.arange(200), np.arange(200, 300))], scoring="mae")
+    tune(model, X, y, **given)
+    with pytest.raises(ValueError, match="screen"):
+        tune(model, X, y, screen=0.1, **given)
+
+
+def test_staged_search_takes_the_rounds_of_every_output_from_full_runs():
+    X, y, _ = windows()
+    model = small(n_estimators=40, early_stopping_per_output=True, **QUANTILES)
+    result = tune(model, X, y, method="grid", space=LEAVES, cv=3, screen=0.2, finalists=1)
+    full = result.trials_[-1]
+    assert full["share"] == 1.0
+    np.testing.assert_array_equal(
+        result.best_params_["rounds_per_output"], np.rint(np.mean(full["rounds_per_output"], axis=0))
+    )
+    np.testing.assert_array_equal(result.best_model_.best_rounds_, result.best_params_["rounds_per_output"])
+
+
+@pytest.mark.parametrize(
+    "kwargs, message",
+    [
+        ({"screen": 0.0}, "screen"),
+        ({"screen": 0.3}, "screen"),
+        ({"screen": -0.1}, "screen"),
+        ({"screen": "auto"}, "screen"),
+        ({"screen": 0.1, "finalists": 0}, "finalists"),
+        ({"finalists": 1.5}, "finalists"),
+    ],
+)
+def test_wrong_arguments_of_staged_search(kwargs, message):
+    X, y, _ = windows()
+    with pytest.raises(ValueError, match=message):
+        tune(small(), X, y, method="random", n_trials=1, **kwargs)
