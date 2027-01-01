@@ -43,10 +43,14 @@ round by, so compare the two on windows kept aside.
 Even then, coverage on later windows can stay below the nominal level, so measure it on windows kept aside:
 
 ```python
-model = HBoost(objective="quantile", quantiles=[0.05, 0.5, 0.95], n_estimators=1000, early_stopping_rounds=50)
+model = HBoost(objective="quantile", quantiles=[0.05, 0.5, 0.95], n_estimators=5000, early_stopping_rounds=200)
 model.fit(X, y, X_future=X_future)
 model.n_rounds_
 ```
+
+The patience, `early_stopping_rounds`, needs to be long enough: the loss can stay flat for a while and then fall
+again, and a patience of 50 can end training on such a plateau. Compare it with 200 on windows kept aside. If the loss
+falls, 50 was too short. If `n_rounds_` is near `n_estimators`, training ran into the limit, so raise it.
 
 ## Tuning the parameters
 
@@ -112,7 +116,8 @@ space = {
 
 The first run takes the parameters of `model` itself. Every run stops early, so the number of rounds needs no search:
 `n_estimators` is the most it may take, and more in proportion if its learning rate is smaller. Raise it if the
-best run reaches the limit. The splits that end training also give the score, which makes the best score
+best run reaches the limit. The patience is the `early_stopping_rounds` of `model`, or 50 without one, and grows in
+the same way. The splits that end training also give the score, which makes the best score
 a little too good, so keep the latest windows aside to measure how good the model is. With a budget in seconds the result
 depends on the speed of the machine, and training the best model comes on top.
 
