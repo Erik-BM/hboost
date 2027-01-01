@@ -3,6 +3,7 @@
 import json
 import pickle
 import weakref
+from importlib.util import find_spec
 
 import numpy as np
 import pytest
@@ -12,6 +13,8 @@ from hboost._model import _FREE, _key, _Reuse
 HORIZON = 4
 FOLD = [(np.arange(150), np.arange(160, 200))]
 FREE_SPACE = {"learning_rate": [0.05, 0.2], "max_leaves": [4, 8]}
+
+needs_sklearn = pytest.mark.skipif(find_spec("sklearn") is None, reason="the default split needs scikit-learn")
 
 
 @pytest.fixture
@@ -88,6 +91,7 @@ def signs(y):
     ],
     ids=repr,
 )
+@needs_sklearn
 def test_reuse_does_not_change_the_scores(model):
     X, y = windows()
     assert searched(model, X, y, True) == searched(model, X, y, False)
@@ -101,17 +105,20 @@ def test_reuse_does_not_change_the_scores(model):
     ],
     ids=["classifier", "exceedance"],
 )
+@needs_sklearn
 def test_reuse_does_not_change_the_scores_of_classes(model, labels):
     X, y = windows()
     assert searched(model, X, labels(y), True) == searched(model, X, labels(y), False)
 
 
+@needs_sklearn
 def test_reuse_does_not_change_the_scores_when_preparation_is_searched():
     X, y = windows()
     space = {"max_bins": [16, 64], "seed": [0, 1], "linear_leaves": [False, True]}
     assert searched(small(), X, y, True, space=space) == searched(small(), X, y, False, space=space)
 
 
+@needs_sklearn
 def test_reuse_works_with_screening(monkeypatch):
     X, y = windows(600)
     kwargs = {"cv": 2, "screen": 0.2, "finalists": 2}
@@ -122,12 +129,14 @@ def test_reuse_works_with_screening(monkeypatch):
 
 
 @pytest.mark.parametrize("reuse, prepared", [(True, 2), (False, 8)])
+@needs_sklearn
 def test_preparation_runs_once_per_split_when_only_free_parameters_change(monkeypatch, reuse, prepared):
     calls = recorded(monkeypatch)
     searched(small(), *windows(), reuse)
     assert len(calls) == prepared
 
 
+@needs_sklearn
 def test_tune_keeps_nothing_by_default(monkeypatch):
     calls = recorded(monkeypatch)
     result = tune(small(), *windows(), method="grid", space=FREE_SPACE, cv=2, refit=False)
@@ -225,6 +234,7 @@ def test_early_stopping_turned_on_holds_windows_out():
     assert model.n_validation_ == 20
 
 
+@needs_sklearn
 def test_what_is_kept_is_not_part_of_the_model():
     model = small()
     model._reuse = _Reuse()
@@ -261,6 +271,7 @@ def test_a_split_keeps_one_preparation_and_none_after_screening_or_tune(monkeypa
     assert not any(ref() is not None for ref in made)
 
 
+@needs_sklearn
 def test_tune_keeps_nothing_after_it_raises(monkeypatch):
     made, _ = kept(monkeypatch)
     seen = []
