@@ -435,11 +435,11 @@ class HBoost:
 
         train_set, eval_data = data.packed(), None if held_out is None else held_out.packed()
 
+        # Once: a budget trains twice, and what it changes does not shape the bins.
+        prepared = core.prepare(json.dumps(params), train_set, eval_data, steps, n_targets, self._threads())
+
         def train_core(changed: dict[str, Any], on_round: Callable[..., bool]) -> _core.Model:
-            shape = (steps, n_targets)
-            return core.fit(
-                json.dumps(params | changed), train_set, eval_data, *shape, self._threads(), on_round
-            )
+            return core.fit(json.dumps(params | changed), prepared, self._threads(), on_round)
 
         chosen: dict[str, Any] = {}
         another = lambda: True  # noqa: E731
