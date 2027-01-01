@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.7.0
 
 New: one model can train on several NVIDIA GPUs. `device="cuda:0,1"` or `"cuda:all"` splits the windows between them, so that training on many windows can be faster, and data that is too large for one GPU can fit. `"cuda:1"` chooses another GPU than the first. `"cuda"` is still the first one alone, and forecasts of `"cpu"` and `"cuda"` and saved models are unchanged. Forecasts from several GPUs can differ slightly from those from one. [The documentation](https://hboost.readthedocs.io/en/latest/gpu/#several-gpus) says more.
 
