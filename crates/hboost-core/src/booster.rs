@@ -1,6 +1,6 @@
 use crate::binning::Binner;
 use crate::channels::{aligned, BinnedChannel, BIN_SAMPLE};
-use crate::cuda::{Start, Trainer, Tuning};
+use crate::cuda::{Kept, Start, Trainer, Tuning};
 use crate::data::Windows;
 use crate::dropout::{scale, scaled, Dropout};
 use crate::features::{Channel, Stat};
@@ -9,6 +9,7 @@ use crate::leaves::{LeafFit, LeafFitter};
 use crate::monotone::enforce;
 use crate::objective::softmax;
 use crate::params::{Params, Strategy};
+use crate::prepared::Prepared;
 use crate::rng::Rng;
 use crate::sampling::{bag_weights, kept_rows, projection, sample_rows, Candidates, Draw, Gains};
 use crate::targets::Targets;
@@ -96,7 +97,7 @@ enum Device<'a, const W: usize> {
 }
 
 /// Channels that some tree splits on.
-struct Used {
+pub(crate) struct Used {
     past: Vec<bool>,
     future: Vec<bool>,
 }
@@ -186,6 +187,41 @@ pub fn fit_on_gpu(
     fit_with(params, train, eval, on_round, Some(Tuning::default()))
 }
 
+/// Like `fit`, from inputs that were prepared before. `train` and `eval` must hold those inputs.
+pub fn fit_prepared(
+    params: &Params,
+    prepared: &Prepared,
+    train: &FitData,
+    eval: Option<&FitData>,
+    on_round: &mut dyn FnMut(Progress) -> bool,
+) -> Result<Model> {
+    fit_prepared_with(params, prepared, train, eval, on_round, None).map_err(|e| match e {
+        Failure::Invalid(e) => e,
+        Failure::Gpu(e) => Error(e),
+    })
+}
+
+/// Like `fit_on_gpu`, from inputs that were prepared before. What it copies to the GPU stays there
+/// for the next fit if there is room, and if `neighbors` are not used.
+#[cfg(feature = "cuda")]
+pub fn fit_prepared_on_gpu(
+    params: &Params,
+    prepared: &Prepared,
+    train: &FitData,
+    eval: Option<&FitData>,
+    on_round: &mut dyn FnMut(Progress) -> bool,
+) -> std::result::Result<Model, Failure> {
+    let gpu = Some(Tuning::default());
+    fit_prepared_with(params, prepared, train, eval, on_round, gpu)
+}
+
+/// The tables that a training reads, and what it keeps on the GPU.
+struct Tables<'a> {
+    train: Cow<'a, Table>,
+    eval: Option<Cow<'a, Table>>,
+    kept: &'a Kept,
+}
+
 /// Trains on the GPU if it is told how to use it.
 pub(crate) fn fit_with(
     params: &Params,
@@ -194,62 +230,108 @@ pub(crate) fn fit_with(
     on_round: &mut dyn FnMut(Progress) -> bool,
     gpu: Option<Tuning>,
 ) -> std::result::Result<Model, Failure> {
+    // Nothing else reads the tables, so training need not copy them.
+    let prepared = Prepared::new(params, train, eval)?;
+    let tables = Tables {
+        train: Cow::Owned(prepared.train),
+        eval: prepared.eval.map(Cow::Owned),
+        kept: &prepared.gpu,
+    };
+    prepared
+        .model
+        .learn(params, train, eval, tables, on_round, gpu)
+}
+
+pub(crate) fn fit_prepared_with(
+    params: &Params,
+    prepared: &Prepared,
+    train: &FitData,
+    eval: Option<&FitData>,
+    on_round: &mut dyn FnMut(Progress) -> bool,
+    gpu: Option<Tuning>,
+) -> std::result::Result<Model, Failure> {
+    prepared.check(params, train, eval)?;
     params.validate(train)?;
-    let mut model = Model::prepare(params, train)?;
     if let Some(e) = eval {
         params.validate(e)?;
     }
-    let (mut y, mut eval_y) = (vec![], vec![]);
-    let train = &model.balanced(train, &mut y);
-    let eval = eval.map(|e| model.balanced(e, &mut eval_y));
-    let eval = eval.as_ref();
-    if params.balance > 0 {
-        model.bias = model.fit_bias(train)?;
+    let tables = Tables {
+        train: Cow::Borrowed(&prepared.train),
+        eval: prepared.eval.as_ref().map(Cow::Borrowed),
+        kept: &prepared.gpu,
+    };
+    let model = prepared.model.clone();
+    let fitted = model.learn(params, train, eval, tables, on_round, gpu);
+    if let Err(Failure::Gpu(_)) = fitted {
+        prepared.gpu.clear(); // Nothing says that it still works.
     }
-    if let Some(e) = eval {
-        ensure!(
-            e.horizon == train.horizon && e.n_targets == train.n_targets,
-            "eval targets differ in shape from training"
-        );
-        model.check_inputs(e.x, e.future)?;
-        ensure!(
-            e.init.is_some() == train.init.is_some(),
-            "starting values are needed for both training and evaluation data, or for neither"
-        );
-        // Without a score, no round would count as the best one.
-        ensure!(
-            params.early_stopping_rounds == 0 || !model.loss(e, &model.start(e.x, e.init)).is_nan(),
-            "every evaluation target is missing or has zero weight, but early stopping needs some"
-        );
-        if params.early_stopping_rounds > 0 && params.early_stopping_per_output {
-            let losses = model.group_losses(e, &model.start(e.x, e.init));
-            ensure!(
-                losses.iter().all(|(loss, _)| !loss.is_nan()),
-                "early_stopping_per_output needs evaluation data for every target"
-            );
-        }
-    }
-    ensure!(
-        params.early_stopping_rounds == 0 || eval.is_some(),
-        "early stopping needs evaluation data"
-    );
-    match params
-        .sketch_dim
-        .min(model.leaf_outputs().next_power_of_two())
-    {
-        1 => model.boost::<1>(train, eval, on_round, gpu),
-        2 => model.boost::<2>(train, eval, on_round, gpu),
-        4 => model.boost::<4>(train, eval, on_round, gpu),
-        8 => model.boost::<8>(train, eval, on_round, gpu),
-        _ => model.boost::<16>(train, eval, on_round, gpu),
-    }
-    .map_err(Failure::Gpu)?;
-    Ok(model)
+    fitted
 }
 
 impl Model {
-    /// Everything that precedes the first tree: bins and the constant forecast.
-    fn prepare(params: &Params, d: &FitData) -> Result<Self> {
+    /// Everything that depends on the targets or on parameters which do not shape the tables, and
+    /// then the trees. `self` holds the bins.
+    fn learn(
+        mut self,
+        params: &Params,
+        train: &FitData,
+        eval: Option<&FitData>,
+        tables: Tables,
+        on_round: &mut dyn FnMut(Progress) -> bool,
+        gpu: Option<Tuning>,
+    ) -> std::result::Result<Model, Failure> {
+        let model = &mut self;
+        model.params = params.clone();
+        model.needs_init = train.init.is_some();
+        model.bias = model.fit_bias(train)?;
+        if params.balance > 0 {
+            model.sizes = model.fit_sizes(train);
+        }
+        let (mut y, mut eval_y) = (vec![], vec![]);
+        let train = &model.balanced(train, &mut y);
+        let eval = eval.map(|e| model.balanced(e, &mut eval_y));
+        let eval = eval.as_ref();
+        if params.balance > 0 {
+            model.bias = model.fit_bias(train)?;
+        }
+        if let Some(e) = eval {
+            ensure!(
+                e.init.is_some() == train.init.is_some(),
+                "starting values are needed for both training and evaluation data, or for neither"
+            );
+            // Without a score, no round would count as the best one.
+            ensure!(
+            params.early_stopping_rounds == 0 || !model.loss(e, &model.start(e.x, e.init)).is_nan(),
+            "every evaluation target is missing or has zero weight, but early stopping needs some"
+        );
+            if params.early_stopping_rounds > 0 && params.early_stopping_per_output {
+                let losses = model.group_losses(e, &model.start(e.x, e.init));
+                ensure!(
+                    losses.iter().all(|(loss, _)| !loss.is_nan()),
+                    "early_stopping_per_output needs evaluation data for every target"
+                );
+            }
+        }
+        ensure!(
+            params.early_stopping_rounds == 0 || eval.is_some(),
+            "early stopping needs evaluation data"
+        );
+        match params
+            .sketch_dim
+            .min(model.leaf_outputs().next_power_of_two())
+        {
+            1 => model.boost::<1>(train, eval, tables, on_round, gpu),
+            2 => model.boost::<2>(train, eval, tables, on_round, gpu),
+            4 => model.boost::<4>(train, eval, tables, on_round, gpu),
+            8 => model.boost::<8>(train, eval, tables, on_round, gpu),
+            _ => model.boost::<16>(train, eval, tables, on_round, gpu),
+        }
+        .map_err(Failure::Gpu)?;
+        Ok(self)
+    }
+
+    /// The bins of every channel, and nothing that depends on the targets.
+    pub(crate) fn binned(params: &Params, d: &FitData) -> Result<Self> {
         if let Some(f) = d.future {
             check_future(f, d.x, d.horizon)?;
         }
@@ -287,7 +369,7 @@ impl Model {
                 .map(|c| BinnedChannel::fit(raw(c), f, phases, params))
                 .collect()
         });
-        let mut model = Self {
+        Ok(Self {
             params: params.clone(),
             length: d.x.length,
             n_features: d.x.n_features,
@@ -300,17 +382,12 @@ impl Model {
             bias: vec![],
             trees: vec![],
             forecast_bins: vec![],
-            needs_init: d.init.is_some(),
+            needs_init: false,
             sizes: vec![],
             start_loss: None,
             kept_loss: None,
             best_rounds: vec![],
-        };
-        model.bias = model.fit_bias(d)?;
-        if params.balance > 0 {
-            model.sizes = model.fit_sizes(d);
-        }
-        Ok(model)
+        })
     }
 
     pub(crate) fn n_quantiles(&self) -> usize {
@@ -454,7 +531,12 @@ impl Model {
     }
 
     /// Bin the inputs and lay out tree rows. Channels not in `only` are skipped.
-    fn table(&self, x: &Windows, future: Option<&Windows>, only: Option<&Used>) -> Table {
+    pub(crate) fn table(
+        &self,
+        x: &Windows,
+        future: Option<&Windows>,
+        only: Option<&Used>,
+    ) -> Table {
         let x = &*aligned(x, &self.past);
         let future = future.map(|f| aligned(f, &self.future));
         let future = future.as_deref();
@@ -821,11 +903,16 @@ impl Model {
         &mut self,
         train: &FitData,
         eval: Option<&FitData>,
+        tables: Tables,
         on_round: &mut dyn FnMut(Progress) -> bool,
         gpu: Option<Tuning>,
     ) -> std::result::Result<(), String> {
         let params = self.params.clone();
-        let mut table = self.table(train.x, train.future, None);
+        let Tables {
+            train: mut table,
+            eval: eval_table,
+            kept,
+        } = tables;
         let targets = Targets::new(self, train);
         let (dims, steps, stages) = (targets.dims, targets.steps, targets.own.len());
         let all_columns = self.columns();
@@ -851,12 +938,14 @@ impl Model {
                 pred: &pred,
                 total,
                 folds,
+                kept,
             };
             Trainer::new(start, tuning)
         };
         let mut trainer = gpu.map(on_gpu).transpose()?;
-        let mut held_out =
-            eval.map(|e| (e, self.table(e.x, e.future, None), self.start(e.x, e.init)));
+        let mut held_out = eval
+            .zip(eval_table)
+            .map(|(e, table)| (e, table, self.start(e.x, e.init)));
         self.start_loss = held_out.as_ref().map(|(e, _, p)| self.loss(e, p));
         let mut best = (0, self.start_loss);
         let per_output = params.early_stopping_rounds > 0 && params.early_stopping_per_output;
@@ -934,12 +1023,12 @@ impl Model {
                         None => {
                             let honest = honest(&without);
                             binners = self.bin_forecasts(&honest, rows.into_iter());
-                            table.set_forecasts(&honest, &binners);
+                            table.to_mut().set_forecasts(&honest, &binners);
                         }
                     }
                 }
-                if let Some((_, table, p)) = &mut held_out {
-                    table.set_forecasts(p, &binners);
+                if let Some((_, table, p)) = held_out.as_mut().filter(|_| folds > 0) {
+                    table.to_mut().set_forecasts(p, &binners);
                 }
                 // Trees are kept as grown; `dropout` has what each round of them weighs now.
                 let dropped = dropout.draw();
@@ -948,7 +1037,7 @@ impl Model {
                         .iter()
                         .map(|&r| scaled(&self.trees[r * stages + stage], -dropout.factors[r]))
                         .collect();
-                    let held_out = held_out.as_mut().map(|(_, table, p)| (&*table, p));
+                    let held_out = held_out.as_mut().map(|(_, table, p)| (&**table, p));
                     self.shift(&table, &taken, stage, &mut trainer, &mut pred, held_out);
                 }
                 let (mut grew, mut saw_all) = (false, true);
@@ -1028,7 +1117,7 @@ impl Model {
                         let new = &self.trees[(round - 1) * stages + stage];
                         back.push(scaled(new, share - 1.0));
                     }
-                    let held_out = held_out.as_mut().map(|(_, table, p)| (&*table, p));
+                    let held_out = held_out.as_mut().map(|(_, table, p)| (&**table, p));
                     self.shift(&table, &back, stage, &mut trainer, &mut pred, held_out);
                 }
                 dropped
@@ -1274,7 +1363,7 @@ impl Model {
         (self.horizon, self.n_targets, self.n_quantiles())
     }
 
-    fn check_inputs(&self, x: &Windows, future: Option<&Windows>) -> Result<()> {
+    pub(crate) fn check_inputs(&self, x: &Windows, future: Option<&Windows>) -> Result<()> {
         ensure!(
             (x.length, x.n_features) == (self.length, self.n_features),
             "expected windows of {} steps x {} features, got {} x {}",

@@ -7,6 +7,7 @@ use crate::rng::Rng;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
+use std::sync::Arc;
 
 /// Where a split reads its value, relative to the row being routed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -41,6 +42,7 @@ impl Column {
 ///
 /// Every column is an (anchor, offset) pair and its bin for row `r` is
 /// `bins[anchors[anchor][r] + offset]`, whatever kind of input it reads.
+#[derive(Clone)]
 pub(crate) struct Table {
     bins: Vec<u8>,
     /// Start of each channel in `bins`; `None` when it was not binned.
@@ -48,13 +50,14 @@ pub(crate) struct Table {
     future: Vec<Option<usize>>,
     steps: usize,
     seasons: Vec<u32>,
-    anchors: Vec<Vec<u32>>,
+    /// Behind `Arc`s, so that a copy for other forecast bins shares all that stays the same.
+    anchors: Arc<Vec<Vec<u32>>>,
     n_rows: usize,
     rows_per_window: usize,
     forecasts: Option<Forecasts>,
     /// The values behind the past and future `bins`, position by position; empty without linear
     /// leaves or extrapolation.
-    raw: Vec<f32>,
+    raw: Arc<Vec<f32>>,
 }
 
 /// One channel's bins and, if kept, its values.
@@ -62,6 +65,7 @@ pub(crate) type Binned = (Vec<u8>, Vec<f32>);
 
 /// Where a table keeps binned forecasts: one block per output, in which each window's steps are
 /// padded with missing values so that neighbours beyond the horizon can be read safely.
+#[derive(Clone, Copy)]
 struct Forecasts {
     start: usize,
     before: usize,
@@ -156,13 +160,13 @@ impl Table {
         });
         Self {
             forecasts,
-            raw,
+            raw: Arc::new(raw),
             bins,
             past,
             future,
             steps,
             seasons: l.seasons.iter().map(|&s| s as u32).collect(),
-            anchors,
+            anchors: Arc::new(anchors),
             n_rows,
             rows_per_window: l.rows_per_window,
         }
@@ -351,7 +355,7 @@ impl Table {
             |anchors, (block, out)| {
                 let first = block * BLOCK;
                 let n = out.len() / dims;
-                for (a, all) in anchors.iter_mut().zip(&self.anchors) {
+                for (a, all) in anchors.iter_mut().zip(self.anchors.iter()) {
                     a.iter_mut()
                         .zip(&all[first..first + n])
                         .for_each(|(a, &v)| *a = v as usize);

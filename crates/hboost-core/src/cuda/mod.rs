@@ -15,12 +15,12 @@ mod leaves;
 #[cfg(feature = "cuda")]
 mod train;
 #[cfg(feature = "cuda")]
-pub(crate) use train::Trainer;
+pub(crate) use train::{Kept, Trainer};
 
 #[cfg(not(feature = "cuda"))]
 mod absent;
 #[cfg(not(feature = "cuda"))]
-pub(crate) use absent::Trainer;
+pub(crate) use absent::{Kept, Trainer};
 
 #[cfg(all(test, feature = "cuda"))]
 mod tests;
@@ -66,4 +66,6 @@ pub(crate) struct Start<'a> {
     pub total: f64,
     /// How many models there are besides the one that is wanted, each without a fold of the windows.
     pub folds: usize,
+    /// What earlier trainings on the same table left on the GPU.
+    pub kept: &'a Kept,
 }

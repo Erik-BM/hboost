@@ -19,7 +19,7 @@ use cudarc::driver::{
 };
 use rayon::prelude::*;
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 const PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/train.ptx"));
 const HISTOGRAM: &str = include_str!(concat!(env!("OUT_DIR"), "/histogram.ptx"));
@@ -190,6 +190,83 @@ impl Kernels {
     }
 }
 
+/// What trainings on the same table share on the GPU.
+#[derive(Default)]
+pub(crate) struct Kept(Mutex<Option<Held>>);
+
+impl Kept {
+    fn lock(&self) -> MutexGuard<'_, Option<Held>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Gives it all up.
+    pub fn clear(&self) {
+        *self.lock() = None;
+    }
+
+    /// Whether the inputs are still on the GPU.
+    #[cfg(test)]
+    pub(super) fn holds_inputs(&self) -> bool {
+        self.lock()
+            .as_ref()
+            .is_some_and(|held| held.inputs.is_some())
+    }
+}
+
+/// The bins of a table and the values behind them, as the GPU has them.
+type Inputs = (Arc<CudaSlice<u8>>, Arc<CudaSlice<f32>>);
+
+struct Held {
+    context: Arc<CudaContext>,
+    /// For every width of the sketch that was asked for.
+    kernels: Vec<(usize, Arc<Kernels>)>,
+    leaf_kernels: Arc<LeafKernels>,
+    inputs: Option<Inputs>,
+}
+
+impl Held {
+    fn new(context: Arc<CudaContext>) -> Result<Self, DriverError> {
+        Ok(Self {
+            leaf_kernels: Arc::new(LeafKernels::load(&context)?),
+            kernels: vec![],
+            inputs: None,
+            context,
+        })
+    }
+
+    fn kernels(&mut self, width: usize) -> Result<Arc<Kernels>, DriverError> {
+        if let Some((_, kernels)) = self.kernels.iter().find(|k| k.0 == width) {
+            return Ok(Arc::clone(kernels));
+        }
+        let kernels = Arc::new(Kernels::load(&self.context, width)?);
+        self.kernels.push((width, Arc::clone(&kernels)));
+        Ok(kernels)
+    }
+
+    /// The inputs of `table`, copied unless they are there. They stay for the next training if
+    /// `keep` is set and at least half of the memory of the GPU is still free.
+    fn inputs(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        table: &Table,
+        keep: bool,
+    ) -> Result<Inputs, DriverError> {
+        let inputs = match self.inputs.take() {
+            Some(inputs) => inputs,
+            None => (
+                Arc::new(upload(stream, table.bins())?),
+                Arc::new(upload(stream, table.raw())?),
+            ),
+        };
+        let room = || {
+            let info = self.context.mem_get_info();
+            info.is_ok_and(|(free, total)| free >= total / 2)
+        };
+        self.inputs = (keep && room()).then(|| inputs.clone());
+        Ok(inputs)
+    }
+}
+
 /// What a tree of one stage of a round is fitted to, and how it moves the forecasts.
 pub(super) struct Stage {
     /// The weight of every row without that of its bag.
@@ -263,8 +340,8 @@ struct Pending {
 /// Everything that training changes and reads.
 pub(crate) struct Trainer {
     pub(super) stream: Arc<CudaStream>,
-    kernels: Kernels,
-    pub(super) leaf_kernels: LeafKernels,
+    kernels: Arc<Kernels>,
+    pub(super) leaf_kernels: Arc<LeafKernels>,
     max_shared: usize,
     pub(super) tuning: Tuning,
     /// Of the sketch.
@@ -282,9 +359,10 @@ pub(crate) struct Trainer {
     each: usize,
     /// What residuals are cut off at.
     delta: f32,
-    bins: CudaSlice<u8>,
+    /// Shared with other trainings, unless `neighbors` write into them.
+    bins: Arc<CudaSlice<u8>>,
     /// The values behind them.
-    pub(super) raw: CudaSlice<f32>,
+    pub(super) raw: Arc<CudaSlice<f32>>,
     y: CudaSlice<f32>,
     weight: Option<CudaSlice<f32>>,
     /// The forecasts of the model, and of those without a fold of the windows each.
@@ -354,11 +432,16 @@ fn best(found: &[Found], draw: &Draw) -> Option<(Split, usize)> {
 
 impl Trainer {
     pub fn new(start: Start, tuning: Tuning) -> Result<Self, String> {
-        let context = connect()?;
-        Self::on(&context, start, tuning).map_err(failed)
+        let mut kept = start.kept.lock();
+        let held = match kept.take() {
+            Some(held) => held,
+            None => Held::new(connect()?).map_err(failed)?,
+        };
+        Self::on(kept.insert(held), start, tuning).map_err(failed)
     }
 
-    fn on(context: &Arc<CudaContext>, start: Start, tuning: Tuning) -> Result<Self, DriverError> {
+    fn on(held: &mut Held, start: Start, tuning: Tuning) -> Result<Self, DriverError> {
+        let context = Arc::clone(&held.context);
         let stream = context.default_stream();
         let max_shared = context
             .attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK)?;
@@ -429,9 +512,13 @@ impl Trainer {
         let models = 0..start.folds + 1;
         let (window_bins, step_bins) = (params.max_bins + 1, model.most_step_bins());
 
+        let kernels = held.kernels(width)?;
+        // `neighbors` write the bins of the forecasts into them.
+        let (bins, raw) = held.inputs(&stream, table, params.neighbors == (0, 0))?;
+
         Ok(Self {
-            kernels: Kernels::load(context, width)?,
-            leaf_kernels: LeafKernels::load(context)?,
+            kernels,
+            leaf_kernels: Arc::clone(&held.leaf_kernels),
             max_shared: max_shared as usize,
             tuning,
             width,
@@ -444,8 +531,8 @@ impl Trainer {
             dims: targets.dims,
             each: targets.nq,
             delta: objective.bound(),
-            bins: upload(&stream, table.bins())?,
-            raw: upload(&stream, table.raw())?,
+            bins,
+            raw,
             y: upload(&stream, targets.train.y)?,
             weight: (targets.weights.as_deref().map(|w| upload(&stream, w))).transpose()?,
             preds: (models.clone().map(|_| upload(&stream, start.pred)))
@@ -863,7 +950,7 @@ impl Trainer {
             self.kernels.histogram,
             (columns.len().div_ceil(per_block), entries.n.div_ceil(CHUNK)),
             shared per_block * column,
-            &self.bins,
+            &*self.bins,
             &slots,
             &(columns.len() as u32),
             &entries.rows,
@@ -1047,7 +1134,7 @@ impl Trainer {
             self.stream,
             self.kernels.count_left,
             blocks,
-            &self.bins,
+            &*self.bins,
             &question,
             &from,
             &n,
@@ -1059,7 +1146,7 @@ impl Trainer {
             self.stream,
             self.kernels.move_rows,
             blocks,
-            &self.bins,
+            &*self.bins,
             &question,
             &from,
             &n,
@@ -1122,7 +1209,7 @@ impl Trainer {
             self.stream,
             self.kernels.count_left,
             blocks,
-            &self.bins,
+            &*self.bins,
             &question,
             &from,
             &n,
@@ -1133,7 +1220,7 @@ impl Trainer {
             self.stream,
             self.kernels.move_rows,
             blocks,
-            &self.bins,
+            &*self.bins,
             &question,
             &from,
             &n,
@@ -1260,8 +1347,8 @@ impl Trainer {
             stream,
             self.kernels.add_tree,
             blocks(self.n),
-            &self.bins,
-            &self.raw,
+            &*self.bins,
+            &*self.raw,
             &nodes,
             &n_nodes,
             &upload(stream, &lines)?,
@@ -1363,7 +1450,7 @@ impl Trainer {
             slots,
             &upload(&self.stream, &edges)?,
             &upload(&self.stream, &n_edges)?,
-            &mut self.bins
+            Arc::get_mut(&mut self.bins).expect("bins with forecasts are not shared")
         )
     }
 }

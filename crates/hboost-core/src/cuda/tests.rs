@@ -2,12 +2,12 @@
 
 use super::clock::{Clock, Cpu};
 use super::*;
-use crate::booster::{fit_with, Progress};
+use crate::booster::{fit_prepared_with, fit_with, Progress};
 use crate::data::Windows;
 use crate::grower::Node;
 use crate::params::ClassLoss;
 use crate::rng::Rng;
-use crate::{Failure, FitData, GrowPolicy, Model, Objective, Params, Strategy};
+use crate::{Failure, FitData, GrowPolicy, Model, Objective, Params, Prepared, Strategy};
 use std::time::Instant;
 
 /// Windows of an hourly series with something to learn: a target, another input and a known series.
@@ -429,6 +429,28 @@ fn a_horizon_of_more_steps_than_bins_does_the_same_as_on_the_cpu() {
     for season in [24, 7] {
         let params = step(|p| p.seasonal_lags = vec![season]);
         compare("long horizon", &series, &params);
+    }
+}
+
+#[test]
+fn fits_from_one_prepared_equal_separate_fits_on_the_gpu() {
+    let series = Series::new(2000, 48, 12);
+    let gpu = Some(Tuning::default());
+    for params in [with(|_| {}), step(|_| {}), step(|p| p.neighbors = (1, 1))] {
+        let prepared = Prepared::new(&params, &series.data(), None).unwrap();
+        // Another width of the sketch needs other kernels, and the first again needs none that are new.
+        let other = Params {
+            max_leaves: 8,
+            sketch_dim: 2,
+            ..params.clone()
+        };
+        for p in [&params, &other, &params] {
+            let data = series.data();
+            let shared = fit_prepared_with(p, &prepared, &data, None, &mut |_| true, gpu).unwrap();
+            let (own, _) = series.train(p, gpu).unwrap();
+            assert_eq!(shared.to_json(), own.to_json(), "{p:?}");
+        }
+        assert_eq!(prepared.gpu.holds_inputs(), params.neighbors == (0, 0));
     }
 }
 
