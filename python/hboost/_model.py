@@ -270,9 +270,11 @@ class HBoost:
     n_jobs
         Threads for training and forecasting; 0 or -1 uses all cores. The model does not depend on it.
     device
-        ``"cuda"`` trains on an NVIDIA GPU, which pays off with many windows, and needs
-        ``pip install "hboost[cuda]"``. Its models can differ slightly from those of ``"cpu"``. Everything
-        else, such as ``predict``, runs on the CPU and does not need the GPU.
+        ``"cpu"``, or NVIDIA GPUs, which pay off with many windows and need ``pip install "hboost[cuda]"``:
+        ``"cuda"`` is the first one, ``"cuda:1"`` the second, ``"cuda:0,1"`` both together and ``"cuda:all"``
+        every one. Several GPUs split the windows of one ``fit``, each holding its own share. Models from
+        GPUs can differ slightly from those of ``"cpu"``, and from those of another number of GPUs.
+        Everything else, such as ``predict``, runs on the CPU and does not need a GPU.
 
     Attributes
     ----------
@@ -433,6 +435,7 @@ class HBoost:
         """
         end = None if budget is None else _budget.deadline(budget)
         core = _device.core(self.device)
+        gpus = _device.gpus(self.device)
         table = np.ndim(X) == 2
         if table and X_future is not None:
             raise ValueError("a table has no X_future; add its columns to X")
@@ -475,7 +478,8 @@ class HBoost:
                 params[signs] += [0] * (width - len(params[signs]))
 
         def train_core(changed: dict[str, Any], on_round: Callable[..., bool]) -> _core.Model:
-            return core.fit(json.dumps(params | changed), ready.core, self._threads(), on_round)
+            args = (json.dumps(params | changed), ready.core, self._threads(), on_round)
+            return core.fit(*args) if gpus is None else core.fit(*args, gpus)
 
         chosen: dict[str, Any] = {}
         another = lambda: True  # noqa: E731

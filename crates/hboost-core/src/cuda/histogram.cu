@@ -73,6 +73,14 @@ static __device__ __forceinline__ void fill(const u8 *bins, const Slot *slots, u
     }
 }
 
+// Adds the histograms of another part, number by number.
+extern "C" __global__ void add_sums(const i64 *from, u32 n, i64 *to) {
+    const u32 i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        to[i] += from[i];
+    }
+}
+
 // Copies the values of the rows of a leaf into the order of the leaf: `out[v * n + i]` is value `v` of the
 // `i`-th row. Columns that read the values by row would otherwise each read them again.
 extern "C" __global__ void gather_values(const u32 *values, u32 stride, const u32 *rows, u32 n, u32 channels,

@@ -837,10 +837,13 @@ struct Folds {
     u32 n_windows;
     u32 steps;
     u32 width;
+    // Of the part of the rows, whose rows are numbered from 0. `n_windows` is of all parts.
+    u32 first_window;
+    u32 unused;
 };
 
 static __device__ __forceinline__ const float *honest(const Folds &f, u32 row) {
-    const u32 fold = (u32)((u64)(row / f.steps) * f.n_folds / f.n_windows);
+    const u32 fold = (u32)((u64)(row / f.steps + f.first_window) * f.n_folds / f.n_windows);
     return f.preds[fold] + (u64)row * f.width;
 }
 

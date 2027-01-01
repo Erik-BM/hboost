@@ -58,6 +58,19 @@ pub(crate) struct Table {
     /// The values behind the past and future `bins`, position by position; empty without linear
     /// leaves or extrapolation.
     raw: Arc<Vec<f32>>,
+    /// Steps of a past and of a future window, 0 without one.
+    #[cfg(any(test, feature = "cuda"))]
+    lengths: [usize; 2],
+}
+
+/// The rows of some windows of a table, with only the inputs that they read.
+#[cfg(any(test, feature = "cuda"))]
+pub(crate) struct TablePart {
+    /// Its `bins` and `raw` are empty, and its anchors are only those of the first two windows:
+    /// it is there for `line` and `n_rows`.
+    pub table: Table,
+    pub bins: Vec<u8>,
+    pub raw: Vec<f32>,
 }
 
 /// One channel's bins and, if kept, its values.
@@ -169,7 +182,98 @@ impl Table {
             anchors: Arc::new(anchors),
             n_rows,
             rows_per_window: l.rows_per_window,
+            #[cfg(any(test, feature = "cuda"))]
+            lengths: [l.x.length, l.future.map_or(0, |f| f.length)],
         }
+    }
+
+    /// The part of the table that holds `windows`, whose first row becomes row 0.
+    #[cfg(any(test, feature = "cuda"))]
+    pub fn part(&self, windows: Range<usize>) -> TablePart {
+        let rows_per_window = self.rows_per_window;
+        // A table of one window has no second one to tell the stride, and needs none.
+        let stride = |anchor: usize| {
+            let a = &self.anchors[anchor];
+            a.get(rows_per_window)
+                .map_or(0, |&second| (second - a[0]) as usize)
+        };
+        let (past_stride, future_stride) = (stride(LAST_OBSERVED), stride(FIRST_FUTURE));
+        let positions = |stride: usize, length: usize| {
+            windows.start * stride..(windows.end - 1) * stride + length
+        };
+        let past_positions = positions(past_stride, self.lengths[0]);
+        let future_positions = positions(future_stride, self.lengths[1]);
+
+        let size = |channels: &[Option<usize>], positions: &Range<usize>| {
+            channels.iter().flatten().count() * positions.len()
+        };
+        let n_values = size(&self.past, &past_positions) + size(&self.future, &future_positions);
+        let step_end = self.forecasts.map_or(self.bins.len(), |f| f.start);
+        let mut bins: Vec<u8> = Vec::with_capacity(n_values + step_end - self.steps);
+        let mut raw = Vec::with_capacity(if self.raw.is_empty() { 0 } else { n_values });
+        let mut cut = |channels: &[Option<usize>], positions: Range<usize>| {
+            let mut one = |start: usize| {
+                let from = start + positions.start..start + positions.end;
+                let at = bins.len();
+                bins.extend_from_slice(&self.bins[from.clone()]);
+                if !self.raw.is_empty() {
+                    raw.extend_from_slice(&self.raw[from]);
+                }
+                at
+            };
+            channels.iter().map(|c| c.map(&mut one)).collect::<Vec<_>>()
+        };
+        let past = cut(&self.past, past_positions);
+        let future = cut(&self.future, future_positions);
+        let steps = bins.len();
+        bins.extend_from_slice(&self.bins[self.steps..step_end]);
+
+        let forecasts = self.forecasts.map(|f| {
+            let start = bins.len();
+            let block = f.padded * windows.len();
+            for output in self.bins[f.start..].chunks_exact(f.block) {
+                bins.extend_from_slice(&output[windows.start * f.padded..][..block]);
+            }
+            Forecasts { start, block, ..f }
+        });
+
+        let first = windows.start * rows_per_window;
+        let kept = windows.len().min(2) * rows_per_window;
+        let anchors = self
+            .anchors
+            .iter()
+            .enumerate()
+            .map(|(a, all)| {
+                let shift = match a {
+                    OWN_STEP => 0,
+                    FIRST_FUTURE | OWN_FUTURE => windows.start * future_stride,
+                    // The anchor of the forecasts comes last.
+                    _ => match self.forecasts {
+                        Some(f) if a == self.anchors.len() - 1 => windows.start * f.padded,
+                        _ => windows.start * past_stride,
+                    },
+                };
+                all[first..first + kept]
+                    .iter()
+                    .map(|&v| v - shift as u32)
+                    .collect()
+            })
+            .collect();
+
+        let table = Table {
+            bins: Vec::new(),
+            past,
+            future,
+            steps,
+            seasons: self.seasons.clone(),
+            anchors: Arc::new(anchors),
+            n_rows: windows.len() * rows_per_window,
+            rows_per_window,
+            forecasts,
+            raw: Arc::new(Vec::new()),
+            lengths: self.lengths,
+        };
+        TablePart { table, bins, raw }
     }
 
     pub fn n_rows(&self) -> usize {
@@ -1727,6 +1831,226 @@ mod tests {
                     .iter()
                     .fold(cell(&window[0]), |a, r| a.plus(&cell(r)));
                 assert_eq!((sum.g, sum.h, sum.n), (want.g, want.h, want.n));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod part_tests {
+    use super::*;
+
+    const LENGTH: usize = 30;
+    const HORIZON: usize = 24;
+    const OUTPUTS: usize = 2;
+
+    /// A table to take parts of, and the columns it can be asked for.
+    struct Case {
+        table: Table,
+        cols: Vec<Column>,
+        n: usize,
+        x_stride: usize,
+        future_stride: Option<usize>,
+        rows_per_window: usize,
+        neighbors: (usize, usize),
+        raw: bool,
+    }
+
+    /// Channels with a bin and a value of their own at every position, so that a wrong one shows.
+    fn channels(rows: usize, first: usize, raw: bool) -> Vec<Option<Binned>> {
+        let one = |c: usize| {
+            let bins = (0..rows).map(|p| ((7 * p + 13 * c) % 251) as u8).collect();
+            let values = (0..if raw { rows } else { 0 })
+                .map(|p| (100_000 * c + p) as f32)
+                .collect();
+            Some((bins, values))
+        };
+        // The middle one is not binned.
+        vec![one(first), None, one(first + 1)]
+    }
+
+    fn cases() -> Vec<Case> {
+        let mut cases = vec![];
+        let strides = [
+            (1, Some(1)),
+            (24, Some(24)),
+            (LENGTH, Some(HORIZON)),
+            (3, Some(7)),
+            (1, None),
+            (24, None),
+            (LENGTH, None),
+        ];
+        for (x_stride, future_stride) in strides {
+            for n in [1, 9] {
+                for rows_per_window in [1, HORIZON] {
+                    for (seasons, neighbors, raw) in [
+                        (vec![], (0, 0), false),
+                        (vec![1, 3, 24], (0, 0), true),
+                        (vec![], (2, 1), true),
+                        (vec![7, 24], (2, 1), false),
+                    ] {
+                        let windows = |length: usize, stride: usize| {
+                            let rows = (n - 1) * stride + length;
+                            Windows::new(vec![0.0; rows], 1, n, length, stride).unwrap()
+                        };
+                        let x = windows(LENGTH, x_stride);
+                        let future = future_stride.map(|s| windows(HORIZON, s));
+                        let layout = Layout {
+                            x: &x,
+                            future: future.as_ref(),
+                            horizon: HORIZON,
+                            rows_per_window,
+                            seasons: &seasons,
+                            neighbors,
+                            outputs: OUTPUTS,
+                        };
+                        let past = channels(x.n_rows(), 0, raw);
+                        let ahead = future
+                            .as_ref()
+                            .map_or(vec![], |f| channels(f.n_rows(), 2, raw));
+                        let mut table = Table::new(layout, past, ahead);
+                        // Training fills these; here every byte of the blocks differs from its neighbours.
+                        if let Some(start) = table.forecasts.as_ref().map(|f| f.start) {
+                            for (k, b) in table.bins[start..].iter_mut().enumerate() {
+                                *b = (k % 251) as u8;
+                            }
+                        }
+
+                        let mut cols = vec![Column::Step];
+                        for channel in [0, 2] {
+                            for lag in [0, 1, LENGTH as u32 - 1] {
+                                cols.push(Column::Past { channel, lag });
+                            }
+                            cols.extend(seasons.iter().map(|&s| Column::Seasonal {
+                                channel,
+                                season: s as u32,
+                            }));
+                            if future.is_some() {
+                                cols.push(Column::FutureAligned { feature: channel });
+                                for step in [0, 5, HORIZON as u32 - 1] {
+                                    cols.push(Column::Future {
+                                        feature: channel,
+                                        step,
+                                    });
+                                }
+                            }
+                        }
+                        if neighbors != (0, 0) {
+                            for output in 0..OUTPUTS as u32 {
+                                for offset in [-2, -1, 0, 1] {
+                                    cols.push(Column::Forecast { output, offset });
+                                }
+                            }
+                        }
+                        cases.push(Case {
+                            table,
+                            cols,
+                            n,
+                            x_stride,
+                            future_stride,
+                            rows_per_window,
+                            neighbors,
+                            raw,
+                        });
+                    }
+                }
+            }
+        }
+        cases
+    }
+
+    /// Parts at the start, middle and end, of one window and of all.
+    fn parts(n: usize) -> Vec<Range<usize>> {
+        if n == 1 {
+            return std::iter::once(0..1).collect();
+        }
+        vec![0..n, 0..3, 3..6, 6..n, 2..4, 0..1, 4..5, n - 1..n]
+    }
+
+    impl Case {
+        fn name(&self, windows: &Range<usize>) -> String {
+            format!(
+                "windows {windows:?} of {}, strides {} and {:?}, {} rows per window, neighbours {:?}, raw {}",
+                self.n,
+                self.x_stride,
+                self.future_stride,
+                self.rows_per_window,
+                self.neighbors,
+                self.raw,
+            )
+        }
+    }
+
+    #[test]
+    fn a_part_of_a_table_reads_what_the_whole_does() {
+        for case in cases() {
+            let (table, rows_per_window) = (&case.table, case.rows_per_window);
+            for windows in parts(case.n) {
+                let name = case.name(&windows);
+                let part = table.part(windows.clone());
+                assert_eq!(
+                    part.table.n_rows(),
+                    windows.len() * rows_per_window,
+                    "{name}"
+                );
+                for &col in &case.cols {
+                    let (first, stride, period) = part.table.line(col);
+                    let slot = table.slot(col);
+                    for row in 0..part.table.n_rows() {
+                        let (i, h) = (row / rows_per_window, row % rows_per_window);
+                        let at = first + i * stride + h % period;
+                        let whole = windows.start * rows_per_window + row;
+                        assert_eq!(
+                            part.bins[at],
+                            table.bin(slot, whole),
+                            "{col:?}, row {row}, {name}"
+                        );
+                        // Only channels have values behind their bins.
+                        if case.raw && !matches!(col, Column::Step | Column::Forecast { .. }) {
+                            assert_eq!(
+                                part.raw[at],
+                                table.value(slot, whole),
+                                "{col:?}, row {row}, {name}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_part_of_a_table_only_holds_its_windows() {
+        for case in cases() {
+            for windows in parts(case.n) {
+                let name = case.name(&windows);
+                let part: TablePart = case.table.part(windows.clone());
+                let n = windows.len();
+                // A table of one window has no stride.
+                let span = |stride: usize| if case.n == 1 { 0 } else { (n - 1) * stride };
+                // Two binned channels of each kind.
+                let past = 2 * (span(case.x_stride) + LENGTH);
+                let future = case.future_stride.map_or(0, |s| 2 * (span(s) + HORIZON));
+                let forecasts = if case.neighbors == (0, 0) {
+                    0
+                } else {
+                    let padded = case.neighbors.0 + HORIZON + case.neighbors.1;
+                    OUTPUTS * padded * n
+                };
+                assert_eq!(
+                    part.bins.len(),
+                    past + future + HORIZON + forecasts,
+                    "{name}"
+                );
+                let raw = if case.raw { past + future } else { 0 };
+                assert_eq!(part.raw.len(), raw, "{name}");
+
+                assert!(part.table.bins.is_empty(), "{name}");
+                assert!(part.table.raw.is_empty(), "{name}");
+                assert_eq!(part.table.anchors.len(), case.table.anchors.len(), "{name}");
+                for anchor in part.table.anchors.iter() {
+                    assert_eq!(anchor.len(), n.min(2) * case.rows_per_window, "{name}");
+                }
             }
         }
     }

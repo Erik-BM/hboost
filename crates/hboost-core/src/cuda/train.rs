@@ -1,16 +1,13 @@
-//! Whole boosting rounds on the GPU: gradients, histograms, splits, rows, forecasts and the loss. What leaves
-//! hold is in leaves.rs.
+//! What one GPU does for its part of the rows: gradients, histograms, splits, rows, forecasts and the loss.
+//! What leaves hold is in leaves.rs, and trainer.rs puts the parts together.
 
 use super::clock::{self, Cpu};
-use super::device::{
-    address, blocks, connect, download, failed, launch, maybe, room, scale, upload, Slot, CHUNK,
-};
+use super::device::{address, blocks, bound, download, launch, maybe, room, upload, Slot, CHUNK};
 use super::leaves::{Job, LeafKernels};
 use super::{Start, Tuning};
 use crate::binning::Binner;
-use crate::booster::{Model, FOLDS};
-use crate::grower::{better, Column, Draw, Grower, Node, Place, Split, Table, Tree};
-use crate::leaves::LeafFit;
+use crate::booster::FOLDS;
+use crate::grower::{better, Column, Draw, Grower, Node, Split, Table, Tree};
 use crate::params::{ClassLoss, Objective, Strategy};
 use crate::sampling;
 use cudarc::driver::sys::CUdevice_attribute;
@@ -33,7 +30,7 @@ const EDGES: usize = 256;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct Question {
+pub(super) struct Question {
     slot: Slot,
     threshold: u32,
     missing_left: u32,
@@ -90,13 +87,13 @@ struct Search {
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct Found {
-    gain: f64,
+pub(super) struct Found {
+    pub(super) gain: f64,
     key: f64,
-    left: u32,
+    pub(super) left: u32,
     threshold: u32,
     missing_left: u32,
-    is_split: u32,
+    pub(super) is_split: u32,
 }
 
 #[repr(C)]
@@ -130,6 +127,8 @@ struct Folds {
     n_windows: u32,
     steps: u32,
     width: u32,
+    first_window: u32,
+    unused: u32,
 }
 
 // SAFETY: all of them are plain numbers, laid out like the structs in common.h and train.cu.
@@ -147,6 +146,7 @@ struct Kernels {
     count_windows: CudaFunction,
     gather: CudaFunction,
     add_windows: CudaFunction,
+    add_sums: CudaFunction,
     class_terms: CudaFunction,
     gradients: CudaFunction,
     measure: CudaFunction,
@@ -173,6 +173,7 @@ impl Kernels {
             count_windows: histogram.load_function("count_windows")?,
             gather: histogram.load_function("gather_values")?,
             add_windows: histogram.load_function(&format!("add_windows_{width}"))?,
+            add_sums: histogram.load_function("add_sums")?,
             class_terms: plain("class_terms")?,
             gradients: by_width("gradients")?,
             measure: by_width("measure")?,
@@ -190,50 +191,72 @@ impl Kernels {
     }
 }
 
-/// What trainings on the same table share on the GPU.
+/// What trainings on the same table share on the GPUs, for every part.
 #[derive(Default)]
-pub(crate) struct Kept(Mutex<Option<Held>>);
+pub(crate) struct Kept(Mutex<Vec<Held>>);
 
 impl Kept {
-    fn lock(&self) -> MutexGuard<'_, Option<Held>> {
+    pub(super) fn lock(&self) -> MutexGuard<'_, Vec<Held>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Gives it all up.
     pub fn clear(&self) {
-        *self.lock() = None;
+        self.lock().clear();
     }
 
-    /// Whether the inputs are still on the GPU.
+    /// Whether the inputs of every part are still on its GPU.
     #[cfg(test)]
     pub(super) fn holds_inputs(&self) -> bool {
-        self.lock()
-            .as_ref()
-            .is_some_and(|held| held.inputs.is_some())
+        let held = self.lock();
+        !held.is_empty() && held.iter().all(|h| h.inputs.is_some())
     }
 }
 
 /// The bins of a table and the values behind them, as the GPU has them.
 type Inputs = (Arc<CudaSlice<u8>>, Arc<CudaSlice<f32>>);
 
-/// What stays on the GPU between two fits. The fields are dropped in this order: unloading the kernels binds the
-/// context to the thread, which may not be the one that trained, and freeing `inputs` needs that. So keep them last.
-struct Held {
+/// What stays on the GPU of one part between two fits. Dropping it binds the context to the thread, which may not be the one
+/// that trained, as freeing `inputs` needs that.
+pub(super) struct Held {
     context: Arc<CudaContext>,
+    /// The part that this is for: its GPU and its windows among all.
+    ordinal: usize,
+    windows: Range<usize>,
+    /// The table of the part, so that it is not cut again. None if the part is the whole table.
+    table: Option<Table>,
     /// For every width of the sketch that was asked for.
     kernels: Vec<(usize, Arc<Kernels>)>,
     leaf_kernels: Arc<LeafKernels>,
     inputs: Option<Inputs>,
 }
 
+impl Drop for Held {
+    fn drop(&mut self) {
+        // Nothing is left to do about a failure.
+        let _ = self.context.bind_to_thread();
+    }
+}
+
 impl Held {
-    fn new(context: Arc<CudaContext>) -> Result<Self, DriverError> {
+    pub(super) fn new(
+        context: Arc<CudaContext>,
+        windows: Range<usize>,
+    ) -> Result<Self, DriverError> {
         Ok(Self {
+            ordinal: context.ordinal(),
+            windows,
+            table: None,
             leaf_kernels: Arc::new(LeafKernels::load(&context)?),
             kernels: vec![],
             inputs: None,
             context,
         })
+    }
+
+    /// Whether this is for a part with these windows on this GPU.
+    pub(super) fn is_for(&self, ordinal: usize, windows: &Range<usize>) -> bool {
+        self.ordinal == ordinal && self.windows == *windows
     }
 
     fn kernels(&mut self, width: usize) -> Result<Arc<Kernels>, DriverError> {
@@ -245,19 +268,20 @@ impl Held {
         Ok(kernels)
     }
 
-    /// The inputs of `table`, copied unless they are there. They stay for the next training if
+    /// The inputs, which are `bins` and `raw`, copied unless they are there. They stay for the next training if
     /// `keep` is set and at least half of the memory of the GPU is still free.
     fn inputs(
         &mut self,
         stream: &Arc<CudaStream>,
-        table: &Table,
+        bins: &[u8],
+        raw: &[f32],
         keep: bool,
     ) -> Result<Inputs, DriverError> {
         let inputs = match self.inputs.take() {
             Some(inputs) => inputs,
             None => (
-                Arc::new(upload(stream, table.bins())?),
-                Arc::new(upload(stream, table.raw())?),
+                Arc::new(upload(stream, bins)?),
+                Arc::new(upload(stream, raw)?),
             ),
         };
         let room = || {
@@ -319,16 +343,25 @@ struct Entries {
 /// The histogram of a leaf, with the rows that go left in the split that was found for it. There are no
 /// sums if something went wrong.
 pub(crate) struct Hist {
-    sums: Option<CudaSlice<i64>>,
-    left: usize,
+    pub(super) sums: Option<CudaSlice<i64>>,
+    pub(super) left: usize,
+}
+
+impl Drop for Hist {
+    fn drop(&mut self) {
+        if let Some(sums) = self.sums.take() {
+            let stream = Arc::clone(sums.stream());
+            bound(&stream, sums);
+        }
+    }
 }
 
 /// A leaf that was divided ahead of time. `own` is the histogram of its smaller child, and `sides` the best
 /// splits of the smaller child and of the other one.
-struct Cached {
+pub(super) struct Cached {
     rows: Range<usize>,
-    own: CudaSlice<i64>,
-    sides: [Option<(Split, usize)>; 2],
+    pub(super) own: CudaSlice<i64>,
+    pub(super) sides: [Option<(Split, usize)>; 2],
 }
 
 /// The search of a speculated child whose result is not downloaded yet.
@@ -339,8 +372,14 @@ struct Pending {
     draws: [Option<Draw>; 2],
 }
 
-/// Everything that training changes and reads.
-pub(crate) struct Trainer {
+/// The windows of a part, and everything that training changes and reads for their rows, which are numbered
+/// from 0.
+pub(super) struct Part {
+    /// Its first window among those of all parts, and how many those have.
+    pub(super) first_window: usize,
+    n_windows: usize,
+    /// None if the part is the whole table, which is then the one that is given.
+    pub(super) table: Option<Table>,
     pub(super) stream: Arc<CudaStream>,
     kernels: Arc<Kernels>,
     pub(super) leaf_kernels: Arc<LeafKernels>,
@@ -352,10 +391,10 @@ pub(crate) struct Trainer {
     window_bins: usize,
     step_bins: usize,
     /// Rows, and how many of them a window has.
-    n: usize,
+    pub(super) n: usize,
     pub(super) steps: usize,
     /// Outputs and targets of a row, outputs of a tree, and quantiles or classes of a target.
-    row_outputs: usize,
+    pub(super) row_outputs: usize,
     y_width: usize,
     pub(super) dims: usize,
     each: usize,
@@ -374,7 +413,6 @@ pub(crate) struct Trainer {
     quantiles: Option<CudaSlice<f32>>,
     /// Which loss it is, for the kernels, and what it is divided by.
     loss: u32,
-    total: f64,
     classes: Classes,
     _class_weights: CudaSlice<f32>,
     /// For classes, the derivatives of the loss for every row and output of the tree.
@@ -392,10 +430,9 @@ pub(crate) struct Trainer {
     unit_weight: u32,
     windows: Option<Windows>,
     pub(super) bag: Option<CudaSlice<f32>>,
-    /// The rows that the last tree of every model started with, here and there. They are often the same for
-    /// the next one.
-    first_rows: Vec<(Arc<Vec<u32>>, CudaSlice<u32>)>,
-    n_rows: usize,
+    /// The rows that the last tree of every model started with. They are often the same for the next one.
+    first_rows: Vec<CudaSlice<u32>>,
+    pub(super) n_rows: usize,
     pub(super) rows: CudaSlice<u32>,
     moved: CudaSlice<u32>,
     /// The rows of a leaf that `speculate` moves, which `rows` keeps in their order until the leaf is divided.
@@ -404,16 +441,21 @@ pub(crate) struct Trainer {
     columns: Option<Columns>,
     /// What every search of the tree has in common, and the spread of the gradients.
     search: Search,
-    spread: f64,
+    pub(super) spread: f64,
     /// Histogram buffers that are free.
-    pool: Vec<CudaSlice<i64>>,
+    pub(super) pool: Vec<CudaSlice<i64>>,
     /// The search of a speculated child that is launched, and the leaves whose division is done.
     pending: Option<Pending>,
     cached: Vec<Cached>,
     /// The leaf that `divide` has cached, for the `children` that follow it.
-    divided: Option<Cached>,
-    /// The first thing that went wrong, after which nothing is done any more.
-    error: Option<String>,
+    pub(super) divided: Option<Cached>,
+}
+
+impl Drop for Part {
+    fn drop(&mut self) {
+        // Nothing is left to do about a failure.
+        let _ = self.bind();
+    }
 }
 
 /// The best split over all columns that `draw` allows.
@@ -432,40 +474,49 @@ fn best(found: &[Found], draw: &Draw) -> Option<(Split, usize)> {
     Some((best, found[best.col].left as usize))
 }
 
-impl Trainer {
-    pub fn new(start: Start, tuning: Tuning) -> Result<Self, String> {
-        let mut kept = start.kept.lock();
-        let held = match kept.take() {
-            Some(held) => held,
-            None => Held::new(connect()?).map_err(failed)?,
-        };
-        Self::on(kept.insert(held), start, tuning).map_err(failed)
-    }
-
-    fn on(held: &mut Held, start: Start, tuning: Tuning) -> Result<Self, DriverError> {
+impl Part {
+    /// The part of `start` that has these windows.
+    pub(super) fn new(
+        held: &mut Held,
+        start: &Start,
+        windows: Range<usize>,
+        tuning: Tuning,
+    ) -> Result<Part, DriverError> {
         let context = Arc::clone(&held.context);
         let stream = context.default_stream();
         let max_shared = context
             .attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK)?;
-        let Start {
+        let &Start {
             model,
-            table,
+            table: whole,
             targets,
             width,
             ..
         } = start;
-        let (n, steps) = (table.n_rows(), targets.steps);
+        let steps = targets.steps;
+        let n_windows = whole.n_rows() / steps;
+        // A part of the table is cut when its inputs have to be copied. They are not read otherwise.
+        let cut = (windows != (0..n_windows) && held.inputs.is_none())
+            .then(|| whole.part(windows.clone()));
+        if let Some(cut) = &cut {
+            held.table = Some(cut.table.clone());
+        }
+        let own_table = held.table.clone();
+        let table = own_table.as_ref().unwrap_or(whole);
+        // Where the rows of the part are among those of the whole.
+        let (first, n) = (windows.start * steps, windows.len() * steps);
+        let mine = first..first + n;
         let (params, objective) = (&model.params, &model.params.objective);
         let stages = start.hess.iter().enumerate().map(|(stage, hess)| {
             let row_weight = targets.train.weight.map(|given| -> Vec<f32> {
-                let rows = (0..n).into_par_iter();
+                let rows = mine.clone().into_par_iter();
                 rows.map(|r| targets.row_weight(given, r, stage)).collect()
             });
             let both = &targets.outputs[stage];
-            let first = model.stage_start(stage);
-            let rates = (first.1..model.n_targets).map(|t| model.exchange(first.1, t));
+            let stage_start = model.stage_start(stage);
+            let rates = (stage_start.1..model.n_targets).map(|t| model.exchange(stage_start.1, t));
             Ok(Stage {
-                hess: upload(&stream, hess)?,
+                hess: upload(&stream, &hess[mine.clone()])?,
                 row_weight: row_weight.map(|w| upload(&stream, &w)).transpose()?,
                 outputs: upload(
                     &stream,
@@ -476,7 +527,7 @@ impl Trainer {
                     &both.iter().map(|b| b.0 as u32).collect::<Vec<_>>(),
                 )?,
                 rates: upload(&stream, &rates.collect::<Vec<_>>())?,
-                start: first,
+                start: stage_start,
             })
         });
         let stages = stages.collect::<Result<_, DriverError>>()?;
@@ -516,9 +567,20 @@ impl Trainer {
 
         let kernels = held.kernels(width)?;
         // `neighbors` write the bins of the forecasts into them.
-        let (bins, raw) = held.inputs(&stream, table, params.neighbors == (0, 0))?;
+        let (all_bins, all_raw) = match &cut {
+            Some(part) => (&part.bins[..], &part.raw[..]),
+            None => (whole.bins(), whole.raw()),
+        };
+        let keep = params.neighbors == (0, 0);
+        let (bins, raw) = held.inputs(&stream, all_bins, all_raw, keep)?;
+        let y_width = model.row_outputs() / targets.nq;
+        let own_targets = first * y_width..(first + n) * y_width;
+        let own_pred = first * model.row_outputs()..(first + n) * model.row_outputs();
 
         Ok(Self {
+            first_window: windows.start,
+            n_windows,
+            table: own_table,
             kernels,
             leaf_kernels: Arc::clone(&held.leaf_kernels),
             max_shared: max_shared as usize,
@@ -529,16 +591,20 @@ impl Trainer {
             n,
             steps,
             row_outputs: model.row_outputs(),
-            y_width: model.row_outputs() / targets.nq,
+            y_width,
             dims: targets.dims,
             each: targets.nq,
             delta: objective.bound(),
             bins,
             raw,
-            y: upload(&stream, targets.train.y)?,
-            weight: (targets.weights.as_deref().map(|w| upload(&stream, w))).transpose()?,
-            preds: (models.clone().map(|_| upload(&stream, start.pred)))
-                .collect::<Result<_, DriverError>>()?,
+            y: upload(&stream, &targets.train.y[own_targets.clone()])?,
+            weight: (targets.weights.as_deref())
+                .map(|w| upload(&stream, &w[own_targets]))
+                .transpose()?,
+            preds: (models
+                .clone()
+                .map(|_| upload(&stream, &start.pred[own_pred.clone()])))
+            .collect::<Result<_, DriverError>>()?,
             forecasts: forecasts.map(|f| upload(&stream, &f)).transpose()?,
             quantiles: match quantiles.is_empty() {
                 true => None,
@@ -552,7 +618,6 @@ impl Trainer {
                 Objective::Quantile(_) => 3,
                 Objective::Classes { .. } => 4,
             },
-            total: start.total,
             classes: Classes {
                 weights: address(&class_weights, &stream),
                 kind,
@@ -581,7 +646,7 @@ impl Trainer {
             moved: unsafe { room(&stream, n) }?,
             spec_rows: unsafe { room(&stream, n) }?,
             counts: unsafe { room(&stream, n.div_ceil(CHUNK)) }?,
-            first_rows: (models.map(|_| Ok((Arc::default(), unsafe { room(&stream, n) }?))))
+            first_rows: (models.map(|_| unsafe { room(&stream, n) }))
                 .collect::<Result<_, DriverError>>()?,
             n_rows: 0,
             stages,
@@ -621,92 +686,59 @@ impl Trainer {
             pending: None,
             cached: vec![],
             divided: None,
-            error: None,
             stream,
         })
     }
 
-    /// Why the GPU stopped working, if it did.
-    pub fn error(&self) -> Option<String> {
-        self.error.clone()
+    /// Makes the context of this part's GPU the one of the thread, which freeing its buffers needs.
+    pub(super) fn bind(&self) -> Result<(), DriverError> {
+        self.stream.context().bind_to_thread()
     }
 
-    /// Does `work`, unless something went wrong before. None if anything did.
-    fn attempt<T>(&mut self, work: impl FnOnce(&mut Self) -> Result<T, String>) -> Option<T> {
-        if self.error.is_some() {
-            return None;
-        }
-        work(self).map_err(|e| self.error = Some(e)).ok()
-    }
-
-    /// The nodes of the tree that `tree` grows from `rows` with these random choices, what its leaves hold
-    /// and the weights of their rows. It corrects the forecasts of model `of`: 0 is the one that is wanted,
-    /// and the others are those without a fold.
-    pub fn fit_tree<const W: usize>(
-        &mut self,
-        model: &Model,
-        tree: &Grower<W>,
-        draw: &sampling::Draw<W>,
-        of: usize,
-        rows: Arc<Vec<u32>>,
-    ) -> Option<(Vec<Node>, Vec<LeafFit>, Vec<f64>)> {
-        self.attempt(|t| t.begin_tree(tree, draw, of, rows))?;
-        let n_rows = self.n_rows;
-        let mut place = OnGpu {
-            trainer: self,
-            n_rows,
-        };
-        let (nodes, leaves) = tree.grow_in(&mut place);
-        self.end_speculation();
-        let targets = self.targets(draw.stage, of);
-        let fitted = self.attempt(|t| match n_rows {
-            0 => Ok((vec![(vec![0.0; t.dims], None)], vec![0.0])),
-            _ => t.fit_leaves(model, tree.table, draw.stage, &targets, &nodes, &leaves),
-        });
-        let (fits, weights) = fitted?;
-        Some((nodes, fits, weights))
-    }
-
-    /// Computes the gradients.
-    fn begin_tree<const W: usize>(
+    /// Computes the gradients of a tree of model `of`, and starts to measure them over its `n_rows` rows of the
+    /// part. `rows` are those rows, unless they are the ones of the model's last tree. There is nothing to
+    /// measure without rows.
+    pub(super) fn gradients<const W: usize>(
         &mut self,
         tree: &Grower<W>,
         draw: &sampling::Draw<W>,
         of: usize,
-        rows: Arc<Vec<u32>>,
-    ) -> Result<(), String> {
+        rows: Option<&[u32]>,
+        n_rows: usize,
+    ) -> Result<Option<CudaSlice<f64>>, DriverError> {
         assert_eq!(W, self.width);
+        // The old bag may be freed before anything else is done here.
+        self.bind()?;
         let stream = &self.stream;
-        let wrong = failed;
         self.bag = match draw.bag.is_empty() {
             true => None,
-            false => Some(upload(stream, &draw.bag).map_err(wrong)?),
-        };
-        self.n_rows = rows.len();
-        let n_rows = self.n_rows;
-        if n_rows == 0 {
-            self.spread = 0.0;
-            return Ok(());
-        }
-        let (first_rows, device_first_rows) = &mut self.first_rows[of];
-        if !Arc::ptr_eq(first_rows, &rows) {
-            if **first_rows != *rows {
-                let mut to = device_first_rows.slice_mut(..n_rows);
-                let copy = || stream.memcpy_htod(&**rows, &mut to);
-                clock::span(stream, Cpu::Send, Some("copy there"), copy).map_err(wrong)?;
+            false => {
+                let own = &draw.bag[self.first_window..][..self.n / self.steps];
+                Some(upload(stream, own)?)
             }
-            *first_rows = rows;
+        };
+        self.n_rows = n_rows;
+        // A part that is the whole table has no rows only if the tree has none, and then nothing follows.
+        if n_rows == 0 && self.table.is_none() {
+            return Ok(None);
         }
-        let from = device_first_rows.slice(..n_rows);
-        let mut to = self.rows.slice_mut(..n_rows);
-        let copy = || stream.memcpy_dtod(&from, &mut to);
-        clock::span(stream, Cpu::Start, Some("copy within"), copy).map_err(wrong)?;
+        if n_rows > 0 {
+            let device_first_rows = &mut self.first_rows[of];
+            if let Some(rows) = rows {
+                let mut to = device_first_rows.slice_mut(..n_rows);
+                let copy = || stream.memcpy_htod(rows, &mut to);
+                clock::span(stream, Cpu::Send, Some("copy there"), copy)?;
+            }
+            let from = device_first_rows.slice(..n_rows);
+            let mut to = self.rows.slice_mut(..n_rows);
+            let copy = || stream.memcpy_dtod(&from, &mut to);
+            clock::span(stream, Cpu::Start, Some("copy within"), copy)?;
+        }
         // The forecasts that `neighbors` read have other bins in every round.
         let known = |c: &Columns| c.cols == tree.cols && c.bins == tree.n_bins;
         if !self.columns.as_ref().is_some_and(known) {
-            let slots: Vec<Slot> = (tree.cols.iter())
-                .map(|&c| Slot::new(tree.table, c))
-                .collect();
+            let table = self.table.as_ref().unwrap_or(tree.table);
+            let slots: Vec<Slot> = (tree.cols.iter()).map(|&c| Slot::new(table, c)).collect();
             let n_bins: Vec<u32> = tree.n_bins.iter().map(|&n| n as u32).collect();
             let signs: Vec<i32> = tree.signs.iter().map(|&s| s.into()).collect();
             let windowed = tree.cols.partition_point(|c| c.per_window());
@@ -715,12 +747,11 @@ impl Trainer {
                 cols: tree.cols.to_vec(),
                 bins: tree.n_bins.to_vec(),
                 windowed,
-                slots: upload(stream, &slots).map_err(wrong)?,
-                n_bins: upload(stream, &n_bins).map_err(wrong)?,
-                signs: upload(stream, &signs).map_err(wrong)?,
+                slots: upload(stream, &slots)?,
+                n_bins: upload(stream, &n_bins)?,
+                signs: upload(stream, &signs)?,
             });
         }
-        let windowed = self.columns.as_ref().map_or(0, |c| c.windowed);
         let targets = self.targets(draw.stage, of);
         let n = self.n as u32;
         if let Some(terms) = &mut self.terms {
@@ -733,10 +764,9 @@ impl Trainer {
                 classes,
                 &n,
                 terms
-            )
-            .map_err(wrong)?;
+            )?;
         }
-        let projection = upload(stream, draw.projection.as_flattened()).map_err(wrong)?;
+        let projection = upload(stream, draw.projection.as_flattened())?;
         launch!(
             stream,
             self.kernels.gradients,
@@ -746,12 +776,14 @@ impl Trainer {
             &projection,
             &n,
             &mut self.grad
-        )
-        .map_err(wrong)?;
+        )?;
 
+        if n_rows == 0 {
+            return Ok(None);
+        }
         let (chunks, chunk) = (n_rows.div_ceil(CHUNK), CHUNK as u32);
         // SAFETY: the kernel writes all of it.
-        let mut out = unsafe { room::<f64>(stream, chunks * (W + 3)) }.map_err(wrong)?;
+        let mut out = unsafe { room::<f64>(stream, chunks * (W + 3)) }?;
         launch!(
             stream,
             self.kernels.measure,
@@ -762,42 +794,30 @@ impl Trainer {
             &(n_rows as u32),
             &chunk,
             &mut out
-        )
-        .map_err(wrong)?;
-        let parts = download(stream, &out).map_err(wrong)?;
-        let mut all = [0.0; 19];
-        for part in parts.chunks_exact(W + 3) {
-            for (k, (all, &part)) in all.iter_mut().zip(part).enumerate() {
-                *all = if k <= W {
-                    f64::max(*all, part)
-                } else {
-                    *all + part
-                };
-            }
-        }
-        if !all.iter().all(|v| v.is_finite()) {
-            return Err("gradients and weights must be finite to train on a GPU".into());
-        }
-        self.spread = (all[W + 2] / all[W + 1].max(f64::MIN_POSITIVE)).sqrt();
-        // Weights of at most one that add up to the number of rows are all one, so the count is the weight.
-        self.unit_weight = (all[W] == 1.0 && all[W + 1] == n_rows as f64) as u32;
+        )?;
+        Ok(Some(out))
+    }
 
-        // The sums over a block have 32 bits.
-        let limit = ((1 << 31) / CHUNK - 1) as f64;
-        let mut scales = [1.0; 18];
-        for (k, scales) in scales[..W + 2].iter_mut().enumerate() {
-            *scales = scale(if k <= W { all[k] } else { 1.0 }, limit);
-        }
+    /// Turns the gradients into the integers that histograms add up, with what all parts measured, and gets
+    /// ready to search splits.
+    pub(super) fn quantize<const W: usize>(
+        &mut self,
+        tree: &Grower<W>,
+        scales: [f64; 18],
+        unit_weight: u32,
+    ) -> Result<(), DriverError> {
+        self.bind()?;
+        self.unit_weight = unit_weight;
+        let windowed = self.columns.as_ref().map_or(0, |c| c.windowed);
         launch!(
-            stream,
+            self.stream,
             self.kernels.quantize,
             blocks(self.n),
             &self.grad,
-            &n,
+            &(self.n as u32),
             &scales,
             &mut self.values
-        )
-        .map_err(wrong)?;
+        )?;
         let mut average = [0.0; 16];
         average[..W].copy_from_slice(&tree.average);
         self.search = Search {
@@ -816,7 +836,7 @@ impl Trainer {
     }
 
     /// What a tree of this stage is fitted to, given the forecasts of model `of`.
-    fn targets(&self, stage: usize, of: usize) -> Targets {
+    pub(super) fn targets(&self, stage: usize, of: usize) -> Targets {
         let stream = &self.stream;
         Targets {
             y: address(&self.y, stream),
@@ -836,20 +856,64 @@ impl Trainer {
         }
     }
 
+    /// How many numbers a histogram of the tree has.
+    pub(super) fn histogram_len(&self) -> usize {
+        let columns = self.columns.as_ref().expect("a tree has begun");
+        let others = columns.cols.len() - columns.windowed;
+        (columns.windowed * self.window_bins + others * self.step_bins) * (self.width + 2)
+    }
+
+    /// A buffer for at least `len` numbers of a histogram, from the pool if the one on top is large enough.
+    ///
+    /// # Safety
+    ///
+    /// They have to be written before anything reads them.
+    pub(super) unsafe fn buffer(&mut self, len: usize) -> Result<CudaSlice<i64>, DriverError> {
+        // A buffer of the pool that is too small is freed before anything else is done here.
+        self.bind()?;
+        match self.pool.pop().filter(|b| b.len() >= len) {
+            Some(buffer) => Ok(buffer),
+            // SAFETY: the caller writes them.
+            None => unsafe { room(&self.stream, len) },
+        }
+    }
+
+    /// Starts to add the first `len` numbers of `from` to those of `to`.
+    pub(super) fn add_sums(
+        &self,
+        from: &CudaSlice<i64>,
+        len: usize,
+        to: &mut CudaSlice<i64>,
+    ) -> Result<(), DriverError> {
+        launch!(
+            self.stream,
+            self.kernels.add_sums,
+            blocks(len),
+            from,
+            &(len as u32),
+            to
+        )
+    }
+
     /// The histogram of these rows, which start at `from` on the GPU. Columns that are constant within a window
     /// come first.
-    fn histogram(&mut self, rows: Range<usize>, from: u64) -> Result<CudaSlice<i64>, DriverError> {
+    pub(super) fn histogram(
+        &mut self,
+        rows: Range<usize>,
+        from: u64,
+    ) -> Result<CudaSlice<i64>, DriverError> {
+        let len = self.histogram_len();
+        // SAFETY: set to zero on the next line.
+        let mut sums = unsafe { self.buffer(len) }?;
         let columns = self.columns.as_ref().expect("a tree has begun");
         let (values, windowed) = (self.width + 2, columns.windowed);
         let others = columns.cols.len() - windowed;
-        let len = (windowed * self.window_bins + others * self.step_bins) * values;
-        let mut sums = match self.pool.pop().filter(|b| b.len() >= len) {
-            Some(buffer) => buffer,
-            // SAFETY: set to zero on the next line.
-            None => unsafe { room(&self.stream, len) }?,
-        };
         let zero = || self.stream.memset_zeros(&mut sums.slice_mut(..len));
         clock::span(&self.stream, Cpu::Start, Some("set to zero"), zero)?;
+        // One of several parts may have none of a leaf, and CUDA refuses to start no blocks.
+        if rows.is_empty() {
+            return Ok(sums);
+        }
 
         let own = Entries {
             rows: from,
@@ -1009,7 +1073,7 @@ impl Trainer {
 
     /// Finds the best splits of a leaf and, given the histogram of its parent, of its sibling, which
     /// that histogram becomes.
-    fn search(
+    pub(super) fn search(
         &mut self,
         own: &CudaSlice<i64>,
         parent: Option<&CudaSlice<i64>>,
@@ -1074,7 +1138,7 @@ impl Trainer {
     }
 
     /// Waits for the pending search, if any, and caches its results.
-    fn settle(&mut self) -> Result<(), DriverError> {
+    pub(super) fn settle(&mut self) -> Result<(), DriverError> {
         let Some(pending) = self.pending.take() else {
             return Ok(());
         };
@@ -1090,7 +1154,7 @@ impl Trainer {
     /// Moves the rows of the leaf `rows` as if it were split, and searches its smaller child, so that its
     /// `divide` and `children` need no kernels or downloads. `splitting` is the leaf that is split now, and
     /// `parent` the histogram of `rows`.
-    fn speculate(
+    pub(super) fn speculate(
         &mut self,
         question: Question,
         splitting: Range<usize>,
@@ -1172,7 +1236,9 @@ impl Trainer {
     }
 
     /// Frees the histograms of speculation that was not used. Used at the end of a tree.
-    fn end_speculation(&mut self) {
+    pub(super) fn end_speculation(&mut self) {
+        // The splits of a search that nobody waited for are freed here. A failure shows at the next kernel.
+        let _ = self.bind();
         let mut owns: Vec<CudaSlice<i64>> =
             self.divided.take().map(|c| c.own).into_iter().collect();
         owns.extend(self.cached.drain(..).map(|c| c.own));
@@ -1181,7 +1247,7 @@ impl Trainer {
     }
 
     /// Starts to move the rows of a leaf to the sides that they go to. `left` of them go left.
-    fn divide(
+    pub(super) fn divide(
         &mut self,
         question: Question,
         rows: Range<usize>,
@@ -1204,26 +1270,44 @@ impl Trainer {
             self.divided = Some(entry);
             return Ok(());
         }
+        self.count_left(&question, rows.clone())?;
+        self.move_rows(&question, rows, left)
+    }
+
+    /// Starts to count the rows of a leaf that go left, one number for each block.
+    fn count_left(&mut self, question: &Question, rows: Range<usize>) -> Result<(), DriverError> {
         let (n, chunk) = (rows.len() as u32, CHUNK as u32);
         let blocks = (rows.len().div_ceil(CHUNK), 1);
-        let from: CudaView<u32> = self.rows.slice(rows.clone());
+        let from: CudaView<u32> = self.rows.slice(rows);
         launch!(
             self.stream,
             self.kernels.count_left,
             blocks,
             &*self.bins,
-            &question,
+            question,
             &from,
             &n,
             &chunk,
             &mut self.counts
-        )?;
+        )
+    }
+
+    /// Starts to move the rows of a leaf, which `count_left` has counted.
+    fn move_rows(
+        &mut self,
+        question: &Question,
+        rows: Range<usize>,
+        left: usize,
+    ) -> Result<(), DriverError> {
+        let (n, chunk) = (rows.len() as u32, CHUNK as u32);
+        let blocks = (rows.len().div_ceil(CHUNK), 1);
+        let from: CudaView<u32> = self.rows.slice(rows.clone());
         launch!(
             self.stream,
             self.kernels.move_rows,
             blocks,
             &*self.bins,
-            &question,
+            question,
             &from,
             &n,
             &chunk,
@@ -1237,6 +1321,45 @@ impl Trainer {
         clock::span(&self.stream, Cpu::Start, Some("copy within"), copy)
     }
 
+    /// The question of a node for one of several parts, whose slots are those of its own table.
+    fn own_question(&self, node: &Node) -> Question {
+        let table = self.table.as_ref();
+        let table = table.expect("one of several parts has its own table");
+        question(table, self.steps, node)
+    }
+
+    /// Starts to count the rows that the part has of a leaf and that `node` sends left.
+    pub(super) fn count(&mut self, node: &Node, rows: Range<usize>) -> Result<(), DriverError> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        self.count_left(&self.own_question(node), rows)
+    }
+
+    /// Waits for `count` of these rows, and adds up what its blocks found.
+    pub(super) fn counted(&self, rows: Range<usize>) -> Result<usize, DriverError> {
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let counts = download(&self.stream, &self.counts)?;
+        // The blocks behind those of these rows have numbers of other leaves.
+        let own = &counts[..rows.len().div_ceil(CHUNK)];
+        Ok(own.iter().map(|&c| c as usize).sum())
+    }
+
+    /// Starts to move the rows that the part has of a leaf, of which `count` found `left` to go left.
+    pub(super) fn divide_at(
+        &mut self,
+        node: &Node,
+        rows: Range<usize>,
+        left: usize,
+    ) -> Result<(), DriverError> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        self.move_rows(&self.own_question(node), rows, left)
+    }
+
     /// The addresses of histograms, on the GPU.
     fn addresses<'h>(
         &self,
@@ -1247,7 +1370,11 @@ impl Trainer {
         upload(&self.stream, &addresses)
     }
 
-    fn ask(&mut self, leaves: &[&Hist], draw: &Draw) -> Result<Option<Split>, DriverError> {
+    pub(super) fn ask(
+        &mut self,
+        leaves: &[&Hist],
+        draw: &Draw,
+    ) -> Result<Option<Split>, DriverError> {
         if leaves.is_empty() {
             return Ok(None);
         }
@@ -1280,7 +1407,7 @@ impl Trainer {
     }
 
     /// What `split` does to each of these leaves.
-    fn answers<const W: usize>(
+    pub(super) fn answers<const W: usize>(
         &mut self,
         tree: &Grower<W>,
         leaves: &[&mut Hist],
@@ -1307,18 +1434,15 @@ impl Trainer {
         download(&self.stream, &found)
     }
 
-    /// Adds a tree of this stage to the forecasts of model `of`.
-    pub fn add_tree(&mut self, table: &Table, tree: &Tree, stage: usize, of: usize) {
-        self.attempt(|t| t.add(table, tree, stage, of).map_err(failed));
-    }
-
-    fn add(
+    /// Starts to add a tree of this stage to the forecasts of model `of`.
+    pub(super) fn add(
         &mut self,
         table: &Table,
         tree: &Tree,
         stage: usize,
         of: usize,
     ) -> Result<(), DriverError> {
+        let table = self.table.as_ref().unwrap_or(table);
         let stream = &self.stream;
         let node = |node: &Node| DeviceNode {
             question: question(table, self.steps, node),
@@ -1364,13 +1488,8 @@ impl Trainer {
         )
     }
 
-    /// Weighted mean loss over observed targets, NaN if something went wrong.
-    pub fn loss(&mut self) -> f64 {
-        let sum = self.attempt(|t| t.losses().map_err(failed));
-        sum.map_or(f64::NAN, |sum| sum / self.total)
-    }
-
-    fn losses(&mut self) -> Result<f64, DriverError> {
+    /// Starts to add up the weighted losses over observed targets, one sum for each block of rows.
+    pub(super) fn losses(&mut self) -> Result<CudaSlice<f64>, DriverError> {
         let chunks = self.n.div_ceil(CHUNK);
         let targets = Targets {
             bag: 0,
@@ -1389,12 +1508,7 @@ impl Trainer {
             &(CHUNK as u32),
             &mut out
         )?;
-        Ok(download(&self.stream, &out)?.into_iter().sum())
-    }
-
-    /// The forecasts of these rows by models that never saw their targets; None if something went wrong.
-    pub fn sample_forecasts(&mut self, rows: &[usize]) -> Option<Vec<f32>> {
-        self.attempt(|t| t.read_forecasts(rows).map_err(failed))
+        Ok(out)
     }
 
     /// Models that never saw the targets of a row, by its fold. The addresses must outlive the kernel.
@@ -1406,16 +1520,19 @@ impl Trainer {
         let folds = Folds {
             preds: address(&preds, &self.stream),
             n_folds: FOLDS as u32,
-            n_windows: (self.n / self.steps) as u32,
+            n_windows: self.n_windows as u32,
             steps: self.steps as u32,
             width: self.row_outputs as u32,
+            first_window: self.first_window as u32,
+            unused: 0,
         };
         Ok((folds, preds))
     }
 
-    fn read_forecasts(&mut self, rows: &[usize]) -> Result<Vec<f32>, DriverError> {
+    /// Starts to read the forecasts of these rows of the part. The addresses of the models are freed in the
+    /// order of the stream, after the kernel.
+    pub(super) fn read_forecasts(&mut self, rows: &[u32]) -> Result<CudaSlice<f32>, DriverError> {
         let (folds, _preds) = self.folds()?;
-        let rows: Vec<u32> = rows.iter().map(|&r| r as u32).collect();
         // SAFETY: the kernel writes all of it.
         let mut out = unsafe { room::<f32>(&self.stream, rows.len() * self.row_outputs) }?;
         launch!(
@@ -1423,19 +1540,15 @@ impl Trainer {
             self.kernels.read_forecasts,
             blocks(rows.len()),
             &folds,
-            &upload(&self.stream, &rows)?,
+            &upload(&self.stream, rows)?,
             &(rows.len() as u32),
             &mut out
         )?;
-        download(&self.stream, &out)
+        Ok(out)
     }
 
-    /// Makes the forecasts of those models the ones that `Column::Forecast` reads, with these bins.
-    pub fn set_forecasts(&mut self, binners: &[Binner]) {
-        self.attempt(|t| t.bin_forecasts(binners).map_err(failed));
-    }
-
-    fn bin_forecasts(&mut self, binners: &[Binner]) -> Result<(), DriverError> {
+    /// Starts to write the bins of the forecasts of those models to where `Column::Forecast` reads.
+    pub(super) fn bin_forecasts(&mut self, binners: &[Binner]) -> Result<(), DriverError> {
         let (folds, _preds) = self.folds()?;
         let slots = self.forecasts.as_ref().expect("neighbours are in use");
         let mut edges = vec![0.0; binners.len() * EDGES];
@@ -1457,7 +1570,7 @@ impl Trainer {
     }
 }
 
-fn question(table: &Table, steps: usize, node: &Node) -> Question {
+pub(super) fn question(table: &Table, steps: usize, node: &Node) -> Question {
     Question {
         slot: Slot::new(table, node.col),
         threshold: node.threshold.into(),
@@ -1465,130 +1578,4 @@ fn question(table: &Table, steps: usize, node: &Node) -> Question {
         steps: steps as u32,
         unused: 0,
     }
-}
-
-/// The rows of one tree.
-struct OnGpu<'a> {
-    trainer: &'a mut Trainer,
-    n_rows: usize,
-}
-
-impl<const W: usize> Place<W> for OnGpu<'_> {
-    type Hist = Hist;
-
-    fn n_rows(&self) -> usize {
-        self.n_rows
-    }
-
-    fn spread(&mut self) -> f64 {
-        self.trainer.spread
-    }
-
-    fn root(&mut self, _: &Grower<W>, draw: Option<Draw>) -> (Hist, Option<Split>) {
-        let rows = 0..self.n_rows;
-        let done = self.trainer.attempt(|t| {
-            let from = address(&t.rows.slice(rows.clone()), &t.stream);
-            let sums = t.histogram(rows, from).map_err(failed)?;
-            let found = match draw {
-                Some(_) => t.search(&sums, None, &[draw, None]).map_err(failed)?[0],
-                None => None,
-            };
-            Ok((sums, found))
-        });
-        let (sums, found) = done.map_or((None, None), |(sums, found)| (Some(sums), found));
-        hist(sums, found)
-    }
-
-    fn divide(&mut self, tree: &Grower<W>, rows: Range<usize>, node: &Node, of: &Hist) -> usize {
-        let start = rows.start;
-        let trainer = &mut *self.trainer;
-        let question = question(tree.table, trainer.steps, node);
-        trainer.attempt(|t| t.divide(question, rows, of.left).map_err(failed));
-        start + of.left
-    }
-
-    fn children(
-        &mut self,
-        _: &Grower<W>,
-        rows: Range<usize>,
-        parent: Hist,
-        draws: [Option<Draw>; 2],
-    ) -> [(Hist, Option<Split>); 2] {
-        let trainer = &mut *self.trainer;
-        // Its division was speculated, so both children are there already. A side without a draw is not
-        // wanted, and gets no split.
-        if let Some(cached) = trainer.divided.take() {
-            let [own_split, sibling_split] = cached.sides;
-            let own_split = own_split.filter(|_| draws[0].is_some());
-            let sibling_split = sibling_split.filter(|_| draws[1].is_some());
-            return [
-                hist(Some(cached.own), own_split),
-                hist(parent.sums, sibling_split),
-            ];
-        }
-        let done = trainer.attempt(|t| {
-            let from = address(&t.rows.slice(rows.clone()), &t.stream);
-            let own = t.histogram(rows, from).map_err(failed)?;
-            let found = t
-                .search(&own, parent.sums.as_ref(), &draws)
-                .map_err(failed)?;
-            // The download above has waited for the search that was speculated before this division.
-            t.settle().map_err(failed)?;
-            Ok((own, found))
-        });
-        match done {
-            Some((own, [a, b])) => [hist(Some(own), a), hist(parent.sums, b)],
-            None => [hist(None, None), hist(None, None)],
-        }
-    }
-
-    fn speculate(
-        &mut self,
-        tree: &Grower<W>,
-        splitting: Range<usize>,
-        rows: Range<usize>,
-        node: &Node,
-        hist: &mut Hist,
-        child_depth_ok: bool,
-    ) {
-        let trainer = &mut *self.trainer;
-        let question = question(tree.table, trainer.steps, node);
-        let min_rows = 2 * tree.params.min_samples_leaf.max(1);
-        trainer.attempt(|t| {
-            t.speculate(question, splitting, rows, hist, child_depth_ok, min_rows)
-                .map_err(failed)
-        });
-    }
-
-    fn question(&mut self, _: &Grower<W>, leaves: &[&Hist], draw: &Draw) -> Option<Split> {
-        let trainer = &mut *self.trainer;
-        trainer.attempt(|t| t.ask(leaves, draw).map_err(failed))?
-    }
-
-    fn gains(
-        &mut self,
-        tree: &Grower<W>,
-        leaves: &mut [&mut Hist],
-        split: Split,
-    ) -> Vec<Option<f64>> {
-        let trainer = &mut *self.trainer;
-        let found = trainer.attempt(|t| t.answers(tree, leaves, split).map_err(failed));
-        let Some(found) = found else {
-            return vec![None; leaves.len()];
-        };
-        let gain = |(leaf, found): (&mut &mut Hist, Found)| {
-            leaf.left = found.left as usize;
-            (found.is_split != 0).then_some(found.gain)
-        };
-        leaves.iter_mut().zip(found).map(gain).collect()
-    }
-
-    fn recycle(&mut self, hist: Hist) {
-        self.trainer.pool.extend(hist.sums);
-    }
-}
-
-fn hist(sums: Option<CudaSlice<i64>>, found: Option<(Split, usize)>) -> (Hist, Option<Split>) {
-    let left = found.map_or(0, |(_, left)| left);
-    (Hist { sums, left }, found.map(|(split, _)| split))
 }

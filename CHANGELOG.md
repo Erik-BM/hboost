@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+New: one model can train on several NVIDIA GPUs. `device="cuda:0,1"` or `"cuda:all"` splits the windows between them, so that training on many windows can be faster, and data that is too large for one GPU can fit. `"cuda:1"` chooses another GPU than the first. `"cuda"` is still the first one alone, and forecasts of `"cpu"` and `"cuda"` and saved models are unchanged. Forecasts from several GPUs can differ slightly from those from one. [The documentation](https://hboost.readthedocs.io/en/latest/gpu/#several-gpus) says more.
+
 ## 0.6.0
 
 `sketch_dim` is now `"auto"` by default: trees of up to 8 outputs search their splits exactly, with up to 8 dimensions instead of 4, and larger trees use 4 as before. The outputs of a tree are the quantiles or classes of every target, and with `strategy="trajectory"` of every step. So forecasts change where that is 5 to 8, such as with 5 quantiles and one step, or 5 to 8 classes, and training these takes longer. Pass `sketch_dim=4` for the old forecasts. Others are the same as before, and saved models keep their number.

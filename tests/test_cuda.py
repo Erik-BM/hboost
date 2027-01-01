@@ -1,5 +1,6 @@
 """Training with hboost-cuda. CI has no GPU, so run these by hand before a release."""
 
+import ctypes
 import os
 import pickle
 import subprocess
@@ -23,6 +24,21 @@ MODELS = {
     "quantiles": {"objective": "quantile", "quantiles": [0.1, 0.5, 0.9]},
     "line_trim": {"line_trim": 0.02},
 }
+
+
+def gpu_count():
+    """How many GPUs the CUDA driver shows this process, and 0 without a driver."""
+    try:
+        driver = ctypes.CDLL("nvcuda.dll" if sys.platform == "win32" else "libcuda.so.1")
+    except OSError:
+        return 0
+    count = ctypes.c_int(0)
+    if driver.cuInit(0) or driver.cuDeviceGetCount(ctypes.byref(count)):
+        return 0
+    return count.value
+
+
+two_gpus = pytest.mark.skipif(gpu_count() < 2, reason="needs two NVIDIA GPUs")
 
 
 @pytest.fixture(scope="module")
@@ -94,6 +110,37 @@ def test_a_callback_that_raises_ends_training(windows):
 
     with pytest.raises(KeyError, match="enough"):
         HBoost(device="cuda").fit(windows.X, windows.y, X_future=windows.X_future, callback=stop)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("device", ["cuda:63", "cuda:0,63"])
+def test_a_gpu_that_does_not_exist_is_refused_and_leaves_the_model_as_it_was(windows, device):
+    model = fit(windows)
+    X, known = windows.X[-500:], windows.X_future[-500:]
+    want = model.predict(X, X_future=known)
+    count = gpu_count()
+    there = f"found {count} NVIDIA GPU{'' if count == 1 else 's'}, so there is no cuda:63"
+    with pytest.raises(RuntimeError, match=there):
+        model.set_params(device=device).fit(windows.X, windows.y + 9, X_future=windows.X_future)
+    np.testing.assert_array_equal(model.predict(X, X_future=known), want)
+
+
+@pytest.mark.gpu
+@two_gpus
+def test_forecasts_from_two_gpus_are_close_to_those_of_the_cpu(windows):
+    cpu, gpu = (fit(windows, device=device) for device in ("cpu", "cuda:0,1"))
+    assert gpu.evals_result_["train"] == pytest.approx(cpu.evals_result_["train"], rel=5e-3)
+    X, known = windows.X[-500:], windows.X_future[-500:]
+    apart = np.abs(gpu.predict(X, X_future=known) - cpu.predict(X, X_future=known))
+    assert apart.mean() < 0.02 * windows.y.std()
+
+
+@pytest.mark.gpu
+@two_gpus
+def test_two_fits_on_two_gpus_give_the_same_forecasts(windows):
+    X, known = windows.X[-500:], windows.X_future[-500:]
+    first, second = (fit(windows, device="cuda:0,1", subsample=0.7).predict(X, X_future=known) for _ in range(2))
+    np.testing.assert_array_equal(first, second)
 
 
 def test_a_fit_without_a_gpu_leaves_the_model_as_it_was():

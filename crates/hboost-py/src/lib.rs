@@ -1,7 +1,5 @@
 //! Thin PyO3 layer; validation of shapes and parameters lives in the core or in Python.
 
-#[cfg(not(feature = "cuda"))]
-use hboost_core::fit_prepared as core_fit;
 #[cfg(feature = "cuda")]
 use hboost_core::{fit_prepared_on_gpu as core_fit, Failure};
 use hboost_core::{FitData, Model, Params, Prepared, Progress, Windows};
@@ -18,6 +16,19 @@ fn invalid(e: impl std::fmt::Display) -> PyErr {
 
 #[cfg(not(feature = "cuda"))]
 use invalid as failed;
+
+// `_model.py` only passes GPUs to hboost-cuda, so this build ignores them.
+#[cfg(not(feature = "cuda"))]
+fn core_fit(
+    params: &Params,
+    prepared: &Prepared,
+    train: &FitData,
+    eval: Option<&FitData>,
+    on_round: &mut dyn FnMut(Progress) -> bool,
+    _gpus: Option<&[u32]>,
+) -> Result<Model, hboost_core::Error> {
+    hboost_core::fit_prepared(params, prepared, train, eval, on_round)
+}
 
 #[cfg(feature = "cuda")]
 fn failed(e: Failure) -> PyErr {
@@ -174,12 +185,14 @@ fn prepare(
 /// Train; `on_round(round, train_loss, eval_loss)` runs after each round. It may return `False` to
 /// stop and keep the model so far, or raise to give it up.
 #[pyfunction]
+#[pyo3(signature = (params, prepared, n_jobs, on_round, gpus=None))]
 fn fit(
     py: Python<'_>,
     params: &str,
     prepared: &Bound<'_, PyPrepared>,
     n_jobs: usize,
     on_round: Py<PyAny>,
+    gpus: Option<Vec<u32>>,
 ) -> PyResult<PyModel> {
     let params = parse(params)?;
     let prepared = prepared.get();
@@ -206,6 +219,7 @@ fn fit(
                         another && !stop.load(Ordering::Relaxed)
                     })
                 },
+                gpus.as_deref(),
             )
         })
     })?;

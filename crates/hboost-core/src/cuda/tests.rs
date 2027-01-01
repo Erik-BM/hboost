@@ -8,6 +8,7 @@ use crate::grower::Node;
 use crate::params::ClassLoss;
 use crate::rng::Rng;
 use crate::{Failure, FitData, GrowPolicy, Model, Objective, Params, Prepared, Strategy};
+use cudarc::driver::CudaContext;
 use std::time::Instant;
 
 /// Windows of an hourly series with something to learn: a target, another input and a known series.
@@ -332,8 +333,12 @@ fn of_classes() -> Vec<Case> {
 
 /// Trains on both devices, and returns whether the models part.
 fn compare(name: &str, series: &Series, params: &Params) -> bool {
+    compare_with(name, series, params, Tuning::default())
+}
+
+fn compare_with(name: &str, series: &Series, params: &Params, tuning: Tuning) -> bool {
     let (cpu_model, cpu) = series.train(params, None).unwrap();
-    let (gpu_model, gpu) = series.train(params, Some(Tuning::default())).unwrap();
+    let (gpu_model, gpu) = series.train(params, Some(tuning)).unwrap();
     let predict = |m: &Model| m.predict(&series.x, Some(&series.future)).unwrap();
     let (a, b) = (predict(&cpu_model), predict(&gpu_model));
     let apart = a.iter().zip(&b).map(|(a, b)| f64::from((a - b).abs()));
@@ -354,7 +359,11 @@ fn compare(name: &str, series: &Series, params: &Params) -> bool {
 }
 
 fn compare_all(series: &Series, cases: &[Case]) {
-    let part = |(name, params): &&Case| compare(name, series, params);
+    compare_all_with(series, cases, Tuning::default());
+}
+
+fn compare_all_with(series: &Series, cases: &[Case], tuning: Tuning) {
+    let part = |(name, params): &&Case| compare_with(name, series, params, tuning);
     let parted = cases.iter().filter(part).count();
     println!("{parted} of {} models part", cases.len());
     assert!(parted <= 1 + cases.len() / 6, "{parted} models part");
@@ -525,15 +534,20 @@ fn parting(a: &Model, b: &Model) -> Option<(usize, [f64; 2])> {
 
 /// The same model every time, also with little memory, where quantiles are found in several batches.
 fn repeat(series: &Series, cases: &[Case]) {
+    repeat_with(series, cases, Tuning::default());
+}
+
+fn repeat_with(series: &Series, cases: &[Case], tuning: Tuning) {
     let small = Tuning {
         shared: 4 << 10,
         searchers: 64,
         tallies: 20 << 10,
+        ..tuning
     };
     for (name, params) in cases {
         let run = |tuning| series.train(params, Some(tuning)).unwrap().0.to_json();
-        let model = run(Tuning::default());
-        assert!(model == run(Tuning::default()), "{name}");
+        let model = run(tuning);
+        assert!(model == run(tuning), "{name}");
         assert!(model == run(small), "{name} with little memory");
     }
 }
@@ -567,6 +581,178 @@ fn two_trainings_at_once_do_not_mix() {
         threads.map(|t| t.join().unwrap()).into()
     });
     assert!(alone == together);
+}
+
+/// Several parts on one GPU, and one part on each of two GPUs where there are two.
+fn splits() -> Vec<Tuning> {
+    let mut splits = vec![Tuning {
+        parts: 3,
+        ..Tuning::default()
+    }];
+    if CudaContext::device_count().unwrap() >= 2 {
+        splits.push(Tuning {
+            gpus: Gpus::These(3),
+            ..Tuning::default()
+        });
+    } else {
+        println!("skipped two GPUs: there is only one");
+    }
+    splits
+}
+
+#[test]
+fn several_parts_do_the_same_as_the_cpu() {
+    for tuning in splits() {
+        println!("{tuning:?}");
+        compare_all_with(&Series::new(3000, 48, 6), &cases(), tuning);
+        compare_all_with(&Series::new(3000, 48, 6).uneven(2), &cases(), tuning);
+    }
+}
+
+#[test]
+fn several_parts_do_the_same_as_the_cpu_with_chains() {
+    for tuning in splits() {
+        println!("{tuning:?}");
+        compare_all_with(&Series::new(3000, 48, 6).uneven(3), &chains(), tuning);
+    }
+}
+
+#[test]
+fn several_parts_do_the_same_as_the_cpu_with_classes() {
+    for tuning in splits() {
+        println!("{tuning:?}");
+        let series = Series::new(3000, 48, 6);
+        compare_all_with(&series.classes(), &of_classes(), tuning);
+        let series = Series::new(3000, 48, 6).uneven(2);
+        compare_all_with(&series.classes(), &of_classes(), tuning);
+    }
+}
+
+/// Checks that the first tree of one round has the same splits and gains on `tuning` as on one part.
+fn same_first_tree(name: &str, series: &Series, params: &Params, tuning: Tuning) {
+    let params = Params {
+        n_estimators: 1,
+        ..params.clone()
+    };
+    let first = |tuning| {
+        let (model, _) = series.train(&params, Some(tuning)).unwrap();
+        let what = |n: &Node| (n.col, n.threshold, n.missing_left, n.gain);
+        model.trees[0].nodes.iter().map(what).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        first(tuning),
+        first(Tuning::default()),
+        "{name}, {tuning:?}"
+    );
+}
+
+#[test]
+fn several_parts_find_the_same_first_tree() {
+    let all = [Series::new(3000, 48, 6), Series::new(3000, 48, 6).uneven(2)];
+    for tuning in splits() {
+        for series in &all {
+            for (name, params) in cases().iter().filter(|c| c.1.random_strength == 0.0) {
+                same_first_tree(name, series, params, tuning);
+            }
+        }
+    }
+}
+
+#[test]
+fn several_parts_give_the_same_model_every_time() {
+    for tuning in splits() {
+        println!("{tuning:?}");
+        repeat_with(&Series::new(1000, 24, 6).uneven(2), &cases(), tuning);
+        repeat_with(&Series::new(1000, 24, 6).uneven(3), &chains(), tuning);
+        repeat_with(&Series::new(1000, 24, 6).classes(), &of_classes(), tuning);
+    }
+}
+
+#[test]
+fn more_parts_than_windows_or_rows_work() {
+    let check = |series: &Series, params: &Params, tuning| {
+        let (model, loss) = series.train(params, Some(tuning)).unwrap();
+        let (one, _) = series.train(params, Some(Tuning::default())).unwrap();
+        assert_eq!(model.n_trees(), one.n_trees(), "{params:?}");
+        assert!(loss.is_finite(), "{loss}: {params:?}");
+        let forecasts = model.predict(&series.x, Some(&series.future)).unwrap();
+        assert!(forecasts.iter().all(|f| f.is_finite()), "{params:?}");
+        same_first_tree("few", series, params, tuning);
+    };
+    let many = Tuning {
+        parts: 8,
+        ..Tuning::default()
+    };
+    // Twice as many parts as windows.
+    let few = Series::new(4, 24, 6);
+    // One block of six windows, so that of three parts at least one has no rows.
+    let sampled = Series::new(1000, 24, 6);
+    for params in [
+        with(|_| ()),
+        with(|p| p.objective = Objective::L1),
+        with(|p| p.objective = quantiles()),
+        step(|_| ()),
+        causal(|_| ()),
+    ] {
+        let tiny = Params {
+            min_samples_leaf: 1,
+            ..params.clone()
+        };
+        for tuning in splits().into_iter().chain([many]) {
+            check(&few, &tiny, tuning);
+        }
+        let rare = Params {
+            subsample: 0.001,
+            ..params
+        };
+        for tuning in splits() {
+            check(&sampled, &rare, tuning);
+        }
+    }
+}
+
+#[test]
+fn fits_from_one_prepared_equal_separate_fits_on_several_parts() {
+    let series = Series::new(2000, 48, 12);
+    for tuning in splits() {
+        let gpu = Some(tuning);
+        for params in [with(|_| {}), step(|_| {}), step(|p| p.neighbors = (1, 1))] {
+            let prepared = Prepared::new(&params, &series.data(), None).unwrap();
+            // Another width of the sketch needs other kernels, and the first again needs none that are new.
+            let other = Params {
+                max_leaves: 8,
+                sketch_dim: 2,
+                ..params.clone()
+            };
+            for p in [&params, &other, &params] {
+                let data = series.data();
+                let shared =
+                    fit_prepared_with(p, &prepared, &data, None, &mut |_| true, gpu).unwrap();
+                let (own, _) = series.train(p, gpu).unwrap();
+                assert_eq!(shared.to_json(), own.to_json(), "{tuning:?}, {p:?}");
+            }
+            assert_eq!(prepared.gpu.holds_inputs(), params.neighbors == (0, 0));
+        }
+    }
+}
+
+#[test]
+fn a_gpu_that_does_not_exist_is_refused() {
+    let series = Series::new(100, 24, 6);
+    let count = CudaContext::device_count().unwrap();
+    // GPU 63 alone, and together with the first one, which is there.
+    for gpus in [Gpus::These(1 << 63), Gpus::These(1 << 63 | 1)] {
+        let tuning = Tuning {
+            gpus,
+            ..Tuning::default()
+        };
+        let Err(Failure::Gpu(why)) = series.train(&with(|_| ()), Some(tuning)) else {
+            panic!("trained on {gpus:?}");
+        };
+        let there = format!("found {count} NVIDIA GPU");
+        assert!(why.contains(&there), "{why}");
+        assert!(why.contains("there is no cuda:63"), "{why}");
+    }
 }
 
 /// Milliseconds per round, without the first ones, which also copy the data and reserve memory. The
