@@ -165,9 +165,9 @@ rounds, the learning rate, the size of trees, penalties, sampling and the like. 
 `max_bins` or `normalize`, prepares again whenever its value changes, as every split keeps its latest preparation only.
 The search gives the same result with and without, unless a `budget` ends it at another point.
 
-Preparation is a small part of a long fit, so reuse pays off most for short fits on a GPU. On an NVIDIA Tesla T4 with
-1 million rows, 40 inputs, 5 quantiles and 200 rounds, it saved about 1.3 s of 11.5 s per reused fit and took about
-490 MB of GPU memory for one split. Memory grows with the number of splits, on the machine and on the GPU. All of it is
-freed before the best model trains.
+Preparation is a small part of a long fit, so reuse pays off most for short fits on a GPU. On a CPU it hardly saves
+anything. On an NVIDIA Tesla T4 with 1 million rows, 40 inputs, 5 quantiles and 200 rounds, it saved about 1.3 s of
+11.5 s per reused fit and took about 490 MB of GPU memory for one split. Memory grows with the number of splits, on the
+machine and on the GPU. All of it is freed before the best model trains.
 
 `tune` does not take a `Thief` or an `Ensembler`; tune their `HBoost` and pass it on.

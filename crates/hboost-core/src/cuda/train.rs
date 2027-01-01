@@ -216,6 +216,8 @@ impl Kept {
 /// The bins of a table and the values behind them, as the GPU has them.
 type Inputs = (Arc<CudaSlice<u8>>, Arc<CudaSlice<f32>>);
 
+/// What stays on the GPU between two fits. The fields are dropped in this order: unloading the kernels binds the
+/// context to the thread, which may not be the one that trained, and freeing `inputs` needs that. So keep them last.
 struct Held {
     context: Arc<CudaContext>,
     /// For every width of the sketch that was asked for.
