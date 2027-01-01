@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from hboost import HBoost, HBoostClassifier
+from hboost import HBoost, HBoostClassifier, Thief
 
 SMALL = dict(learning_rate=0.3, max_leaves=7, min_samples_leaf=5, seed=1)
 
@@ -155,3 +155,12 @@ def test_what_rounds_per_output_cannot_be_used_with_is_refused(params, fit, mess
     model = HBoost(**{"n_estimators": 5, "rounds_per_output": [[1], [2]]} | params)
     with pytest.raises(ValueError, match=message):
         model.fit(*data(), **fit)
+
+
+def test_thief_takes_rounds_per_output_only_for_its_levels():
+    X, y = np.random.default_rng(0).normal(size=(2, 200, 6, 1)).astype(np.float32)
+    model = HBoost(n_estimators=6, **SMALL)
+    given = Thief(model, list("aaabbb"), period=6, levels={"blocks": {"rounds_per_output": [[2], [4]]}}).fit(X, y)
+    assert given.models_["blocks"].best_rounds_.tolist() == [[2], [4]]
+    with pytest.raises(ValueError, match="in levels"):
+        Thief(HBoost(rounds_per_output=[[5]]), list("aaabbb"), period=6).fit(X, y)
