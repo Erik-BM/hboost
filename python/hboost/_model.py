@@ -7,7 +7,7 @@ import inspect
 import json
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from numbers import Real
 from pathlib import Path
 from typing import Any
@@ -27,6 +27,63 @@ _GROW_POLICIES = ("leafwise", "symmetric")
 _BASELINES = ("none", "last", "mean")
 _STARTS = ("auto", "mean", "median", "mode", "zero")
 _ORDERS = {"none": 0, "ascending": 1, "descending": -1}
+# Parameters that cannot change what ``fit`` does with the data before the first tree. Any other one, also one added
+# later, makes ``tune(..., reuse=True)`` prepare again. ``early_stopping_rounds`` is not one, see ``_key``.
+_FREE = frozenset(
+    (
+        "n_estimators learning_rate grow_policy max_leaves max_depth min_samples_leaf min_leaf_weight lambda_l1 "
+        "lambda_l2 min_split_gain subsample bagging_temperature colsample colsample_split colsample_gain "
+        "random_strength sketch_dim line_trim drop_rate max_drop early_stopping_per_output rounds_per_output n_jobs"
+    ).split()
+)
+
+
+@dataclass
+class _Ready:
+    """The data as the core prepared it, and what ``fit`` found on the way there."""
+
+    core: Any  # What ``core.fit`` trains from.
+    encoders: Encoders | None
+    scaler: Scaler | None
+    units: list[float]  # Between the losses of the training and evaluation data and those in units of the target.
+    counts: list[int]  # Windows to train on and to stop on.
+    widths: list[int]  # Features of ``X`` and ``X_future`` as the trees see them.
+
+
+class _Reuse:
+    """The latest preparation of one split. Only for fits that get the same data and the same arguments."""
+
+    def __init__(self) -> None:
+        self.clear()
+
+    def clear(self) -> None:
+        self.key: tuple | None = None
+        self.ready: _Ready | None = None
+
+    def get(self, key: tuple, prepare: Callable[[], _Ready]) -> _Ready:
+        if self.ready is None or key != self.key:
+            self.clear()  # First, so that two never exist at once.
+            self.ready, self.key = prepare(), key
+        return self.ready
+
+
+def _key(model: HBoost) -> tuple:
+    """The parameters that preparation may depend on, as they are now."""
+    params = model.get_params()
+    # Only whether it holds windows out matters, and its size grows with smaller steps in ``tune``.
+    params["early_stopping_rounds"] = bool(params["early_stopping_rounds"])
+    return tuple((name, _frozen(value)) for name, value in params.items() if name not in _FREE)
+
+
+def _frozen(value: Any) -> Any:
+    """A copy that ``==`` compares as a whole. Functions are equal only to themselves."""
+    if hasattr(value, "__array__"):
+        value = np.asarray(value).tolist()
+    if isinstance(value, Mapping):
+        return dict, tuple((k, _frozen(v)) for k, v in value.items())
+    if isinstance(value, (list, tuple)):
+        return type(value), tuple(_frozen(v) for v in value)
+    return type(value), value
 
 
 def _keeps_state_on_error(fit: Callable) -> Callable:
@@ -238,6 +295,7 @@ class HBoost:
     _kind = "HBoost"  # Whose files ``load`` reads.
     _labels = False  # Whether the targets are classes.
     _n_series: int | None = None  # Of which the targets are parts, one after the other.
+    _reuse: _Reuse | None = None  # Set by ``tune(..., reuse=True)`` on the models of its trials.
 
     def __init__(
         self,
@@ -405,44 +463,19 @@ class HBoost:
         self._check_scaling(params["monotone"])
         if recursive:
             _recursive.check_monotone(params["monotone"], params["monotone_future"], history)
-        encoders = Encoders.fit(self, data.X, data.X_future)
-        data = translated(self, encoders, data, history, check=True)
-
-        held_out = None
-        if eval_set is not None:
-            held_out = self._read(table, "eval ", *eval_set[:5])
-            if held_out.y.shape[1:] != (horizon, n_targets):
-                raise ValueError(f"eval y has shape {held_out.y.shape}, expected (N, {horizon}, {n_targets})")
-            held_out = translated(self, encoders, held_out, history)
-        elif self.early_stopping_rounds:
-            data, held_out = data.hold_out(self.validation_fraction)
-
-        counts = [len(data.X), 0 if held_out is None else len(held_out.X)]
-        steps = horizon  # That the core forecasts at once.
-        if recursive:
-            steps, share = 1, self.normalize == "none"
-            data = _recursive.one_step(data, history, self.seed, share=share)
-            if held_out is not None:
-                held_out = _recursive.one_step(held_out, history, self.seed, share=share)
-
-        scaler, units = None, [1.0, 1.0]
-        if self.normalize != "none":
-            scaler, levels = fit_scaler(self, encoders, data, history)
-            data, units[0] = self._scaled(scaler, levels, data, steps)
-            if held_out is not None:
-                held_out, units[1] = self._scaled(scaler, scaler.levels(held_out.X), held_out, steps)
-        # Encoding and scaling add features, which are free to move the forecast either way.
-        for signs, a in (("monotone", data.X), ("monotone_future", data.X_future)):
-            if params[signs]:
-                params[signs] += [0] * (a.shape[2] - len(params[signs]))
-
-        train_set, eval_data = data.packed(), None if held_out is None else held_out.packed()
+        def prepare() -> _Ready:
+            return self._prepare_inputs(core, params, data, eval_set, table, history, horizon, n_targets)
 
         # Once: a budget trains twice, and what it changes does not shape the bins.
-        prepared = core.prepare(json.dumps(params), train_set, eval_data, steps, n_targets, self._threads())
+        ready = prepare() if self._reuse is None else self._reuse.get(_key(self), prepare)
+        encoders, scaler, units, counts = ready.encoders, ready.scaler, ready.units, ready.counts
+        # Encoding and scaling add features, which are free to move the forecast either way.
+        for signs, width in zip(("monotone", "monotone_future"), ready.widths):
+            if params[signs]:
+                params[signs] += [0] * (width - len(params[signs]))
 
         def train_core(changed: dict[str, Any], on_round: Callable[..., bool]) -> _core.Model:
-            return core.fit(json.dumps(params | changed), prepared, self._threads(), on_round)
+            return core.fit(json.dumps(params | changed), ready.core, self._threads(), on_round)
 
         chosen: dict[str, Any] = {}
         another = lambda: True  # noqa: E731
@@ -452,7 +485,7 @@ class HBoost:
             another = _budget.timer(end)
 
         losses: dict[str, list[float]] = {"train": []}
-        if held_out is not None:
+        if counts[1]:
             losses["eval"] = []
 
         def on_round(round: int, train_loss: float, eval_loss: float | None) -> bool:
@@ -500,6 +533,57 @@ class HBoost:
                 found = quantile_shifts(forecast, latest.y, self.quantiles)
             self._calibration = found.tolist()
         return self
+
+    def _prepare_inputs(
+        self,
+        core: Any,
+        params: dict[str, Any],
+        data: Samples,
+        eval_set: tuple[np.ndarray, ...] | None,
+        table: bool,
+        history: list[int],
+        horizon: int,
+        n_targets: int,
+    ) -> _Ready:
+        """Everything that happens to the data from the encoding of categories on, up to the bins of the core. What
+        it depends on beyond the data must not be in ``_FREE``."""
+        recursive = self.strategy == "recursive"
+        encoders = Encoders.fit(self, data.X, data.X_future)
+        data = translated(self, encoders, data, history, check=True)
+
+        held_out = None
+        if eval_set is not None:
+            held_out = self._read(table, "eval ", *eval_set[:5])
+            if held_out.y.shape[1:] != (horizon, n_targets):
+                raise ValueError(f"eval y has shape {held_out.y.shape}, expected (N, {horizon}, {n_targets})")
+            held_out = translated(self, encoders, held_out, history)
+        elif self.early_stopping_rounds:
+            data, held_out = data.hold_out(self.validation_fraction)
+
+        counts = [len(data.X), 0 if held_out is None else len(held_out.X)]
+        steps = horizon  # That the core forecasts at once.
+        if recursive:
+            steps, share = 1, self.normalize == "none"
+            data = _recursive.one_step(data, history, self.seed, share=share)
+            if held_out is not None:
+                held_out = _recursive.one_step(held_out, history, self.seed, share=share)
+
+        scaler, units = None, [1.0, 1.0]
+        if self.normalize != "none":
+            scaler, levels = fit_scaler(self, encoders, data, history)
+            data, units[0] = self._scaled(scaler, levels, data, steps)
+            if held_out is not None:
+                held_out, units[1] = self._scaled(scaler, scaler.levels(held_out.X), held_out, steps)
+
+        widths = [a.shape[2] if a is not None else 0 for a in (data.X, data.X_future)]
+        # The core checks the length of the constraints, so they get entries for the new features here too.
+        given = params | {
+            signs: params[signs] + [0] * (width - len(params[signs])) if params[signs] else []
+            for signs, width in zip(("monotone", "monotone_future"), widths)
+        }
+        train_set, eval_data = data.packed(), None if held_out is None else held_out.packed()
+        prepared = core.prepare(json.dumps(given), train_set, eval_data, steps, n_targets, self._threads())
+        return _Ready(prepared, encoders, scaler, units, counts, widths)
 
     @property
     def best_rounds_(self) -> np.ndarray | None:
@@ -754,6 +838,7 @@ class HBoost:
 
     def __getstate__(self) -> dict[str, Any]:
         state = self.__dict__.copy()
+        state.pop("_reuse", None)  # Of a trial of ``tune``, never of a model.
         if "_model" in state:
             state["_model"] = state["_model"].to_json()
         if state.get("_scaler") is not None:

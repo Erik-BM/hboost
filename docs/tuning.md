@@ -153,4 +153,21 @@ Screening can rank parameters differently from a full run, so the result may be 
 saves the most time where training takes most of it, and little on small data. With
 `early_stopping_per_output=True`, every target needs data in the thinned test windows too.
 
+**Reuse.** Before the first tree, `fit` prepares the data: it encodes, scales and bins it, and on a GPU copies it
+there. With `reuse=True`, `tune` does that once per split and keeps it for later runs:
+
+```python
+result = tune(HBoost(device="cuda"), X, y, X_future=X_future, n_trials=50, reuse=True)
+```
+
+It is off by default. Runs share a preparation if they differ only in parameters that cannot change it: the number of
+rounds, the learning rate, the size of trees, penalties, sampling and the like. Any other parameter in `space`, such as
+`max_bins` or `normalize`, prepares again whenever its value changes, as every split keeps its latest preparation only.
+The search gives the same result with and without, unless a `budget` ends it at another point.
+
+Preparation is a small part of a long fit, so reuse pays off most for short fits on a GPU. On an NVIDIA Tesla T4 with
+1 million rows, 40 inputs, 5 quantiles and 200 rounds, it saved about 1.3 s of 11.5 s per reused fit and took about
+490 MB of GPU memory for one split. Memory grows with the number of splits, on the machine and on the GPU. All of it is
+freed before the best model trains.
+
 `tune` does not take a `Thief` or an `Ensembler`; tune their `HBoost` and pass it on.

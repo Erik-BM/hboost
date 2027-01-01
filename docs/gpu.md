@@ -22,6 +22,8 @@ loss, strategy and parameter works.
 
 Every boosting round runs on the GPU, whatever the loss, strategy and parameters are. The binned inputs, targets and forecasts are
 copied there once. The CPU only chooses among the best splits of each input and puts the trees together.
+With [`tune(..., reuse=True)`](tuning.md#tuning-the-parameters), the binned inputs and the values behind them also stay on the GPU
+from one run of a split to the next, as long as at least half of its memory is free and without `neighbors`.
 
 Preparing the data stays on the CPU, and so does the loss of the data that early stopping watches. On the first machine below,
 `trajectory` was faster on the GPU from 1000 windows on. Next to a faster CPU, small data may train faster without it.
