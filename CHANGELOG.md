@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+`sketch_dim` is now `"auto"` by default: trees of up to 8 outputs search their splits exactly, with up to 8 dimensions instead of 4, and larger trees use 4 as before. The outputs of a tree are the quantiles or classes of every target, and with `strategy="trajectory"` of every step. So forecasts change where that is 5 to 8, such as with 5 quantiles and one step, or 5 to 8 classes, and training these takes longer. Pass `sketch_dim=4` for the old forecasts. Others are the same as before, and saved models keep their number.
+
 New: `tune(..., screen=0.1, finalists=10)` runs all trials on a share of the windows, then the best of them on all, and only those can win. Every entry of `trials_` now says its `share`. Without `screen`, the search and its results are the same as before.
 
 New: `rounds_per_output` gives every target and quantile its own number of rounds, such as the `best_rounds_` of a model with `early_stopping_per_output`, to train on all windows without early stopping. `tune` now takes `early_stopping_per_output` and returns the rounds in `best_params_`. Without these two, models and forecasts are unchanged.

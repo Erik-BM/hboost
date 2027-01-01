@@ -233,10 +233,13 @@ pub(crate) fn fit_with(
         params.early_stopping_rounds == 0 || eval.is_some(),
         "early stopping needs evaluation data"
     );
-    match params
-        .sketch_dim
-        .min(model.leaf_outputs().next_power_of_two())
-    {
+    let outputs = model.leaf_outputs();
+    let sketch = match params.sketch_dim {
+        0 if outputs <= 8 => 8,
+        0 => 4,
+        dim => dim,
+    };
+    match sketch.min(outputs.next_power_of_two()) {
         1 => model.boost::<1>(train, eval, on_round, gpu),
         2 => model.boost::<2>(train, eval, on_round, gpu),
         4 => model.boost::<4>(train, eval, on_round, gpu),

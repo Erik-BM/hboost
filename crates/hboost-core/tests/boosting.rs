@@ -1509,3 +1509,29 @@ fn line_trim_must_leave_a_line() {
     }
     assert!(fitted(0.49).is_ok());
 }
+
+#[test]
+fn an_automatic_sketch_searches_up_to_eight_outputs_exactly() {
+    let (n, t) = (600, 8);
+    let raw = noise(n * t, 11);
+    let x = Windows::new(raw.clone(), 1, n, t, t).unwrap();
+    let forecast = |sketch_dim: usize, quantiles: usize, horizon: usize| {
+        let y = noise(n * horizon, 12);
+        let p = Params {
+            objective: Objective::Quantile(
+                (1..=quantiles)
+                    .map(|q| q as f32 / (quantiles + 1) as f32)
+                    .collect(),
+            ),
+            n_estimators: 20,
+            sketch_dim,
+            ..Params::default()
+        };
+        let m = fit(&p, &data(&x, &y, horizon), None, &mut quiet()).unwrap();
+        m.predict(&x, None).unwrap()
+    };
+    assert_eq!(forecast(0, 5, 1), forecast(8, 5, 1));
+    assert_ne!(forecast(0, 5, 1), forecast(4, 5, 1));
+    assert_eq!(forecast(0, 3, 3), forecast(4, 3, 3));
+    assert_ne!(forecast(0, 3, 3), forecast(8, 3, 3));
+}
