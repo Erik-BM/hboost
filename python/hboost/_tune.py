@@ -15,7 +15,7 @@ import numpy as np
 from . import _budget, _metrics
 from ._classifier import HBoostClassifier
 from ._exceedance import HBoostExceedance
-from ._model import HBoost, _plain
+from ._model import HBoost, _plain, _Reuse
 from ._prepare import same_length
 from ._windows import overlap
 
@@ -77,6 +77,7 @@ def tune(
     verbose: bool = False,
     screen: float | None = None,
     finalists: int = 10,
+    reuse: bool = False,
 ) -> TuneResult:
     """Search for the parameters of ``model`` that give the lowest score in cross-validation.
 
@@ -141,6 +142,12 @@ def tune(
         the first finalist always finish. Default: every trial runs on all windows.
     finalists
         With ``screen``, how many of the best parameters run on all windows.
+    reuse
+        Keep what every split prepares before the first tree, and with ``device="cuda"`` what it copies to the GPU,
+        for later runs that differ only in parameters which cannot change it, such as the learning rate, the size of
+        trees, penalties and sampling. It saves the most where fits are short. Every split holds its latest
+        preparation until the search is done, so memory grows with the number of splits. The scores are the same
+        with and without, but a ``budget`` may end the search at another point.
     """
     if not isinstance(model, HBoost):
         raise TypeError(
@@ -157,6 +164,8 @@ def tune(
         raise ValueError(f"screen must be a share of the windows above 0 and at most 0.2, got {screen!r}")
     if not isinstance(finalists, Integral) or finalists < 1:
         raise ValueError(f"finalists must be a positive number, got {finalists!r}")
+    if not isinstance(reuse, (bool, np.bool_)):
+        raise ValueError(f"reuse must be True or False, got {reuse!r}")
     end = math.inf if budget is None else _budget.deadline(budget)
     # When the search method ends: screening leaves half the time to the finalists.
     stop = end if screen is None or budget is None else end - budget / 2
@@ -180,6 +189,17 @@ def tune(
         rng = np.random.default_rng(seed) if X.ndim == 2 else None  # Only a table has random rows.
         screened = [(_thinned(train, k, rng), _thinned(test, k, rng)) for train, test in folds]
 
+    def holders() -> list[_Reuse | None]:
+        return [_Reuse() if reuse else None for _ in folds]
+
+    # What each split prepared, in full and for screening.
+    full_kept, screened_kept = holders(), holders()
+
+    def forget(kept: list[_Reuse | None]) -> None:
+        for holder in kept:
+            if holder is not None:
+                holder.clear()
+
     def run(params: dict[str, Any], end: float, k: int = 1) -> dict[str, Any]:
         """Cross-validate one set of parameters, on every ``k``-th window if ``k`` is above 1."""
         start = time.perf_counter()
@@ -200,7 +220,9 @@ def tune(
 
         scores: list[dict[str, float]] = []
         kept, per_output = [], []
-        for train, test in folds if k == 1 else screened:
+        splits, holding = (folds, full_kept) if k == 1 else (screened, screened_kept)
+        for (train, test), holder in zip(splits, holding):
+            trial._reuse = holder
             in_time()
             known = {k: None if a is None else a[train] for k, a in data.items()}
             ahead, weight = (None if a is None else a[test] for a in data.values())
@@ -248,43 +270,48 @@ def tune(
             share = "" if trial["share"] == 1 else f"  (share {trial['share']:.3g})"
             print(f"[{len(trials)}] {trial['score']:.6g}  {trial['params']}{share}")
 
-    search = {"tpe": _tpe, "random": _random, "grid": _grid}[method](ranges, own, seed)
-    params = next(search)
-    while True:
-        try:
-            last = run(params, stop if trials else math.inf, k)
-        except _OutOfTime:
-            break
-        if screen is None and not trials and last["score"] == math.inf:
-            raise ValueError(
-                f"the score of the model as it is must be a finite number, got {last['fold_scores']}"
-            )
-        record(last)
-        if len(trials) == n_trials or time.perf_counter() >= stop:
-            break
-        try:
-            params = search.send(last["score"])
-        except StopIteration:
-            break
-
-    full = trials
-    if screen is not None:
-        # Screened scores only say which parameters go on; the search never sees those of full runs.
-        ranked = sorted((t for t in trials if t["score"] < math.inf), key=lambda t: t["score"])
-        if not ranked:
-            raise ValueError(
-                f"no screened trial has a finite score; the model as it is got {trials[0]['fold_scores']}"
-            )
-        different = {repr(sorted(t["params"].items())): t["params"] for t in ranked}
-        full = []
-        for params in list(different.values())[:finalists]:
+    try:
+        search = {"tpe": _tpe, "random": _random, "grid": _grid}[method](ranges, own, seed)
+        params = next(search)
+        while True:
             try:
-                full.append(run(params, end if full else math.inf))
+                last = run(params, stop if trials else math.inf, k)
             except _OutOfTime:
                 break
-            record(full[-1])
-        if all(t["score"] == math.inf for t in full):
-            raise ValueError(f"no finalist has a finite score, the first one got {full[0]['fold_scores']}")
+            if screen is None and not trials and last["score"] == math.inf:
+                raise ValueError(
+                    f"the score of the model as it is must be a finite number, got {last['fold_scores']}"
+                )
+            record(last)
+            if len(trials) == n_trials or time.perf_counter() >= stop:
+                break
+            try:
+                params = search.send(last["score"])
+            except StopIteration:
+                break
+
+        full = trials
+        if screen is not None:
+            # Screened scores only say which parameters go on; the search never sees those of full runs.
+            ranked = sorted((t for t in trials if t["score"] < math.inf), key=lambda t: t["score"])
+            if not ranked:
+                raise ValueError(
+                    f"no screened trial has a finite score; the model as it is got {trials[0]['fold_scores']}"
+                )
+            different = {repr(sorted(t["params"].items())): t["params"] for t in ranked}
+            full = []
+            forget(screened_kept)
+            for params in list(different.values())[:finalists]:
+                try:
+                    full.append(run(params, end if full else math.inf))
+                except _OutOfTime:
+                    break
+                record(full[-1])
+            if all(t["score"] == math.inf for t in full):
+                raise ValueError(f"no finalist has a finite score, the first one got {full[0]['fold_scores']}")
+    finally:  # Also before the refit, which needs the memory.
+        forget(full_kept)
+        forget(screened_kept)
 
     best = min(full, key=lambda t: t["score"])
     chosen = best["params"] | {"early_stopping_rounds": 0}

@@ -16,19 +16,21 @@ mod leaves;
 mod monotone;
 mod objective;
 mod params;
+mod prepared;
 mod rng;
 mod sampling;
 mod start;
 mod targets;
 
 pub use binning::Binner;
-pub use booster::{fit, Feature, FitData, Importance, Model, Progress};
+pub use booster::{fit, fit_prepared, Feature, FitData, Importance, Model, Progress};
 #[cfg(feature = "cuda")]
-pub use booster::{fit_on_gpu, Failure};
+pub use booster::{fit_on_gpu, fit_prepared_on_gpu, Failure};
 pub use data::Windows;
 pub use explain::Explanation;
 pub use features::{Channel, Stat};
 pub use params::{Baseline, BoostFrom, ClassLoss, GrowPolicy, Objective, Params, Strategy};
+pub use prepared::Prepared;
 
 /// Invalid input or parameters.
 #[derive(Debug, Clone, PartialEq)]

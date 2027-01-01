@@ -8,6 +8,13 @@ use crate::leaves::LeafFit;
 use crate::sampling::Draw;
 use std::sync::Arc;
 
+#[derive(Default)]
+pub(crate) struct Kept {}
+
+impl Kept {
+    pub fn clear(&self) {}
+}
+
 pub(crate) enum Trainer {}
 
 impl Trainer {

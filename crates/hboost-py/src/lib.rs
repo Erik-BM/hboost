@@ -1,10 +1,10 @@
 //! Thin PyO3 layer; validation of shapes and parameters lives in the core or in Python.
 
 #[cfg(not(feature = "cuda"))]
-use hboost_core::fit as core_fit;
+use hboost_core::fit_prepared as core_fit;
 #[cfg(feature = "cuda")]
-use hboost_core::{fit_on_gpu as core_fit, Failure};
-use hboost_core::{FitData, Model, Params, Progress, Windows};
+use hboost_core::{fit_prepared_on_gpu as core_fit, Failure};
+use hboost_core::{FitData, Model, Params, Prepared, Progress, Windows};
 use numpy::{IntoPyArray, PyArray1, PyReadonlyArray1};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -123,11 +123,24 @@ impl Owned {
 #[pyclass(frozen, name = "Model")]
 struct PyModel(Model);
 
-/// Train; `on_round(round, train_loss, eval_loss)` runs after each round. It may return `False` to
-/// stop and keep the model so far, or raise to give it up.
+fn parse(params: &str) -> PyResult<Params> {
+    serde_json::from_str(params).map_err(|e| invalid(format!("invalid parameter: {e}")))
+}
+
+/// The data of a training and what the core made of it before the first tree.
+#[pyclass(frozen, name = "Prepared")]
+struct PyPrepared {
+    train: Owned,
+    eval: Option<Owned>,
+    horizon: usize,
+    n_targets: usize,
+    core: Prepared,
+}
+
+/// Bins the inputs. `fit` trains from the result, any number of times, with parameters that agree
+/// with these in all that shapes the bins.
 #[pyfunction]
-#[allow(clippy::too_many_arguments)]
-fn fit(
+fn prepare(
     py: Python<'_>,
     params: &str,
     train: RawData,
@@ -135,18 +148,50 @@ fn fit(
     horizon: usize,
     n_targets: usize,
     n_jobs: usize,
-    on_round: Py<PyAny>,
-) -> PyResult<PyModel> {
-    let params: Params =
-        serde_json::from_str(params).map_err(|e| invalid(format!("invalid parameter: {e}")))?;
+) -> PyResult<PyPrepared> {
+    let params = parse(params)?;
     let train = Owned::new(&train)?;
     let eval = eval.as_ref().map(Owned::new).transpose()?;
+    let stop = AtomicBool::new(false);
+    let core = py.detach(|| {
+        with_threads(n_jobs, &stop, || {
+            Prepared::new(
+                &params,
+                &train.borrow(horizon, n_targets),
+                eval.as_ref().map(|e| e.borrow(horizon, n_targets)).as_ref(),
+            )
+        })
+    })?;
+    Ok(PyPrepared {
+        core: core.map_err(invalid)?,
+        train,
+        eval,
+        horizon,
+        n_targets,
+    })
+}
+
+/// Train; `on_round(round, train_loss, eval_loss)` runs after each round. It may return `False` to
+/// stop and keep the model so far, or raise to give it up.
+#[pyfunction]
+fn fit(
+    py: Python<'_>,
+    params: &str,
+    prepared: &Bound<'_, PyPrepared>,
+    n_jobs: usize,
+    on_round: Py<PyAny>,
+) -> PyResult<PyModel> {
+    let params = parse(params)?;
+    let prepared = prepared.get();
+    let (horizon, n_targets) = (prepared.horizon, prepared.n_targets);
+    let (train, eval) = (&prepared.train, &prepared.eval);
     let mut raised = None;
     let stop = AtomicBool::new(false);
     let model = py.detach(|| {
         with_threads(n_jobs, &stop, || {
             core_fit(
                 &params,
+                &prepared.core,
                 &train.borrow(horizon, n_targets),
                 eval.as_ref().map(|e| e.borrow(horizon, n_targets)).as_ref(),
                 &mut |p: Progress| {
@@ -255,5 +300,7 @@ impl PyModel {
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyModel>()?;
+    m.add_class::<PyPrepared>()?;
+    m.add_function(wrap_pyfunction!(prepare, m)?)?;
     m.add_function(wrap_pyfunction!(fit, m)?)
 }

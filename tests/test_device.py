@@ -37,7 +37,7 @@ def test_a_missing_package_is_named(data, monkeypatch):
 
 
 def test_another_version_is_refused(data, monkeypatch):
-    pretend(monkeypatch, version="0.0.1", fit=_core.fit)
+    pretend(monkeypatch, version="0.0.1", fit=_core.fit, prepare=_core.prepare)
     with pytest.raises(ImportError, match="0.0.1"):
         HBoost(device="cuda", **SMALL).fit(*data)
 
@@ -49,7 +49,7 @@ def test_a_failure_of_the_gpu_leaves_the_model_as_it_was(data, monkeypatch):
     X, y = data
     model = HBoost(**SMALL).fit(X, y)
     want = model.predict(X)
-    pretend(monkeypatch, fit=fit)
+    pretend(monkeypatch, fit=fit, prepare=_core.prepare)
     with pytest.raises(RuntimeError, match="no NVIDIA GPU"):
         model.set_params(device="cuda").fit(X, y + 100)
     np.testing.assert_array_equal(model.predict(X), want)
@@ -63,7 +63,7 @@ def test_every_model_passes_the_device_on(data, monkeypatch):
         calls.append(1)
         return _core.fit(*args)
 
-    pretend(monkeypatch, fit=fit)
+    pretend(monkeypatch, fit=fit, prepare=_core.prepare)
     HBoost(device="cuda", **SMALL).fit(X, y, budget=0.2)
     assert len(calls) == 2  # The trial, and training itself.
     calls.clear()
@@ -80,7 +80,7 @@ def test_tuning_scores_a_model_without_trees(monkeypatch):
     pytest.importorskip("sklearn")
     rng = np.random.default_rng(1)
     X, y = rng.normal(size=(300, 6, 1)), rng.normal(size=(300, 1))  # Every tree makes the forecast worse.
-    pretend(monkeypatch, fit=_core.fit)
+    pretend(monkeypatch, fit=_core.fit, prepare=_core.prepare)
     params = SMALL | dict(learning_rate=1.0, min_samples_leaf=2)
     given = dict(method="grid", space={"max_leaves": [4]}, cv=3, refit=False)
     cpu, gpu = (tune(HBoost(device=device, **params), X, y, **given) for device in ("cpu", "cuda"))
@@ -90,7 +90,7 @@ def test_tuning_scores_a_model_without_trees(monkeypatch):
 
 def test_forecasts_do_not_need_the_package(data, monkeypatch, tmp_path):
     X, y = data
-    pretend(monkeypatch, fit=_core.fit)
+    pretend(monkeypatch, fit=_core.fit, prepare=_core.prepare)
     model = HBoost(device="cuda", **SMALL).fit(X, y)
     model.save(tmp_path / "m.json")
     monkeypatch.setitem(sys.modules, "hboost_cuda", None)
