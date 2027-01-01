@@ -8,6 +8,8 @@
 
 #[cfg(feature = "cuda")]
 mod clock;
+#[cfg(any(test, feature = "cuda"))]
+mod cuts;
 #[cfg(feature = "cuda")]
 mod device;
 #[cfg(any(test, feature = "cuda"))]
