@@ -254,3 +254,32 @@ def test_early_stopping_needs_targets_to_score(windows):
             HBoost(n_estimators=5, early_stopping_rounds=2).fit(X, y, eval_set=held_out)
     # Without early stopping nothing depends on the score.
     assert HBoost(n_estimators=5).fit(X, y, eval_set=(X[:50], gaps)).n_trees_ == 5
+
+
+def sketched_forecasts(quantiles, horizon, **params):
+    rng = np.random.default_rng(3)
+    X = rng.normal(size=(600, 8, 3))
+    y = X[:, -horizon:, 0] + X[:, -horizon:, 1] * rng.normal(size=(600, horizon))
+    model = HBoost(objective="quantile", quantiles=quantiles, n_estimators=20, **params)
+    return model.fit(X, y).predict(X)
+
+
+def test_five_quantiles_are_searched_exactly_by_default():
+    five = [0.05, 0.25, 0.5, 0.75, 0.95]
+    default = sketched_forecasts(five, 1)
+    np.testing.assert_array_equal(default, sketched_forecasts(five, 1, sketch_dim="auto"))
+    np.testing.assert_array_equal(default, sketched_forecasts(five, 1, sketch_dim=8))
+    assert not np.array_equal(default, sketched_forecasts(five, 1, sketch_dim=4))
+
+
+def test_many_outputs_keep_four_dimensions_by_default():
+    three = [0.1, 0.5, 0.9]  # With a horizon of 3, a leaf holds 9 outputs.
+    default = sketched_forecasts(three, 3)
+    np.testing.assert_array_equal(default, sketched_forecasts(three, 3, sketch_dim=4))
+    assert not np.array_equal(default, sketched_forecasts(three, 3, sketch_dim=8))
+
+
+@pytest.mark.parametrize("sketch_dim", ["all", 0, 3])
+def test_an_unknown_sketch_dim_is_refused(sketch_dim):
+    with pytest.raises(ValueError, match="sketch_dim"):
+        sketched_forecasts([0.5], 1, sketch_dim=sketch_dim)
