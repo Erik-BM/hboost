@@ -201,6 +201,11 @@ impl PyModel {
     }
 
     #[getter]
+    fn kept_loss(&self) -> Option<f64> {
+        self.0.kept_loss()
+    }
+
+    #[getter]
     fn start_loss(&self) -> Option<f64> {
         self.0.start_loss()
     }

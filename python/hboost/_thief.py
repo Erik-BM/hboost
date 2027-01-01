@@ -221,6 +221,8 @@ class Thief:
             raise ValueError(f"levels may only name {_LEVELS}, got {sorted(levels)}")
         if levels.get("direct") and not self.direct:
             raise ValueError("levels sets parameters of the direct model, but direct=0 leaves it out")
+        if self.model.rounds_per_output is not None:
+            raise ValueError("the levels have different outputs; set rounds_per_output in levels, not on the model")
         self.model._check_scaling([])
         models = {}
         for level in _LEVELS if self.direct else _LEVELS[:-1]:

@@ -40,6 +40,15 @@ more `min_samples_leaf`.
 many rounds they can use. It does not always forecast better than one stop for all: each quantile has less to judge its
 round by, so compare the two on windows kept aside.
 
+The rounds that it found are in `best_rounds_`. To train on all windows with them, without holding any out, pass them
+as `rounds_per_output`, of shape `(n_targets, n_quantiles)`:
+
+```python
+params = dict(objective="quantile", quantiles=[0.05, 0.5, 0.95], n_estimators=5000)
+found = HBoost(**params, early_stopping_rounds=200, early_stopping_per_output=True).fit(X, y, X_future=X_future)
+HBoost(**params, rounds_per_output=found.best_rounds_).fit(X, y, X_future=X_future)
+```
+
 Even then, coverage on later windows can stay below the nominal level, so measure it on windows kept aside:
 
 ```python
@@ -117,7 +126,9 @@ space = {
 The first run takes the parameters of `model` itself. Every run stops early, so the number of rounds needs no search:
 `n_estimators` is the most it may take, and more in proportion if its learning rate is smaller. Raise it if the
 best run reaches the limit. The patience is the `early_stopping_rounds` of `model`, or 50 without one, and grows in
-the same way. The splits that end training also give the score, which makes the best score
+the same way. With `early_stopping_per_output=True`, every quantile and target stops on its own in every split, the
+score is the loss with each at its own best round, and `best_params_` holds their mean rounds as
+`rounds_per_output`. The splits that end training also give the score, which makes the best score
 a little too good, so keep the latest windows aside to measure how good the model is. With a budget in seconds the result
 depends on the speed of the machine, and training the best model comes on top.
 

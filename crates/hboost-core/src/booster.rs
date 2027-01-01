@@ -128,7 +128,11 @@ pub struct Model {
     /// The loss on the evaluation data before the first tree. Not saved.
     #[serde(skip)]
     pub(crate) start_loss: Option<f64>,
-    /// With `early_stopping_per_output`, the best round of every group of outputs, as `group` numbers them.
+    /// See `Model::kept_loss`. Not saved.
+    #[serde(skip)]
+    pub(crate) kept_loss: Option<f64>,
+    /// With `early_stopping_per_output` or `rounds_per_output`, the rounds of every group of outputs, as
+    /// `group` numbers them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) best_rounds: Vec<usize>,
 }
@@ -220,7 +224,7 @@ pub(crate) fn fit_with(
         if params.early_stopping_rounds > 0 && params.early_stopping_per_output {
             let losses = model.group_losses(e, &model.start(e.x, e.init));
             ensure!(
-                losses.iter().all(|l| !l.is_nan()),
+                losses.iter().all(|(loss, _)| !loss.is_nan()),
                 "early_stopping_per_output needs evaluation data for every target"
             );
         }
@@ -302,6 +306,7 @@ impl Model {
             needs_init: d.init.is_some(),
             sizes: vec![],
             start_loss: None,
+            kept_loss: None,
             best_rounds: vec![],
         };
         model.bias = model.fit_bias(d)?;
@@ -858,11 +863,11 @@ impl Model {
         self.start_loss = held_out.as_ref().map(|(e, _, p)| self.loss(e, p));
         let mut best = (0, self.start_loss);
         let per_output = params.early_stopping_rounds > 0 && params.early_stopping_per_output;
-        // The best round of every group of outputs, and its loss.
-        let mut groups: Vec<(usize, f64)> = match &held_out {
+        // The best round of every group of outputs, its loss and its weight.
+        let mut groups: Vec<(usize, f64, f64)> = match &held_out {
             Some((e, _, p)) if per_output => {
                 let losses = self.group_losses(e, p);
-                losses.into_iter().map(|l| (0, l)).collect()
+                losses.into_iter().map(|(l, n)| (0, l, n)).collect()
             }
             _ => vec![],
         };
@@ -912,7 +917,10 @@ impl Model {
         let mut dropout = Dropout::new(&params);
         // What the trees weighed in the best round.
         let mut best_factors = vec![];
-        for round in 1..=params.n_estimators {
+        // No output takes anything from trees after the largest of its given rounds.
+        let most = params.rounds_per_output.iter().max();
+        let rounds = most.map_or(params.n_estimators, |&r| r.min(params.n_estimators));
+        for round in 1..=rounds {
             // A round makes many short parallel calls. Running it inside the pool spares each of them
             // a hand-over to a sleeping worker thread. `on_round` stays on the caller's thread.
             let full_round = params.colsample_gain == 1.0 || (round - 1) % FULL_ROUND_EVERY == 0;
@@ -1049,9 +1057,9 @@ impl Model {
                     best_factors.clone_from(&dropout.factors);
                 }
                 if let Some((e, _, p)) = held_out.as_ref().filter(|_| per_output) {
-                    for (group, loss) in groups.iter_mut().zip(self.group_losses(e, p)) {
+                    for (group, (loss, _)) in groups.iter_mut().zip(self.group_losses(e, p)) {
                         if loss < group.1 {
-                            *group = (round, loss);
+                            (group.0, group.1) = (round, loss);
                         }
                     }
                 }
@@ -1075,6 +1083,17 @@ impl Model {
         if per_output {
             self.best_rounds = groups.iter().map(|g| g.0).collect();
             best.0 = self.best_rounds.iter().copied().max().unwrap_or(0);
+            let (sum, n) = groups
+                .iter()
+                .fold((0.0, 0.0), |(sum, n), g| (sum + g.1 * g.2, n + g.2));
+            self.kept_loss = Some(sum / n);
+        } else if params.early_stopping_rounds > 0 {
+            self.kept_loss = best.1;
+        }
+        if !params.rounds_per_output.is_empty() {
+            let trained = self.trees.len() / stages;
+            let given = params.rounds_per_output.iter();
+            self.best_rounds = given.map(|&r| r.min(trained)).collect();
         }
         if params.early_stopping_rounds > 0 {
             self.trees.truncate(best.0 * stages);
@@ -1084,7 +1103,7 @@ impl Model {
         for (round, factor) in self.trees.chunks_mut(stages).zip(dropout.factors) {
             round.iter_mut().for_each(|tree| scale(tree, factor));
         }
-        if per_output {
+        if !self.best_rounds.is_empty() {
             self.silence_stopped();
         }
         Ok(())
@@ -1126,8 +1145,8 @@ impl Model {
         }
     }
 
-    /// `loss` of every group.
-    fn group_losses(&self, d: &FitData, pred: &[f32]) -> Vec<f64> {
+    /// `loss` of every group, and its weight.
+    fn group_losses(&self, d: &FitData, pred: &[f32]) -> Vec<(f64, f64)> {
         let (nq, outputs) = (self.n_quantiles(), self.outputs());
         let y_dims = outputs / nq;
         let classes = self.params.objective.is_classes();
@@ -1153,7 +1172,7 @@ impl Model {
                 }
             }
         }
-        sums.into_iter().map(|(sum, n)| sum / n).collect()
+        sums.into_iter().map(|(sum, n)| (sum / n, n)).collect()
     }
 
     /// Takes from every tree what it would add to a group after that group's best round.
@@ -1186,10 +1205,17 @@ impl Model {
         }
     }
 
-    /// The best round of every group of outputs with `early_stopping_per_output`, else none:
+    /// The rounds of every group of outputs, as found with `early_stopping_per_output` or given by
+    /// `rounds_per_output`, else none:
     /// `n_targets x n_quantiles`, row-major, with one column for classes.
     pub fn best_rounds(&self) -> &[usize] {
         &self.best_rounds
+    }
+
+    /// The loss on the evaluation data of what early stopping kept, if the model was just trained
+    /// with it. With `early_stopping_per_output` every group counts at its own best round.
+    pub fn kept_loss(&self) -> Option<f64> {
+        self.kept_loss
     }
 
     /// Weighted mean loss over observed targets.
