@@ -47,7 +47,18 @@ models one after another, each on all the GPUs of `device`.
 Few windows do not gain from more GPUs, and can train slower: the GPUs wait for each other, and copy histograms between them for
 every split.
 
-<!-- times on two GPUs: from the Kaggle run -->
+On two NVIDIA Tesla T4, in the Kaggle notebook [described below](#when-it-pays-off), two GPUs were up to twice as fast as one:
+
+| Model | Windows | One GPU | Two GPUs | |
+|---|---|---|---|---|
+| `trajectory` | 100 000 | 1.0 s | 1.2 s | slower |
+| `trajectory` | 500 000 | 4.4 s | 2.6 s | 1.7 times as fast |
+| `step` | 100 000 | 2.1 s | 1.6 s | 1.3 times |
+| `step` | 500 000 | 10.4 s | 5.3 s | 2.0 times |
+
+The times are the best of two runs, for 50 rounds without the first one and without preparing the data, with 576 inputs and a
+horizon of 24 steps. With `step` and 500 000 windows, each of the two GPUs used 491 MiB at most, and one GPU alone 843 MiB.
+`benchmarks/device.py` in the [repository](https://github.com/Erik-BM/hboost) measures this on your machine.
 
 The same data, `seed` and GPUs give the same model every time. Another number of GPUs adds up the values of the leaves in another
 order, so they can differ in the last bits, and later trees can then differ too.
