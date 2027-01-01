@@ -1,3 +1,40 @@
+//! Where the rows of a leaf are in every part. Parts are in the order of the windows, and moving rows keeps their
+//! order, so a leaf has the rows between two cuts in every part.
+
+use std::collections::BTreeMap;
+use std::ops::Range;
+
+pub(super) struct Cuts {
+    /// For a position among all rows, how many of the rows before it every part has.
+    at: BTreeMap<usize, Vec<usize>>,
+}
+
+impl Cuts {
+    /// Of one leaf, which has this many rows in every part.
+    pub fn new(rows: &[usize]) -> Self {
+        let ends = [(0, vec![0; rows.len()]), (rows.iter().sum(), rows.to_vec())];
+        Self {
+            at: BTreeMap::from(ends),
+        }
+    }
+
+    /// The rows that every part has of the leaf with these rows among all, or None if a cut is missing.
+    pub fn rows(&self, global: &Range<usize>) -> Option<Vec<Range<usize>>> {
+        let (start, end) = (self.at.get(&global.start)?, self.at.get(&global.end)?);
+        Some(start.iter().zip(end).map(|(&s, &e)| s..e).collect())
+    }
+
+    /// Splits that leaf after the first `left[k]` of its rows in every part `k`, and returns where that is among
+    /// all rows. None if a cut is missing.
+    pub fn divide(&mut self, global: &Range<usize>, left: &[usize]) -> Option<usize> {
+        let rows = self.rows(global)?;
+        let middle: Vec<usize> = rows.iter().zip(left).map(|(r, &l)| r.start + l).collect();
+        let at = middle.iter().sum();
+        self.at.insert(at, middle);
+        Some(at)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::ops::Range;

@@ -1,7 +1,8 @@
 //! Whole boosting rounds on the GPU, over the parts of the rows. The first part is the lead, which searches
 //! the splits. Work is started on all parts before any is waited for, so that they do it at the same time.
 
-use super::device::{address, bound, connect, download, failed, scale, CHUNK};
+use super::cuts::Cuts;
+use super::device::{address, bound, carry, connect, download, failed, scale, Bound, CHUNK};
 use super::leaves::fit_leaves;
 use super::train::{question, Found, Held, Hist, Part};
 use super::{Gpus, Start, Tuning};
@@ -25,6 +26,9 @@ pub(crate) struct Trainer {
     /// The first thing that went wrong, after which nothing is done any more.
     error: Option<String>,
 }
+
+/// What goes wrong if the cuts of a leaf are not there, which they always should be.
+const LOST: &str = "the GPUs lost the rows of a leaf";
 
 /// Waits for what every part launched, in the order of the parts, and frees each in its context. A part that
 /// launched nothing gives no numbers.
@@ -92,17 +96,35 @@ impl Trainer {
     ) -> Option<(Vec<Node>, Vec<LeafFit>, Vec<f64>)> {
         let n_rows = rows.len();
         self.attempt(|t| t.begin_tree(tree, draw, of, rows))?;
-        let mut place = OnGpu {
-            trainer: self,
-            n_rows,
+        // With several parts, the cuts say which rows of a leaf each of them has.
+        let (nodes, leaves, cuts) = match self.parts.len() {
+            1 => {
+                let mut place = OnGpu {
+                    trainer: self,
+                    n_rows,
+                };
+                let (nodes, leaves) = tree.grow_in(&mut place);
+                (nodes, leaves, None)
+            }
+            _ => {
+                let rows: Vec<usize> = self.parts.iter().map(|p| p.n_rows).collect();
+                let mut place = OnGpus {
+                    cuts: Cuts::new(&rows),
+                    trainer: self,
+                };
+                let (nodes, leaves) = tree.grow_in(&mut place);
+                (nodes, leaves, Some(place.cuts))
+            }
         };
-        let (nodes, leaves) = tree.grow_in(&mut place);
         self.parts[0].end_speculation();
         let fitted = self.attempt(|t| match n_rows {
             0 => Ok((vec![(vec![0.0; t.parts[0].dims], None)], vec![0.0])),
-            // The only part has all rows of every leaf.
             _ => {
-                let leaves = std::slice::from_ref(&leaves);
+                let leaves = match cuts {
+                    // The only part has all rows of every leaf.
+                    None => vec![leaves],
+                    Some(cuts) => by_part(&cuts, &leaves, t.parts.len())?,
+                };
                 fit_leaves(
                     &mut t.parts,
                     model,
@@ -110,12 +132,84 @@ impl Trainer {
                     draw.stage,
                     of,
                     &nodes,
-                    leaves,
+                    &leaves,
                 )
             }
         });
         let (fits, weights) = fitted?;
         Some((nodes, fits, weights))
+    }
+
+    /// The histogram of a leaf over all parts, on the lead. `rows[k]` are those that part `k` has of it.
+    fn histogram(&mut self, rows: &[Range<usize>]) -> Result<CudaSlice<i64>, DriverError> {
+        // Every part starts on its own before they are put together. Bound, as `?` may leave early.
+        let mut started = Vec::with_capacity(self.parts.len());
+        for (k, (part, rows)) in self.parts.iter_mut().zip(rows).enumerate() {
+            // The lead always has one, which without rows is all zeros.
+            if k > 0 && rows.is_empty() {
+                continue;
+            }
+            let from = address(&part.rows.slice(rows.clone()), &part.stream);
+            let sums = part.histogram(rows.clone(), from)?;
+            started.push((k, Bound::new(&part.stream, Some(sums))));
+        }
+        let mut others = started.split_off(1);
+        let (_, mut sums) = started.pop().expect("the lead has one");
+        let lead = &mut self.parts[0];
+        if !others.is_empty() {
+            let len = lead.histogram_len();
+            // SAFETY: every copy writes what is added of it before that.
+            let buffer = unsafe { lead.buffer(len) }?;
+            let mut carried = Bound::new(&lead.stream, Some(buffer));
+            let to = carried.value.as_mut().expect("it was just put there");
+            let into = sums.value.as_mut().expect("it was just put there");
+            for (_, other) in &others {
+                let from = other.value.as_ref().expect("it was just put there");
+                carry(
+                    &from.slice(..len),
+                    other.stream(),
+                    &mut to.slice_mut(..len),
+                    &lead.stream,
+                )?;
+                lead.add_sums(to, len, into)?;
+            }
+            lead.pool.extend(carried.value.take());
+        }
+        // `carry` has made their streams wait for the copies, so the buffers can be used again.
+        for (k, other) in &mut others {
+            self.parts[*k].pool.extend(other.value.take());
+        }
+        drop(others);
+        // Dropping those made their GPUs the ones of the thread.
+        self.parts[0].bind()?;
+        Ok(sums.value.take().expect("it was just put there"))
+    }
+
+    /// The best split over all of these leaves together, which the lead finds.
+    fn best_question(&mut self, leaves: &[&Hist], draw: &Draw) -> Option<Split> {
+        self.attempt(|t| t.parts[0].ask(leaves, draw).map_err(failed))?
+    }
+
+    /// What each of these leaves gains from `split`, as the lead finds it.
+    fn gains_of<const W: usize>(
+        &mut self,
+        tree: &Grower<W>,
+        leaves: &mut [&mut Hist],
+        split: Split,
+    ) -> Vec<Option<f64>> {
+        let found = self.attempt(|t| t.parts[0].answers(tree, leaves, split).map_err(failed));
+        let Some(found) = found else {
+            return vec![None; leaves.len()];
+        };
+        let gain = |(leaf, found): (&mut &mut Hist, Found)| {
+            leaf.left = found.left as usize;
+            (found.is_split != 0).then_some(found.gain)
+        };
+        leaves.iter_mut().zip(found).map(gain).collect()
+    }
+
+    fn take_back(&mut self, mut hist: Hist) {
+        self.parts[0].pool.extend(hist.sums.take());
     }
 
     /// Computes the gradients.
@@ -344,8 +438,7 @@ impl<const W: usize> Place<W> for OnGpu<'_> {
     }
 
     fn question(&mut self, _: &Grower<W>, leaves: &[&Hist], draw: &Draw) -> Option<Split> {
-        let trainer = &mut *self.trainer;
-        trainer.attempt(|t| t.parts[0].ask(leaves, draw).map_err(failed))?
+        self.trainer.best_question(leaves, draw)
     }
 
     fn gains(
@@ -354,21 +447,132 @@ impl<const W: usize> Place<W> for OnGpu<'_> {
         leaves: &mut [&mut Hist],
         split: Split,
     ) -> Vec<Option<f64>> {
-        let trainer = &mut *self.trainer;
-        let found = trainer.attempt(|t| t.parts[0].answers(tree, leaves, split).map_err(failed));
-        let Some(found) = found else {
-            return vec![None; leaves.len()];
-        };
-        let gain = |(leaf, found): (&mut &mut Hist, Found)| {
-            leaf.left = found.left as usize;
-            (found.is_split != 0).then_some(found.gain)
-        };
-        leaves.iter_mut().zip(found).map(gain).collect()
+        self.trainer.gains_of(tree, leaves, split)
     }
 
-    fn recycle(&mut self, mut hist: Hist) {
-        self.trainer.parts[0].pool.extend(hist.sums.take());
+    fn recycle(&mut self, hist: Hist) {
+        self.trainer.take_back(hist);
     }
+}
+
+/// The rows of one tree, over several parts. Histograms are put together on the lead, which searches them. Nothing
+/// is done ahead of time.
+struct OnGpus<'a> {
+    trainer: &'a mut Trainer,
+    cuts: Cuts,
+}
+
+impl<const W: usize> Place<W> for OnGpus<'_> {
+    type Hist = Hist;
+
+    fn n_rows(&self) -> usize {
+        self.trainer.parts.iter().map(|p| p.n_rows).sum()
+    }
+
+    fn spread(&mut self) -> f64 {
+        self.trainer.parts[0].spread
+    }
+
+    fn root(&mut self, _: &Grower<W>, draw: Option<Draw>) -> (Hist, Option<Split>) {
+        let rows = 0..Place::<W>::n_rows(self);
+        let cuts = &self.cuts;
+        let done = self.trainer.attempt(|t| {
+            let rows = cuts.rows(&rows).ok_or(LOST)?;
+            let sums = t.histogram(&rows).map_err(failed)?;
+            let found = match draw {
+                Some(_) => {
+                    let lead = &mut t.parts[0];
+                    lead.search(&sums, None, &[draw, None]).map_err(failed)?[0]
+                }
+                None => None,
+            };
+            Ok((sums, found))
+        });
+        let (sums, found) = done.map_or((None, None), |(sums, found)| (Some(sums), found));
+        hist(sums, found)
+    }
+
+    fn divide(&mut self, _: &Grower<W>, rows: Range<usize>, node: &Node, of: &Hist) -> usize {
+        let mid = rows.start + of.left;
+        let cuts = &mut self.cuts;
+        self.trainer.attempt(|t| {
+            let own = cuts.rows(&rows).ok_or(LOST)?;
+            // All parts count before any is waited for.
+            (t.parts.iter_mut().zip(&own))
+                .try_for_each(|(part, own)| part.count(node, own.clone()))
+                .map_err(failed)?;
+            let left = (t.parts.iter().zip(&own))
+                .map(|(part, own)| part.counted(own.clone()))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(failed)?;
+            if left.iter().sum::<usize>() != of.left {
+                return Err("the GPUs disagree about a split".into());
+            }
+            (t.parts.iter_mut().zip(own).zip(&left))
+                .try_for_each(|((part, own), &left)| part.divide_at(node, own, left))
+                .map_err(failed)?;
+            cuts.divide(&rows, &left).ok_or(LOST)?;
+            Ok(())
+        });
+        // Also after a failure, as the tree is grown to its end.
+        mid
+    }
+
+    fn children(
+        &mut self,
+        _: &Grower<W>,
+        rows: Range<usize>,
+        mut parent: Hist,
+        draws: [Option<Draw>; 2],
+    ) -> [(Hist, Option<Split>); 2] {
+        let cuts = &self.cuts;
+        let done = self.trainer.attempt(|t| {
+            let rows = cuts.rows(&rows).ok_or(LOST)?;
+            let own = t.histogram(&rows).map_err(failed)?;
+            let lead = &mut t.parts[0];
+            let found = lead
+                .search(&own, parent.sums.as_ref(), &draws)
+                .map_err(failed)?;
+            Ok((own, found))
+        });
+        match done {
+            Some((own, [a, b])) => [hist(Some(own), a), hist(parent.sums.take(), b)],
+            None => [hist(None, None), hist(None, None)],
+        }
+    }
+
+    fn question(&mut self, _: &Grower<W>, leaves: &[&Hist], draw: &Draw) -> Option<Split> {
+        self.trainer.best_question(leaves, draw)
+    }
+
+    fn gains(
+        &mut self,
+        tree: &Grower<W>,
+        leaves: &mut [&mut Hist],
+        split: Split,
+    ) -> Vec<Option<f64>> {
+        self.trainer.gains_of(tree, leaves, split)
+    }
+
+    fn recycle(&mut self, hist: Hist) {
+        self.trainer.take_back(hist);
+    }
+}
+
+/// The rows of every leaf in each of `parts` parts: `[part][leaf]`.
+fn by_part(
+    cuts: &Cuts,
+    leaves: &[Range<usize>],
+    parts: usize,
+) -> Result<Vec<Vec<Range<usize>>>, String> {
+    let mut by_part = vec![vec![]; parts];
+    for leaf in leaves {
+        let rows = cuts.rows(leaf).ok_or(LOST)?;
+        for (to, rows) in by_part.iter_mut().zip(rows) {
+            to.push(rows);
+        }
+    }
+    Ok(by_part)
 }
 
 fn hist(sums: Option<CudaSlice<i64>>, found: Option<(Split, usize)>) -> (Hist, Option<Split>) {

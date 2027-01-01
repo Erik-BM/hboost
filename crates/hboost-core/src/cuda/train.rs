@@ -146,6 +146,7 @@ struct Kernels {
     count_windows: CudaFunction,
     gather: CudaFunction,
     add_windows: CudaFunction,
+    add_sums: CudaFunction,
     class_terms: CudaFunction,
     gradients: CudaFunction,
     measure: CudaFunction,
@@ -172,6 +173,7 @@ impl Kernels {
             count_windows: histogram.load_function("count_windows")?,
             gather: histogram.load_function("gather_values")?,
             add_windows: histogram.load_function(&format!("add_windows_{width}"))?,
+            add_sums: histogram.load_function("add_sums")?,
             class_terms: plain("class_terms")?,
             gradients: by_width("gradients")?,
             measure: by_width("measure")?,
@@ -415,7 +417,7 @@ pub(super) struct Part {
     pub(super) bag: Option<CudaSlice<f32>>,
     /// The rows that the last tree of every model started with. They are often the same for the next one.
     first_rows: Vec<CudaSlice<u32>>,
-    n_rows: usize,
+    pub(super) n_rows: usize,
     pub(super) rows: CudaSlice<u32>,
     moved: CudaSlice<u32>,
     /// The rows of a leaf that `speculate` moves, which `rows` keeps in their order until the leaf is divided.
@@ -668,7 +670,7 @@ impl Part {
     }
 
     /// Makes the context of this part's GPU the one of the thread, which freeing its buffers needs.
-    fn bind(&self) -> Result<(), DriverError> {
+    pub(super) fn bind(&self) -> Result<(), DriverError> {
         self.stream.context().bind_to_thread()
     }
 
@@ -833,6 +835,45 @@ impl Part {
         }
     }
 
+    /// How many numbers a histogram of the tree has.
+    pub(super) fn histogram_len(&self) -> usize {
+        let columns = self.columns.as_ref().expect("a tree has begun");
+        let others = columns.cols.len() - columns.windowed;
+        (columns.windowed * self.window_bins + others * self.step_bins) * (self.width + 2)
+    }
+
+    /// A buffer for at least `len` numbers of a histogram, from the pool if the one on top is large enough.
+    ///
+    /// # Safety
+    ///
+    /// They have to be written before anything reads them.
+    pub(super) unsafe fn buffer(&mut self, len: usize) -> Result<CudaSlice<i64>, DriverError> {
+        // A buffer of the pool that is too small is freed before anything else is done here.
+        self.bind()?;
+        match self.pool.pop().filter(|b| b.len() >= len) {
+            Some(buffer) => Ok(buffer),
+            // SAFETY: the caller writes them.
+            None => unsafe { room(&self.stream, len) },
+        }
+    }
+
+    /// Starts to add the first `len` numbers of `from` to those of `to`.
+    pub(super) fn add_sums(
+        &self,
+        from: &CudaSlice<i64>,
+        len: usize,
+        to: &mut CudaSlice<i64>,
+    ) -> Result<(), DriverError> {
+        launch!(
+            self.stream,
+            self.kernels.add_sums,
+            blocks(len),
+            from,
+            &(len as u32),
+            to
+        )
+    }
+
     /// The histogram of these rows, which start at `from` on the GPU. Columns that are constant within a window
     /// come first.
     pub(super) fn histogram(
@@ -840,19 +881,18 @@ impl Part {
         rows: Range<usize>,
         from: u64,
     ) -> Result<CudaSlice<i64>, DriverError> {
-        // A buffer of the pool that is too small is freed before anything else is done here.
-        self.bind()?;
+        let len = self.histogram_len();
+        // SAFETY: set to zero on the next line.
+        let mut sums = unsafe { self.buffer(len) }?;
         let columns = self.columns.as_ref().expect("a tree has begun");
         let (values, windowed) = (self.width + 2, columns.windowed);
         let others = columns.cols.len() - windowed;
-        let len = (windowed * self.window_bins + others * self.step_bins) * values;
-        let mut sums = match self.pool.pop().filter(|b| b.len() >= len) {
-            Some(buffer) => buffer,
-            // SAFETY: set to zero on the next line.
-            None => unsafe { room(&self.stream, len) }?,
-        };
         let zero = || self.stream.memset_zeros(&mut sums.slice_mut(..len));
         clock::span(&self.stream, Cpu::Start, Some("set to zero"), zero)?;
+        // One of several parts may have none of a leaf, and CUDA refuses to start no blocks.
+        if rows.is_empty() {
+            return Ok(sums);
+        }
 
         let own = Entries {
             rows: from,
@@ -1209,26 +1249,44 @@ impl Part {
             self.divided = Some(entry);
             return Ok(());
         }
+        self.count_left(&question, rows.clone())?;
+        self.move_rows(&question, rows, left)
+    }
+
+    /// Starts to count the rows of a leaf that go left, one number for each block.
+    fn count_left(&mut self, question: &Question, rows: Range<usize>) -> Result<(), DriverError> {
         let (n, chunk) = (rows.len() as u32, CHUNK as u32);
         let blocks = (rows.len().div_ceil(CHUNK), 1);
-        let from: CudaView<u32> = self.rows.slice(rows.clone());
+        let from: CudaView<u32> = self.rows.slice(rows);
         launch!(
             self.stream,
             self.kernels.count_left,
             blocks,
             &*self.bins,
-            &question,
+            question,
             &from,
             &n,
             &chunk,
             &mut self.counts
-        )?;
+        )
+    }
+
+    /// Starts to move the rows of a leaf, which `count_left` has counted.
+    fn move_rows(
+        &mut self,
+        question: &Question,
+        rows: Range<usize>,
+        left: usize,
+    ) -> Result<(), DriverError> {
+        let (n, chunk) = (rows.len() as u32, CHUNK as u32);
+        let blocks = (rows.len().div_ceil(CHUNK), 1);
+        let from: CudaView<u32> = self.rows.slice(rows.clone());
         launch!(
             self.stream,
             self.kernels.move_rows,
             blocks,
             &*self.bins,
-            &question,
+            question,
             &from,
             &n,
             &chunk,
@@ -1240,6 +1298,45 @@ impl Part {
         let mut to = self.rows.slice_mut(rows);
         let copy = || self.stream.memcpy_dtod(&moved, &mut to);
         clock::span(&self.stream, Cpu::Start, Some("copy within"), copy)
+    }
+
+    /// The question of a node for one of several parts, whose slots are those of its own table.
+    fn own_question(&self, node: &Node) -> Question {
+        let table = self.table.as_ref();
+        let table = table.expect("one of several parts has its own table");
+        question(table, self.steps, node)
+    }
+
+    /// Starts to count the rows that the part has of a leaf and that `node` sends left.
+    pub(super) fn count(&mut self, node: &Node, rows: Range<usize>) -> Result<(), DriverError> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        self.count_left(&self.own_question(node), rows)
+    }
+
+    /// Waits for `count` of these rows, and adds up what its blocks found.
+    pub(super) fn counted(&self, rows: Range<usize>) -> Result<usize, DriverError> {
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let counts = download(&self.stream, &self.counts)?;
+        // The blocks behind those of these rows have numbers of other leaves.
+        let own = &counts[..rows.len().div_ceil(CHUNK)];
+        Ok(own.iter().map(|&c| c as usize).sum())
+    }
+
+    /// Starts to move the rows that the part has of a leaf, of which `count` found `left` to go left.
+    pub(super) fn divide_at(
+        &mut self,
+        node: &Node,
+        rows: Range<usize>,
+        left: usize,
+    ) -> Result<(), DriverError> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        self.move_rows(&self.own_question(node), rows, left)
     }
 
     /// The addresses of histograms, on the GPU.
