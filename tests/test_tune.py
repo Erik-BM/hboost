@@ -303,6 +303,46 @@ def test_the_default_score_is_the_loss_of_the_model_that_is_kept():
         np.testing.assert_allclose(scores(own), scores(mse), rtol=1e-5)
 
 
+QUANTILES = dict(objective="quantile", quantiles=[0.1, 0.5, 0.9], early_stopping_rounds=5)
+
+
+def test_tune_refits_every_quantile_with_its_own_rounds():
+    X, y, _ = windows()
+    model = small(n_estimators=40, early_stopping_per_output=True, **QUANTILES)
+    result = tune(model, X, y, method="grid", space=LEAVES, cv=3)
+    rounds = result.best_params_["rounds_per_output"]
+    np.testing.assert_array_equal(result.best_model_.best_rounds_, rounds)
+    best = min(result.trials_, key=lambda t: t["score"])
+    assert np.shape(best["rounds_per_output"]) == (3, 1, 3)
+    np.testing.assert_array_equal(rounds, np.rint(np.mean(best["rounds_per_output"], axis=0)))
+    assert result.best_params_["n_estimators"] == max(np.max(rounds), 1)
+    assert result.best_params_["early_stopping_rounds"] == 0
+    again = small(**model.get_params()).set_params(**result.best_params_).fit(X, y)
+    np.testing.assert_array_equal(again.predict(X), result.best_model_.predict(X))
+
+
+def test_the_default_score_is_the_loss_of_every_output_at_its_own_round():
+    X, y, _ = windows()
+    model = small(n_estimators=40, early_stopping_per_output=True, **QUANTILES)
+    given = dict(method="grid", space={"max_leaves": [4]}, cv=FOLD, refit=False)
+    own, pinball = (tune(model, X, y, scoring=how, **given) for how in (None, "pinball"))
+    assert len(set(np.ravel(own.trials_[0]["rounds_per_output"]))) > 1
+    np.testing.assert_allclose(scores(own), scores(pinball), rtol=1e-6)
+
+
+@pytest.mark.parametrize(
+    "model, space",
+    [
+        (small(rounds_per_output=[[1] * 1]), None),
+        (small(), {"rounds_per_output": [None, [[1]]]}),
+    ],
+)
+def test_tune_refuses_rounds_per_output(model, space):
+    X, y, _ = windows()
+    with pytest.raises(ValueError, match="rounds_per_output"):
+        tune(model, X, y, n_trials=1, space=space)
+
+
 def test_the_first_score_is_minimised_and_the_others_reported():
     X, y, _ = windows()
 

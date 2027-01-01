@@ -196,6 +196,12 @@ class HBoost:
     early_stopping_rounds
         0 disables it. Without an ``eval_set``, the latest ``validation_fraction`` of the windows is held
         out and training windows whose targets overlap it are dropped.
+    rounds_per_output
+        The rounds of every output, of shape ``(n_targets, n_quantiles)``, with a last axis of 1 without
+        ``quantiles``, such as ``best_rounds_`` of another model. Training takes the largest of them, at most
+        ``n_estimators``, and after its own rounds the trees add nothing to an output. With the rounds that
+        ``early_stopping_per_output`` found, training on the same data gives the same model again. It cannot
+        be used with ``early_stopping_rounds``, ``budget``, ``neighbors``, a chain of targets or ``drop_rate``.
     early_stopping_per_output
         With ``early_stopping_rounds``, every target and quantile stops at its own best round, judged by its
         loss over the whole horizon; the classes of a target stop together. Training goes on while any of them
@@ -216,8 +222,8 @@ class HBoost:
     n_rounds_
         Number of boosting rounds kept.
     best_rounds_
-        With ``early_stopping_per_output``, the number of rounds behind every output, of shape
-        ``(n_targets, n_quantiles)``, with a last axis of 1 for classes. None without it.
+        With ``early_stopping_per_output`` or ``rounds_per_output``, the number of rounds behind every output,
+        of shape ``(n_targets, n_quantiles)``, with a last axis of 1 for classes. None without them.
     n_trees_
         Number of trees, which differs from ``n_rounds_`` for ``strategy="causal"`` and for a chain
         of targets.
@@ -284,6 +290,7 @@ class HBoost:
         max_drop: int = 50,
         early_stopping_rounds: int = 0,
         early_stopping_per_output: bool = False,
+        rounds_per_output: Any = None,
         validation_fraction: float = 0.1,
         seed: int = 0,
         n_jobs: int = 0,
@@ -371,6 +378,8 @@ class HBoost:
         if table and self.normalize != "none":
             raise ValueError("normalize needs windows with a past, not a table")
         squeeze = np.ndim(y) == (1 if table else 2)
+        if self.rounds_per_output is not None and budget is not None:
+            raise ValueError("rounds_per_output fixes the number of rounds, so it takes no budget")
         if calibrate < 0 or calibrate != int(calibrate):
             raise ValueError(f"calibrate must be a number of windows, got {calibrate}")
         if calibrate and not (self._labels or self.objective == "quantile"):
@@ -471,6 +480,8 @@ class HBoost:
         self.evals_result_ = losses
         start = model.start_loss
         self._start_loss = None if start is None else start * units[1]
+        kept = model.kept_loss
+        self._kept_loss = None if kept is None else kept * units[1]
         self.n_trees_ = self._model.n_trees
         self.n_rounds_ = self._model.n_rounds
         self.n_train_, self.n_validation_ = counts
@@ -754,6 +765,7 @@ class HBoost:
         new |= {"chain_targets": True, "nonnegative_gaps": False, "line_trim": 0.0, "device": "cpu"}
         new |= {"drop_rate": 0.0, "max_drop": 50}
         new["early_stopping_per_output"] = False
+        new["rounds_per_output"] = None
         new["_calibration"] = None
         state = new | {"boost_from": self._defaults()["boost_from"]} | state
         if "_model" in state:
@@ -803,6 +815,22 @@ class HBoost:
         start = constant(self.boost_from, self.normalize, transform)
         return start if isinstance(start, str) else {"value": start}
 
+    def _core_rounds(self, n_targets: int) -> list[int]:
+        """``rounds_per_output`` as the core takes it: output after output, or nothing."""
+        if self.rounds_per_output is None:
+            return []
+        quantiles = self.objective == "quantile" and not self._labels
+        shape = (n_targets, len(self.quantiles) if quantiles else 1)
+        try:
+            rounds = np.asarray(self.rounds_per_output, float)
+        except ValueError:  # Rows of different lengths.
+            rounds = None
+        if rounds is None or rounds.shape != shape:
+            raise ValueError(f"rounds_per_output must have shape {shape}, got {self.rounds_per_output!r}")
+        if not ((rounds >= 0) & (rounds == np.floor(rounds)) & np.isfinite(rounds)).all():
+            raise ValueError(f"rounds_per_output must hold whole numbers from 0, got {self.rounds_per_output!r}")
+        return [int(r) for r in rounds.ravel()]
+
     def _core_params(self, n_targets: int) -> dict[str, Any]:
         objective = self._core_objective()
         baseline: Any = self.baseline
@@ -840,6 +868,7 @@ class HBoost:
         ).split()
         params = {name: _plain(getattr(self, name)) for name in same}
         return params | {
+            "rounds_per_output": self._core_rounds(n_targets),
             "objective": objective,
             "baseline": baseline,
             "boost_from": self._core_start(),

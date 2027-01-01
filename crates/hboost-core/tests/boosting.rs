@@ -554,6 +554,53 @@ fn early_stopping_keeps_only_the_best_rounds() {
 }
 
 #[test]
+fn rounds_per_output_give_the_model_that_early_stopping_kept() {
+    let (n, t) = (200, 4);
+    let x = Windows::new(noise(n * t, 15), 1, n, t, t).unwrap();
+    let y = noise(n * 2, 16);
+    let ex = Windows::new(noise(n * t, 17), 1, n, t, t).unwrap();
+    let ey = noise(n * 2, 18);
+    let data = |x, y| FitData {
+        n_targets: 2,
+        ..data(x, y, 1)
+    };
+    let p = Params {
+        n_estimators: 100,
+        learning_rate: 0.3,
+        early_stopping_rounds: 5,
+        early_stopping_per_output: true,
+        ..Params::default()
+    };
+    let kept = fit(&p, &data(&x, &y), Some(&data(&ex, &ey)), &mut quiet()).unwrap();
+    let again = Params {
+        early_stopping_rounds: 0,
+        early_stopping_per_output: false,
+        rounds_per_output: kept.best_rounds().to_vec(),
+        ..p.clone()
+    };
+    let refit = fit(&again, &data(&x, &y), Some(&data(&ex, &ey)), &mut quiet()).unwrap();
+    assert_eq!(refit.best_rounds(), kept.best_rounds());
+    assert_eq!(
+        refit.predict(&ex, None).unwrap(),
+        kept.predict(&ex, None).unwrap()
+    );
+    assert_eq!(refit.kept_loss(), None);
+
+    // With squared errors, the loss of the model that is kept is that of its forecasts.
+    let pred = kept.predict(&ex, None).unwrap();
+    let mse = pred.iter().zip(&ey).map(|(p, y)| f64::from(p - y).powi(2));
+    let mse = mse.sum::<f64>() / ey.len() as f64;
+    let loss = kept.kept_loss().unwrap();
+    assert!((loss / mse - 1.0).abs() < 1e-5 || (loss / (0.5 * mse) - 1.0).abs() < 1e-5);
+
+    let short = Params {
+        rounds_per_output: vec![1],
+        ..again
+    };
+    assert!(fit(&short, &data(&x, &y), None, &mut quiet()).is_err());
+}
+
+#[test]
 fn callback_can_stop_training() {
     let x = Windows::new(noise(100, 19), 1, 100, 1, 1).unwrap();
     let y = noise(100, 20);

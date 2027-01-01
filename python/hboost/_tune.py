@@ -48,7 +48,8 @@ class TuneResult:
     trials_
         One dictionary per finished trial, in order: ``"params"``; ``"score"``, the mean over the splits, and
         ``"fold_scores"``, one per split; ``"scores"``, the mean of every metric in ``scoring``;
-        ``"rounds"``, the boosting rounds in every split; and ``"seconds"``.
+        ``"rounds"``, the boosting rounds in every split; and ``"seconds"``. With
+        ``early_stopping_per_output``, also ``"rounds_per_output"``, the ``best_rounds_`` of every split.
     """
 
     best_params_: dict[str, Any]
@@ -87,7 +88,9 @@ def tune(
         An ``HBoost``, ``HBoostClassifier`` or ``HBoostExceedance``. Its ``n_estimators`` is the most rounds a
         trial may take, and more in proportion if a trial has a smaller ``learning_rate``. Its
         ``early_stopping_rounds``, or 50 without one, grows in the same way. With many inputs,
-        ``colsample_gain=0.2`` makes trials with a larger ``colsample`` faster.
+        ``colsample_gain=0.2`` makes trials with a larger ``colsample`` faster. With
+        ``early_stopping_per_output``, every output of the best model gets its mean best round over the splits,
+        as ``rounds_per_output`` in ``best_params_``. The model itself must not have that parameter.
     X, y, X_future, sample_weight
         Windows in time order, as in ``HBoost.fit``.
     method
@@ -102,7 +105,8 @@ def tune(
     scoring
         What to minimise: the name of a metric or a function. The function gets the true targets of the test
         windows, as they are in ``y``, and what ``model.predict`` returns for them, and returns a number.
-        Default: the loss that the model trains with.
+        Default: the loss that the model trains with, with ``early_stopping_per_output`` that of every output at
+        its own best round.
 
         Metrics are ``"mae"``, ``"mse"``, ``"rmse"``, ``"mape"``, ``"smape"`` and ``"wape"``; ``"pinball"`` for
         quantiles; ``"log_loss"``, ``"brier"`` and ``"error_rate"`` for classes, the first two also for
@@ -168,7 +172,7 @@ def tune(
                 raise _OutOfTime
 
         scores: list[dict[str, float]] = []
-        kept = []
+        kept, per_output = [], []
         for train, test in folds:
             in_time()
             known = {k: None if a is None else a[train] for k, a in data.items()}
@@ -176,13 +180,13 @@ def tune(
             held_out = (X[test], y[test], ahead, weight)
             trial.fit(X[train], y[train], **known, eval_set=held_out, callback=in_time)
             kept.append(trial.n_rounds_)
+            if trial.early_stopping_per_output:
+                per_output.append(trial.best_rounds_.tolist())
             inputs = {"X": X[test], "X_future": ahead}
             values = {}
             for name, metric in metrics.items():
                 if metric is None:
-                    # Early stopping keeps no tree at all if none of them helps.
-                    losses, last = trial.evals_result_["eval"], trial.n_rounds_ - 1
-                    values[name] = losses[last] if last >= 0 else trial._start_loss
+                    values[name] = trial._kept_loss
                 elif isinstance(metric, str):
                     values[name] = _metrics.score(metric, trial, inputs, y[test], weight)
                 else:
@@ -197,7 +201,7 @@ def tune(
             "scores": means,
             "rounds": kept,
             "seconds": time.perf_counter() - start,
-        }
+        } | ({"rounds_per_output": per_output} if per_output else {})
 
     own = {name: _plain(base[name]) for name in ranges}
     trials: list[dict[str, Any]] = []
@@ -223,10 +227,12 @@ def tune(
             break
 
     best = min(trials, key=lambda t: t["score"])
-    chosen = best["params"] | {
-        "n_estimators": max(round(float(np.mean(best["rounds"]))), 1),
-        "early_stopping_rounds": 0,
-    }
+    chosen = best["params"] | {"early_stopping_rounds": 0}
+    if "rounds_per_output" in best:
+        rounds = np.rint(np.mean(best["rounds_per_output"], axis=0)).astype(int)
+        chosen |= {"n_estimators": max(int(rounds.max()), 1), "rounds_per_output": rounds.tolist()}
+    else:
+        chosen["n_estimators"] = max(round(float(np.mean(best["rounds"]))), 1)
     fitted = type(model)(**base | chosen).fit(X, y, **data) if refit else None
     return TuneResult(chosen, best["score"], fitted, trials)
 
@@ -279,8 +285,10 @@ def _ranges(model: HBoost, method: str, space: Mapping[str, Any] | None) -> dict
     unknown = space.keys() - model.get_params().keys()
     if unknown:
         raise ValueError(f"unknown parameters in space: {', '.join(sorted(unknown))}")
-    if model.early_stopping_per_output:
-        raise ValueError("tune refits with a number of rounds, so it takes no early_stopping_per_output")
+    if model.rounds_per_output is not None or "rounds_per_output" in space:
+        raise ValueError(
+            "every trial stops early, so tune takes no rounds_per_output, neither on the model nor in space"
+        )
     if "early_stopping_rounds" in space:
         raise ValueError("early_stopping_rounds cannot be in space, since every trial stops early")
     out = {name: _values(name, given) for name, given in space.items()}

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+New: `rounds_per_output` gives every target and quantile its own number of rounds, such as the `best_rounds_` of a model with `early_stopping_per_output`, to train on all windows without early stopping. `tune` now takes `early_stopping_per_output` and returns the rounds in `best_params_`. Without these two, models and forecasts are unchanged.
+
 New: `calibrate` corrects quantile forecasts by their errors on the latest windows, so that a range that should hold 80% of the targets does so on new data too.
 
 New: `fit(..., calibrate=n)` holds out the latest `n` windows and corrects all later forecasts by what was seen there: the quantiles of a quantile model, or the class probabilities of `HBoostClassifier` and `HBoostExceedance`. Without it, models and forecasts are unchanged.

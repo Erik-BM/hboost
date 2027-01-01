@@ -366,6 +366,12 @@ fn the_gpu_does_the_same_as_the_cpu() {
 }
 
 #[test]
+fn the_gpu_does_the_same_with_rounds_per_output() {
+    let params = with(|p| (p.objective, p.rounds_per_output) = (quantiles(), vec![12, 0, 5]));
+    compare_all(&Series::new(3000, 48, 6), &[("rounds per output", params)]);
+}
+
+#[test]
 fn the_gpu_does_the_same_with_weights_and_missing_targets() {
     compare_all(&Series::new(3000, 48, 6).uneven(2), &cases());
 }

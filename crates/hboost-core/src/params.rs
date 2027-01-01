@@ -185,6 +185,10 @@ pub struct Params {
     /// add nothing to it. Only with `early_stopping_rounds`.
     #[serde(default)]
     pub early_stopping_per_output: bool,
+    /// The rounds of every output, in the order of `Model::best_rounds`, without early stopping:
+    /// later trees add nothing to it. Empty gives every output all rounds.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rounds_per_output: Vec<usize>,
     pub seed: u64,
 }
 
@@ -236,6 +240,7 @@ impl Default for Params {
             max_drop: default_max_drop(),
             early_stopping_rounds: 0,
             early_stopping_per_output: false,
+            rounds_per_output: vec![],
             seed: 0,
         }
     }
@@ -341,6 +346,34 @@ impl Params {
             !self.early_stopping_per_output || self.drop_rate == 0.0,
             "early_stopping_per_output cannot be used with drop_rate"
         );
+        if !self.rounds_per_output.is_empty() {
+            let q = match &self.objective {
+                Objective::Classes { .. } => 1,
+                other => other.n_quantiles(),
+            };
+            ensure!(
+                self.rounds_per_output.len() == k * q,
+                "rounds_per_output needs {} numbers, got {}",
+                k * q,
+                self.rounds_per_output.len()
+            );
+            ensure!(
+                self.early_stopping_rounds == 0,
+                "rounds_per_output takes the place of early stopping; set early_stopping_rounds=0"
+            );
+            ensure!(
+                self.neighbors == (0, 0),
+                "rounds_per_output cannot be used with neighbors"
+            );
+            ensure!(
+                !self.chain || k == 1,
+                "rounds_per_output cannot be used with a chain of targets; set chain_targets=False"
+            );
+            ensure!(
+                self.drop_rate == 0.0,
+                "rounds_per_output cannot be used with drop_rate"
+            );
+        }
         if let Some(lags) = &self.lags {
             ensure!(
                 lags.iter().all(|&l| l < t),
