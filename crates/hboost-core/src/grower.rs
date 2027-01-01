@@ -58,6 +58,20 @@ pub(crate) struct Table {
     /// The values behind the past and future `bins`, position by position; empty without linear
     /// leaves or extrapolation.
     raw: Arc<Vec<f32>>,
+    /// Steps of a past and of a future window, 0 without one.
+    #[cfg(any(test, feature = "cuda"))]
+    lengths: [usize; 2],
+}
+
+/// The rows of some windows of a table, with only the inputs that they read.
+#[cfg(any(test, feature = "cuda"))]
+#[allow(dead_code)] // Until T3.
+pub(crate) struct TablePart {
+    /// Its `bins` and `raw` are empty, and its anchors are only those of the first two windows:
+    /// it is there for `line` and `n_rows`.
+    pub table: Table,
+    pub bins: Vec<u8>,
+    pub raw: Vec<f32>,
 }
 
 /// One channel's bins and, if kept, its values.
@@ -169,7 +183,99 @@ impl Table {
             anchors: Arc::new(anchors),
             n_rows,
             rows_per_window: l.rows_per_window,
+            #[cfg(any(test, feature = "cuda"))]
+            lengths: [l.x.length, l.future.map_or(0, |f| f.length)],
         }
+    }
+
+    /// The part of the table that holds `windows`, whose first row becomes row 0.
+    #[cfg(any(test, feature = "cuda"))]
+    #[allow(dead_code)] // Until T3.
+    pub fn part(&self, windows: Range<usize>) -> TablePart {
+        let rows_per_window = self.rows_per_window;
+        // A table of one window has no second one to tell the stride, and needs none.
+        let stride = |anchor: usize| {
+            let a = &self.anchors[anchor];
+            a.get(rows_per_window)
+                .map_or(0, |&second| (second - a[0]) as usize)
+        };
+        let (past_stride, future_stride) = (stride(LAST_OBSERVED), stride(FIRST_FUTURE));
+        let positions = |stride: usize, length: usize| {
+            windows.start * stride..(windows.end - 1) * stride + length
+        };
+        let past_positions = positions(past_stride, self.lengths[0]);
+        let future_positions = positions(future_stride, self.lengths[1]);
+
+        let size = |channels: &[Option<usize>], positions: &Range<usize>| {
+            channels.iter().flatten().count() * positions.len()
+        };
+        let n_values = size(&self.past, &past_positions) + size(&self.future, &future_positions);
+        let step_end = self.forecasts.map_or(self.bins.len(), |f| f.start);
+        let mut bins: Vec<u8> = Vec::with_capacity(n_values + step_end - self.steps);
+        let mut raw = Vec::with_capacity(if self.raw.is_empty() { 0 } else { n_values });
+        let mut cut = |channels: &[Option<usize>], positions: Range<usize>| {
+            let mut one = |start: usize| {
+                let from = start + positions.start..start + positions.end;
+                let at = bins.len();
+                bins.extend_from_slice(&self.bins[from.clone()]);
+                if !self.raw.is_empty() {
+                    raw.extend_from_slice(&self.raw[from]);
+                }
+                at
+            };
+            channels.iter().map(|c| c.map(&mut one)).collect::<Vec<_>>()
+        };
+        let past = cut(&self.past, past_positions);
+        let future = cut(&self.future, future_positions);
+        let steps = bins.len();
+        bins.extend_from_slice(&self.bins[self.steps..step_end]);
+
+        let forecasts = self.forecasts.map(|f| {
+            let start = bins.len();
+            let block = f.padded * windows.len();
+            for output in self.bins[f.start..].chunks_exact(f.block) {
+                bins.extend_from_slice(&output[windows.start * f.padded..][..block]);
+            }
+            Forecasts { start, block, ..f }
+        });
+
+        let first = windows.start * rows_per_window;
+        let kept = windows.len().min(2) * rows_per_window;
+        let anchors = self
+            .anchors
+            .iter()
+            .enumerate()
+            .map(|(a, all)| {
+                let shift = match a {
+                    OWN_STEP => 0,
+                    FIRST_FUTURE | OWN_FUTURE => windows.start * future_stride,
+                    // The anchor of the forecasts comes last.
+                    _ => match self.forecasts {
+                        Some(f) if a == self.anchors.len() - 1 => windows.start * f.padded,
+                        _ => windows.start * past_stride,
+                    },
+                };
+                all[first..first + kept]
+                    .iter()
+                    .map(|&v| v - shift as u32)
+                    .collect()
+            })
+            .collect();
+
+        let table = Table {
+            bins: Vec::new(),
+            past,
+            future,
+            steps,
+            seasons: self.seasons.clone(),
+            anchors: Arc::new(anchors),
+            n_rows: windows.len() * rows_per_window,
+            rows_per_window,
+            forecasts,
+            raw: Arc::new(Vec::new()),
+            lengths: self.lengths,
+        };
+        TablePart { table, bins, raw }
     }
 
     pub fn n_rows(&self) -> usize {
