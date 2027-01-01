@@ -1731,3 +1731,223 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod part_tests {
+    use super::*;
+
+    const LENGTH: usize = 30;
+    const HORIZON: usize = 24;
+    const OUTPUTS: usize = 2;
+
+    /// A table to take parts of, and the columns it can be asked for.
+    struct Case {
+        table: Table,
+        cols: Vec<Column>,
+        n: usize,
+        x_stride: usize,
+        future_stride: Option<usize>,
+        rows_per_window: usize,
+        neighbors: (usize, usize),
+        raw: bool,
+    }
+
+    /// Channels with a bin and a value of their own at every position, so that a wrong one shows.
+    fn channels(rows: usize, first: usize, raw: bool) -> Vec<Option<Binned>> {
+        let one = |c: usize| {
+            let bins = (0..rows).map(|p| ((7 * p + 13 * c) % 251) as u8).collect();
+            let values = (0..if raw { rows } else { 0 })
+                .map(|p| (100_000 * c + p) as f32)
+                .collect();
+            Some((bins, values))
+        };
+        // The middle one is not binned.
+        vec![one(first), None, one(first + 1)]
+    }
+
+    fn cases() -> Vec<Case> {
+        let mut cases = vec![];
+        let strides = [
+            (1, Some(1)),
+            (24, Some(24)),
+            (LENGTH, Some(HORIZON)),
+            (3, Some(7)),
+            (1, None),
+            (24, None),
+            (LENGTH, None),
+        ];
+        for (x_stride, future_stride) in strides {
+            for n in [1, 9] {
+                for rows_per_window in [1, HORIZON] {
+                    for (seasons, neighbors, raw) in [
+                        (vec![], (0, 0), false),
+                        (vec![1, 3, 24], (0, 0), true),
+                        (vec![], (2, 1), true),
+                        (vec![7, 24], (2, 1), false),
+                    ] {
+                        let windows = |length: usize, stride: usize| {
+                            let rows = (n - 1) * stride + length;
+                            Windows::new(vec![0.0; rows], 1, n, length, stride).unwrap()
+                        };
+                        let x = windows(LENGTH, x_stride);
+                        let future = future_stride.map(|s| windows(HORIZON, s));
+                        let layout = Layout {
+                            x: &x,
+                            future: future.as_ref(),
+                            horizon: HORIZON,
+                            rows_per_window,
+                            seasons: &seasons,
+                            neighbors,
+                            outputs: OUTPUTS,
+                        };
+                        let past = channels(x.n_rows(), 0, raw);
+                        let ahead = future
+                            .as_ref()
+                            .map_or(vec![], |f| channels(f.n_rows(), 2, raw));
+                        let mut table = Table::new(layout, past, ahead);
+                        // Training fills these; here every byte of the blocks differs from its neighbours.
+                        if let Some(start) = table.forecasts.as_ref().map(|f| f.start) {
+                            for (k, b) in table.bins[start..].iter_mut().enumerate() {
+                                *b = (k % 251) as u8;
+                            }
+                        }
+
+                        let mut cols = vec![Column::Step];
+                        for channel in [0, 2] {
+                            for lag in [0, 1, LENGTH as u32 - 1] {
+                                cols.push(Column::Past { channel, lag });
+                            }
+                            cols.extend(seasons.iter().map(|&s| Column::Seasonal {
+                                channel,
+                                season: s as u32,
+                            }));
+                            if future.is_some() {
+                                cols.push(Column::FutureAligned { feature: channel });
+                                for step in [0, 5, HORIZON as u32 - 1] {
+                                    cols.push(Column::Future {
+                                        feature: channel,
+                                        step,
+                                    });
+                                }
+                            }
+                        }
+                        if neighbors != (0, 0) {
+                            for output in 0..OUTPUTS as u32 {
+                                for offset in [-2, -1, 0, 1] {
+                                    cols.push(Column::Forecast { output, offset });
+                                }
+                            }
+                        }
+                        cases.push(Case {
+                            table,
+                            cols,
+                            n,
+                            x_stride,
+                            future_stride,
+                            rows_per_window,
+                            neighbors,
+                            raw,
+                        });
+                    }
+                }
+            }
+        }
+        cases
+    }
+
+    /// Parts at the start, middle and end, of one window and of all.
+    fn parts(n: usize) -> Vec<Range<usize>> {
+        if n == 1 {
+            return std::iter::once(0..1).collect();
+        }
+        vec![0..n, 0..3, 3..6, 6..n, 2..4, 0..1, 4..5, n - 1..n]
+    }
+
+    impl Case {
+        fn name(&self, windows: &Range<usize>) -> String {
+            format!(
+                "windows {windows:?} of {}, strides {} and {:?}, {} rows per window, neighbours {:?}, raw {}",
+                self.n,
+                self.x_stride,
+                self.future_stride,
+                self.rows_per_window,
+                self.neighbors,
+                self.raw,
+            )
+        }
+    }
+
+    #[test]
+    fn a_part_of_a_table_reads_what_the_whole_does() {
+        for case in cases() {
+            let (table, rows_per_window) = (&case.table, case.rows_per_window);
+            for windows in parts(case.n) {
+                let name = case.name(&windows);
+                let part = table.part(windows.clone());
+                assert_eq!(
+                    part.table.n_rows(),
+                    windows.len() * rows_per_window,
+                    "{name}"
+                );
+                for &col in &case.cols {
+                    let (first, stride, period) = part.table.line(col);
+                    let slot = table.slot(col);
+                    for row in 0..part.table.n_rows() {
+                        let (i, h) = (row / rows_per_window, row % rows_per_window);
+                        let at = first + i * stride + h % period;
+                        let whole = windows.start * rows_per_window + row;
+                        assert_eq!(
+                            part.bins[at],
+                            table.bin(slot, whole),
+                            "{col:?}, row {row}, {name}"
+                        );
+                        // Only channels have values behind their bins.
+                        if case.raw && !matches!(col, Column::Step | Column::Forecast { .. }) {
+                            assert_eq!(
+                                part.raw[at],
+                                table.value(slot, whole),
+                                "{col:?}, row {row}, {name}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_part_of_a_table_only_holds_its_windows() {
+        for case in cases() {
+            for windows in parts(case.n) {
+                let name = case.name(&windows);
+                let part: TablePart = case.table.part(windows.clone());
+                let n = windows.len();
+                // A table of one window has no stride.
+                let span = |stride: usize| if case.n == 1 { 0 } else { (n - 1) * stride };
+                // Two binned channels of each kind.
+                let past = 2 * (span(case.x_stride) + LENGTH);
+                let future = case.future_stride.map_or(0, |s| 2 * (span(s) + HORIZON));
+                let forecasts = if case.neighbors == (0, 0) {
+                    0
+                } else {
+                    let padded = case.neighbors.0 + HORIZON + case.neighbors.1;
+                    OUTPUTS * padded * n
+                };
+                assert_eq!(
+                    part.bins.len(),
+                    past + future + HORIZON + forecasts,
+                    "{name}"
+                );
+                let raw = if case.raw { past + future } else { 0 };
+                assert_eq!(part.raw.len(), raw, "{name}");
+
+                assert!(part.table.bins.is_empty(), "{name}");
+                assert!(part.table.raw.is_empty(), "{name}");
+                assert_eq!(part.table.anchors.len(), case.table.anchors.len(), "{name}");
+                for anchor in part.table.anchors.iter() {
+                    assert_eq!(anchor.len(), n.min(2) * case.rows_per_window, "{name}");
+                }
+            }
+        }
+    }
+}
