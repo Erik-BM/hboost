@@ -132,4 +132,25 @@ score is the loss with each at its own best round, and `best_params_` holds thei
 a little too good, so keep the latest windows aside to measure how good the model is. With a budget in seconds the result
 depends on the speed of the machine, and training the best model comes on top.
 
+**Staged search.** With many windows, most trials can run on a few of them:
+
+```python
+result = tune(HBoost(strategy="step"), X, y, X_future=X_future, n_trials=50, screen=0.1, finalists=10)
+```
+
+All 50 trials run on about a tenth of the training and test windows of every split, then the best 10 of them on all.
+Only those 10 can win, and the rounds of the best model come from their runs. `screen` is at most 0.2. Windows are
+taken every `k` steps, with `k` at least `1 / screen` and sharing no factor with 168, so that hours and weekdays stay
+mixed (11 for `screen=0.1`); of a table, random rows. While screening, `min_samples_leaf`, `min_leaf_weight`,
+`lambda_l1`, `lambda_l2`, `min_split_gain` and a `subsample_block` of your own shrink with the data; `trials_` holds
+the values as you would use them.
+
+In `trials_`, `share` tells the two stages apart, and a score of one stage is not comparable with one of the other.
+`n_trials` counts the screened trials, so there are up to `finalists` runs more. With a `budget`, screening gets half
+of it, and its first trial and the first finalist always finish.
+
+Screening can rank parameters differently from a full run, so the result may be worse than that of a full search. It
+saves the most time where training takes most of it, and little on small data. With
+`early_stopping_per_output=True`, every target needs data in the thinned test windows too.
+
 `tune` does not take a `Thief` or an `Ensembler`; tune their `HBoost` and pass it on.

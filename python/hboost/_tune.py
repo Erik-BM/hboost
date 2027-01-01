@@ -50,6 +50,7 @@ class TuneResult:
         ``"fold_scores"``, one per split; ``"scores"``, the mean of every metric in ``scoring``;
         ``"rounds"``, the boosting rounds in every split; and ``"seconds"``. With
         ``early_stopping_per_output``, also ``"rounds_per_output"``, the ``best_rounds_`` of every split.
+        ``"share"`` is the share of the windows that the run had, 1.0 unless it was a run of ``screen``.
     """
 
     best_params_: dict[str, Any]
@@ -74,6 +75,8 @@ def tune(
     refit: bool = True,
     seed: int = 0,
     verbose: bool = False,
+    screen: float | None = None,
+    finalists: int = 10,
 ) -> TuneResult:
     """Search for the parameters of ``model`` that give the lowest score in cross-validation.
 
@@ -128,6 +131,16 @@ def tune(
         For the search. The model has its own.
     verbose
         Print every trial.
+    screen
+        A share of the windows, at most 0.2. All trials first run on this share of the training and test windows
+        of every split, then the best ``finalists`` of them on all, and only those can win. Windows are taken
+        every ``k`` steps, where ``k`` is at least ``1 / screen`` and shares no factor with 168, so that hours and
+        weekdays stay mixed; of a table, random rows. While screening, ``min_samples_leaf``, ``min_leaf_weight``,
+        ``lambda_l1``, ``lambda_l2``, ``min_split_gain`` and a ``subsample_block`` of your own shrink with the
+        data. ``n_trials`` counts the runs of screening, and screening gets half of ``budget``; its first run and
+        the first finalist always finish. Default: every trial runs on all windows.
+    finalists
+        With ``screen``, how many of the best parameters run on all windows.
     """
     if not isinstance(model, HBoost):
         raise TypeError(
@@ -140,7 +153,13 @@ def tune(
         raise ValueError(f"method {method!r} needs n_trials, a budget in seconds, or both")
     if n_trials is not None and (not isinstance(n_trials, Integral) or n_trials < 1):
         raise ValueError(f"n_trials must be a positive number, got {n_trials!r}")
+    if screen is not None and not (isinstance(screen, Real) and 0 < screen <= 0.2):
+        raise ValueError(f"screen must be a share of the windows above 0 and at most 0.2, got {screen!r}")
+    if not isinstance(finalists, Integral) or finalists < 1:
+        raise ValueError(f"finalists must be a positive number, got {finalists!r}")
     end = math.inf if budget is None else _budget.deadline(budget)
+    # When the search method ends: screening leaves half the time to the finalists.
+    stop = end if screen is None or budget is None else end - budget / 2
     X, y = np.asarray(X), np.asarray(y)
     data = {"X_future": X_future, "sample_weight": sample_weight}
     data = {k: None if a is None else np.asarray(a) for k, a in data.items()}
@@ -155,8 +174,14 @@ def tune(
     if isinstance(model, HBoostClassifier) and not isinstance(model, HBoostExceedance):
         fixed = model._declared(y)  # Early splits may lack classes that come later.
 
-    def run(params: dict[str, Any], end: float) -> dict[str, Any]:
-        """Cross-validate one set of parameters."""
+    k, screened = 1, folds
+    if screen is not None:
+        k = _spacing(screen)
+        rng = np.random.default_rng(seed) if X.ndim == 2 else None  # Only a table has random rows.
+        screened = [(_thinned(train, k, rng), _thinned(test, k, rng)) for train, test in folds]
+
+    def run(params: dict[str, Any], end: float, k: int = 1) -> dict[str, Any]:
+        """Cross-validate one set of parameters, on every ``k``-th window if ``k`` is above 1."""
         start = time.perf_counter()
         trial = type(model)(**base | fixed | params)
         slower = 1.0
@@ -166,6 +191,8 @@ def tune(
         rounds = max(rounds, trial.n_estimators)
         patience = math.ceil(round((trial.early_stopping_rounds or _PATIENCE) * slower, 6))
         trial.set_params(n_estimators=rounds, early_stopping_rounds=patience)
+        if k > 1:
+            trial.set_params(**_shrunk(trial, 1 / k))
 
         def in_time(*_: Any) -> None:
             if time.perf_counter() >= end:
@@ -173,12 +200,20 @@ def tune(
 
         scores: list[dict[str, float]] = []
         kept, per_output = [], []
-        for train, test in folds:
+        for train, test in folds if k == 1 else screened:
             in_time()
             known = {k: None if a is None else a[train] for k, a in data.items()}
             ahead, weight = (None if a is None else a[test] for a in data.values())
             held_out = (X[test], y[test], ahead, weight)
-            trial.fit(X[train], y[train], **known, eval_set=held_out, callback=in_time)
+            try:
+                trial.fit(X[train], y[train], **known, eval_set=held_out, callback=in_time)
+            except ValueError as e:
+                if k == 1 or "evaluation" not in str(e):
+                    raise
+                raise ValueError(
+                    f"{e}; screen={screen} keeps one window in {k}, which may have left a target without data "
+                    "in the test windows: pass a larger screen, or none"
+                ) from e
             kept.append(trial.n_rounds_)
             if trial.early_stopping_per_output:
                 per_output.append(trial.best_rounds_.tolist())
@@ -200,33 +235,58 @@ def tune(
             "fold_scores": [s[first] for s in scores],
             "scores": means,
             "rounds": kept,
+            "share": 1 / k,
             "seconds": time.perf_counter() - start,
         } | ({"rounds_per_output": per_output} if per_output else {})
 
     own = {name: _plain(base[name]) for name in ranges}
     trials: list[dict[str, Any]] = []
+
+    def record(trial: dict[str, Any]) -> None:
+        trials.append(trial)
+        if verbose:
+            share = "" if trial["share"] == 1 else f"  (share {trial['share']:.3g})"
+            print(f"[{len(trials)}] {trial['score']:.6g}  {trial['params']}{share}")
+
     search = {"tpe": _tpe, "random": _random, "grid": _grid}[method](ranges, own, seed)
     params = next(search)
     while True:
         try:
-            trials.append(run(params, end if trials else math.inf))
+            last = run(params, stop if trials else math.inf, k)
         except _OutOfTime:
             break
-        last = trials[-1]
-        if len(trials) == 1 and last["score"] == math.inf:
+        if screen is None and not trials and last["score"] == math.inf:
             raise ValueError(
                 f"the score of the model as it is must be a finite number, got {last['fold_scores']}"
             )
-        if verbose:
-            print(f"[{len(trials)}] {last['score']:.6g}  {params}")
-        if len(trials) == n_trials or time.perf_counter() >= end:
+        record(last)
+        if len(trials) == n_trials or time.perf_counter() >= stop:
             break
         try:
             params = search.send(last["score"])
         except StopIteration:
             break
 
-    best = min(trials, key=lambda t: t["score"])
+    full = trials
+    if screen is not None:
+        # Screened scores only say which parameters go on; the search never sees those of full runs.
+        ranked = sorted((t for t in trials if t["score"] < math.inf), key=lambda t: t["score"])
+        if not ranked:
+            raise ValueError(
+                f"no screened trial has a finite score; the model as it is got {trials[0]['fold_scores']}"
+            )
+        different = {repr(sorted(t["params"].items())): t["params"] for t in ranked}
+        full = []
+        for params in list(different.values())[:finalists]:
+            try:
+                full.append(run(params, end if full else math.inf))
+            except _OutOfTime:
+                break
+            record(full[-1])
+        if all(t["score"] == math.inf for t in full):
+            raise ValueError(f"no finalist has a finite score, the first one got {full[0]['fold_scores']}")
+
+    best = min(full, key=lambda t: t["score"])
     chosen = best["params"] | {"early_stopping_rounds": 0}
     if "rounds_per_output" in best:
         rounds = np.rint(np.mean(best["rounds_per_output"], axis=0)).astype(int)
@@ -239,6 +299,37 @@ def tune(
 
 class _OutOfTime(Exception):
     """Ends the training of a trial that the budget has no time for."""
+
+
+def _spacing(screen: float) -> int:
+    """The steps between the windows of screening: at least ``1 / screen``, and with no factor in common with
+    the hours of a week."""
+    k = math.ceil(round(1 / screen, 6))
+    while math.gcd(k, 168) > 1:
+        k += 1
+    return k
+
+
+def _thinned(index: Any, k: int, rng: np.random.Generator | None) -> Any:
+    """One in ``k`` of the windows, evenly spaced so that they stay views of one series, or with ``rng`` as many
+    random rows of a table, in order."""
+    if rng is None:
+        return slice(index.start, index.stop, k) if isinstance(index, slice) else index[::k]
+    rows = np.arange(index.start, index.stop) if isinstance(index, slice) else index
+    return rows[np.sort(rng.choice(len(rows), math.ceil(len(rows) / k), replace=False))]
+
+
+def _shrunk(model: HBoost, share: float) -> dict[str, Any]:
+    """The parameters that are compared with sums over rows, scaled to a share of the data. Values that the
+    model refuses stay as they are."""
+    out = {}
+    for name in ("min_samples_leaf", "min_leaf_weight", "lambda_l1", "lambda_l2", "min_split_gain"):
+        value = getattr(model, name)
+        out[name] = value * share if value > 0 else value
+    for name in ("min_samples_leaf", "subsample_block"):  # Whole numbers, of which at least 1 is left.
+        value = getattr(model, name)
+        out[name] = max(round(value * share), 1) if value > 0 else value
+    return out
 
 
 @dataclass(frozen=True)

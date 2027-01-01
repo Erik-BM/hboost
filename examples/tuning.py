@@ -39,6 +39,8 @@ result = tune(
     method="tpe",  # or "random" or "grid"
     n_trials=6,  # at most 6 runs ...
     budget=20,  # ... or 20 seconds, whichever ends first; one of the two is enough
+    screen=0.2,  # run them on a fifth of the windows, which gets half the time ...
+    finalists=2,  # ... and then the best 2 on all windows
     scoring=["mae", cost],  # minimise the first, report the others
     cv=list(rolling_origin_splits(len(X), n_splits=3, test_size=30, horizon=24, stride=24)),
     space={
