@@ -1,6 +1,7 @@
 //! What everything on the GPU needs: a connection to it, buffers, and a way to start kernels.
 
 use super::clock::{self, Cpu};
+use super::Gpus;
 use crate::grower::{Column, Table};
 use cudarc::driver::sys;
 use cudarc::driver::{
@@ -51,22 +52,38 @@ pub(super) fn scale(max: f64, limit: f64) -> f64 {
     f64::from_bits((limit / max).to_bits() & !((1 << (f64::MANTISSA_DIGITS - 1)) - 1))
 }
 
-/// The first GPU, if it is new enough.
-pub(super) fn connect() -> Result<Arc<CudaContext>, String> {
+/// The GPUs that `gpus` names, in ascending order, if all of them are there and new enough.
+pub(super) fn connect(gpus: Gpus) -> Result<Vec<Arc<CudaContext>>, String> {
     // cudarc panics without a driver.
     // SAFETY: loading the library of the driver has no preconditions.
     if !unsafe { sys::is_culib_present() } {
         return Err("found no NVIDIA driver".into());
     }
-    let context = CudaContext::new(0).map_err(|e| format!("found no NVIDIA GPU: {e}"))?;
-    let (major, minor) = context.compute_capability().map_err(failed)?;
-    if (major, minor) < (7, 5) {
-        let name = context.name().map_err(failed)?;
+    let none = |e: DriverError| format!("found no NVIDIA GPU: {e}");
+    let count = CudaContext::device_count().map_err(none)? as usize;
+    // Without any GPU, connecting to one says why.
+    let numbers: Vec<usize> = match gpus {
+        Gpus::All => (0..count.max(1)).collect(),
+        Gpus::These(bits) => (0..64).filter(|&n| bits >> n & 1 == 1).collect(),
+    };
+    if let Some(n) = numbers.iter().find(|&&n| count > 0 && n >= count) {
+        let s = if count == 1 { "" } else { "s" };
         return Err(format!(
-            "{name} is too old: it needs compute capability 7.5, and has {major}.{minor}"
+            "found {count} NVIDIA GPU{s}, so there is no cuda:{n}"
         ));
     }
-    Ok(context)
+    let one = |n: usize| {
+        let context = CudaContext::new(n).map_err(none)?;
+        let (major, minor) = context.compute_capability().map_err(failed)?;
+        if (major, minor) < (7, 5) {
+            let name = context.name().map_err(failed)?;
+            return Err(format!(
+                "{name} is too old: it needs compute capability 7.5, and has {major}.{minor}"
+            ));
+        }
+        Ok(context)
+    };
+    numbers.into_iter().map(one).collect()
 }
 
 /// Starts blocks of `THREADS`, or of as many threads as given. The arguments follow the kernel.

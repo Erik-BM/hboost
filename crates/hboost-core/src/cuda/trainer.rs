@@ -5,13 +5,13 @@ use super::cuts::Cuts;
 use super::device::{address, bound, carry, connect, download, failed, scale, Bound, CHUNK};
 use super::leaves::fit_leaves;
 use super::train::{question, Found, Held, Hist, Part};
-use super::{Gpus, Start, Tuning};
+use super::{Start, Tuning};
 use crate::binning::Binner;
 use crate::booster::Model;
 use crate::grower::{Draw, Grower, Node, Place, Split, Table, Tree};
 use crate::leaves::LeafFit;
 use crate::sampling;
-use cudarc::driver::{CudaSlice, DeviceRepr, DriverError};
+use cudarc::driver::{CudaContext, CudaSlice, DeviceRepr, DriverError};
 use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::Arc;
@@ -51,19 +51,39 @@ fn wait<T: DeviceRepr>(
 
 impl Trainer {
     pub fn new(start: Start, tuning: Tuning) -> Result<Self, String> {
-        if tuning.gpus != Gpus::These(1) {
-            return Err("training on several GPUs is not there yet".into());
-        }
-        let mut kept = start.kept.lock();
-        let held = match kept.take() {
-            Some(held) => held,
-            None => Held::new(connect()?).map_err(failed)?,
-        };
-        let held = kept.insert(held);
+        let contexts = connect(tuning.gpus)?;
         let n_windows = start.table.n_rows() / start.targets.steps;
-        let part = Part::new(held, &start, 0..n_windows, tuning).map_err(failed)?;
+        // Every part has a window, unless there is none at all.
+        let n_parts = (contexts.len() * tuning.parts).min(n_windows).max(1);
+        // The GPU and the windows of every part. The parts of one GPU follow each other.
+        let wanted: Vec<(&Arc<CudaContext>, Range<usize>)> = (0..n_parts)
+            .map(|k| {
+                let windows = n_windows * k / n_parts..n_windows * (k + 1) / n_parts;
+                (&contexts[k * contexts.len() / n_parts], windows)
+            })
+            .collect();
+
+        let mut kept = start.kept.lock();
+        // What is not used again is freed first, which makes room for the rest.
+        kept.retain(|held| {
+            let used = |(c, w): &(&Arc<CudaContext>, Range<usize>)| held.is_for(c.ordinal(), w);
+            wanted.iter().any(used)
+        });
+        let mut old = std::mem::take(&mut *kept);
+        let mut parts = Vec::with_capacity(n_parts);
+        for (context, windows) in wanted {
+            let at = old
+                .iter()
+                .position(|held| held.is_for(context.ordinal(), &windows));
+            kept.push(match at {
+                Some(at) => old.swap_remove(at),
+                None => Held::new(Arc::clone(context), windows.clone()).map_err(failed)?,
+            });
+            let held = kept.last_mut().expect("it was just put there");
+            parts.push(Part::new(held, &start, windows, tuning).map_err(failed)?);
+        }
         Ok(Self {
-            parts: vec![part],
+            parts,
             total: start.total,
             rows: vec![Arc::default(); start.folds + 1],
             error: None,

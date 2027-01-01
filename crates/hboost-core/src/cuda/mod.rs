@@ -76,7 +76,6 @@ pub(crate) struct Tuning {
     pub tallies: usize,
     pub gpus: Gpus,
     /// The parts of the rows on each GPU. Only tests make it more than one.
-    #[allow(dead_code)] // Until T6.
     pub parts: usize,
 }
 

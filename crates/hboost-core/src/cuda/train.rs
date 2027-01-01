@@ -191,36 +191,40 @@ impl Kernels {
     }
 }
 
-/// What trainings on the same table share on the GPU.
+/// What trainings on the same table share on the GPUs, for every part.
 #[derive(Default)]
-pub(crate) struct Kept(Mutex<Option<Held>>);
+pub(crate) struct Kept(Mutex<Vec<Held>>);
 
 impl Kept {
-    pub(super) fn lock(&self) -> MutexGuard<'_, Option<Held>> {
+    pub(super) fn lock(&self) -> MutexGuard<'_, Vec<Held>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Gives it all up.
     pub fn clear(&self) {
-        *self.lock() = None;
+        self.lock().clear();
     }
 
-    /// Whether the inputs are still on the GPU.
+    /// Whether the inputs of every part are still on its GPU.
     #[cfg(test)]
     pub(super) fn holds_inputs(&self) -> bool {
-        self.lock()
-            .as_ref()
-            .is_some_and(|held| held.inputs.is_some())
+        let held = self.lock();
+        !held.is_empty() && held.iter().all(|h| h.inputs.is_some())
     }
 }
 
 /// The bins of a table and the values behind them, as the GPU has them.
 type Inputs = (Arc<CudaSlice<u8>>, Arc<CudaSlice<f32>>);
 
-/// What stays on the GPU between two fits. Dropping it binds the context to the thread, which may not be the one
+/// What stays on the GPU of one part between two fits. Dropping it binds the context to the thread, which may not be the one
 /// that trained, as freeing `inputs` needs that.
 pub(super) struct Held {
     context: Arc<CudaContext>,
+    /// The part that this is for: its GPU and its windows among all.
+    ordinal: usize,
+    windows: Range<usize>,
+    /// The table of the part, so that it is not cut again. None if the part is the whole table.
+    table: Option<Table>,
     /// For every width of the sketch that was asked for.
     kernels: Vec<(usize, Arc<Kernels>)>,
     leaf_kernels: Arc<LeafKernels>,
@@ -235,13 +239,24 @@ impl Drop for Held {
 }
 
 impl Held {
-    pub(super) fn new(context: Arc<CudaContext>) -> Result<Self, DriverError> {
+    pub(super) fn new(
+        context: Arc<CudaContext>,
+        windows: Range<usize>,
+    ) -> Result<Self, DriverError> {
         Ok(Self {
+            ordinal: context.ordinal(),
+            windows,
+            table: None,
             leaf_kernels: Arc::new(LeafKernels::load(&context)?),
             kernels: vec![],
             inputs: None,
             context,
         })
+    }
+
+    /// Whether this is for a part with these windows on this GPU.
+    pub(super) fn is_for(&self, ordinal: usize, windows: &Range<usize>) -> bool {
+        self.ordinal == ordinal && self.windows == *windows
     }
 
     fn kernels(&mut self, width: usize) -> Result<Arc<Kernels>, DriverError> {
@@ -480,8 +495,14 @@ impl Part {
         } = start;
         let steps = targets.steps;
         let n_windows = whole.n_rows() / steps;
-        let part = (windows != (0..n_windows)).then(|| whole.part(windows.clone()));
-        let table = part.as_ref().map_or(whole, |p| &p.table);
+        // A part of the table is cut when its inputs have to be copied. They are not read otherwise.
+        let cut = (windows != (0..n_windows) && held.inputs.is_none())
+            .then(|| whole.part(windows.clone()));
+        if let Some(cut) = &cut {
+            held.table = Some(cut.table.clone());
+        }
+        let own_table = held.table.clone();
+        let table = own_table.as_ref().unwrap_or(whole);
         // Where the rows of the part are among those of the whole.
         let (first, n) = (windows.start * steps, windows.len() * steps);
         let mine = first..first + n;
@@ -546,7 +567,7 @@ impl Part {
 
         let kernels = held.kernels(width)?;
         // `neighbors` write the bins of the forecasts into them.
-        let (all_bins, all_raw) = match &part {
+        let (all_bins, all_raw) = match &cut {
             Some(part) => (&part.bins[..], &part.raw[..]),
             None => (whole.bins(), whole.raw()),
         };
@@ -559,7 +580,7 @@ impl Part {
         Ok(Self {
             first_window: windows.start,
             n_windows,
-            table: part.map(|p| p.table),
+            table: own_table,
             kernels,
             leaf_kernels: Arc::clone(&held.leaf_kernels),
             max_shared: max_shared as usize,
