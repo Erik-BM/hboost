@@ -12,7 +12,7 @@ Setup, checks, single tests, pull requests and releases are in the contributing 
 - `crates/hboost-core`: the algorithm, in Rust without Python dependencies.
 - `crates/hboost-py`: a thin PyO3 layer, `hboost._core`. Keep logic and validation out of it.
 - `python/hboost`: the public interface, and everything that happens to the data before and after the trees.
-- `packages/cuda`: the package `hboost-cuda`, which is `hboost-py` with the feature `cuda`. `_device.py` chooses between the two.
+- `packages/cuda`: the package `hboost-cuda`, which is `hboost-py` with the feature `cuda`. `_device.py` chooses between the two, and reads which GPUs `device` names.
 
 Parameters go from Python to Rust as JSON, which `Params` in `params.rs` reads. It refuses unknown fields.
 
@@ -50,10 +50,13 @@ targets belong to which tree of a round, and `objective.rs` holds the losses.
   step added to all later ones (`Causal`). Most code in `booster.rs` depends on it, so test a change with all three.
 - Splits are searched on a random projection of the gradients, whose width `W` (`sketch_dim`) is a const generic. Leaf
   values use every output.
-- With the feature `cuda`, `Trainer` in `cuda/train.rs` does whole rounds on the GPU, for every loss and strategy. `train.cu`, `histogram.cu` and `leaves.cu` repeat the
+- With the feature `cuda`, `Trainer` in `cuda/trainer.rs` does whole rounds on the GPU, for every loss and strategy. `train.cu`, `histogram.cu` and `leaves.cu` repeat the
   gradients, split search, leaves and `add_stage` of the CPU: change both together. A new loss, parameter or kind of column needs its place there too, and a
   line in the cases of `cuda/tests.rs`. The structs in `common.h` and the `.cu` files mirror those in Rust. Without the feature, `cuda/absent.rs` stands in. CI has no GPU.
-- `Grower` decides which leaves to split through the trait `Place`, which hides whether rows and histograms are on the CPU (`Local`) or the GPU.
+- `Trainer` splits the windows into one `Part` (`cuda/train.rs`) on every GPU. Histograms are added up on the first, sums of floats on the CPU.
+  Start the work of all parts before waiting for any, and bind the context of a part before anything of it is dropped. Tests with
+  several parts on one GPU (`Tuning::parts`) do not show a missing bind. `benchmarks/kaggle_several_gpus.py` tests two GPUs.
+- `Grower` decides which leaves to split through the trait `Place`, which hides whether rows and histograms are on the CPU (`Local`) or on one GPU (`OnGpu`) or several (`OnGpus`).
 - `leaves.rs` adds up the outputs of a leaf in blocks of eight, but quantiles one by one. How many are in a block must not
   change a sum, bit for bit.
 - Every tree of a round draws from an `Rng::stream` of its own, so that no step depends on how many follow it.

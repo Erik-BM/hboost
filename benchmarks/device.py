@@ -1,6 +1,7 @@
-"""Time training on the CPU or on an NVIDIA GPU, on synthetic hourly series.
+"""Time training on the CPU or on NVIDIA GPUs, on synthetic hourly series.
 
-    python benchmarks/device.py --device cpu|cuda --strategy trajectory|step|causal|recursive --objective l2|l1 --windows N --rounds R
+    python benchmarks/device.py --device cpu|cuda|cuda:0,1|... --strategy trajectory|step|causal|recursive
+        --objective l2|l1 --windows N --rounds R
 
 Prints one line of JSON. ``rounds_s`` are the seconds of all rounds but the first, so without preparing the data
 or copying it to the GPU, and ``fit_s`` those of the whole ``fit``. Run it a few times on an idle machine and keep
@@ -57,7 +58,7 @@ def gpu() -> str | None:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
+    parser.add_argument("--device", default="cpu")
     parser.add_argument("--strategy", choices=["trajectory", "step", "causal", "recursive"], default="trajectory")
     parser.add_argument("--objective", choices=["l2", "l1"], default="l2")
     parser.add_argument("--windows", type=int, default=100_000)

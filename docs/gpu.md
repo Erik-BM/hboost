@@ -13,10 +13,44 @@ model = HBoost(device="cuda").fit(X, y, X_future=X_future)
 ```
 
 It needs 64-bit Linux on x86, a GPU of the Turing generation (2018) or newer and driver 525 or newer. The CUDA toolkit is not
-needed. With several GPUs, the first one is used; the environment variable `CUDA_VISIBLE_DEVICES` chooses another one.
+needed. With several GPUs, `device="cuda"` is the first one; [others can be chosen](#several-gpus).
 
 `HBoostClassifier`, `HBoostExceedance`, `Thief`, `Ensembler` and `tune` train on the GPU too if their model says so, and every
 loss, strategy and parameter works.
+
+## Several GPUs
+
+`device` says which GPUs train:
+
+| `device` | Trains on |
+|---|---|
+| `"cpu"` | no GPU (the default) |
+| `"cuda"` | the first GPU |
+| `"cuda:1"` | the second one |
+| `"cuda:0,1"` | the first two, together |
+| `"cuda:all"` | every GPU, together |
+
+The numbers go up to 63 and are those of CUDA, which leaves out what `CUDA_VISIBLE_DEVICES` hides and numbers the fastest GPU
+first. Set `CUDA_DEVICE_ORDER=PCI_BUS_ID` to number them as `nvidia-smi` does. `fit` raises `RuntimeError` for a GPU that is not
+there, and never trains on fewer GPUs than asked for.
+
+```python
+model = HBoost(device="cuda:0,1").fit(X, y, X_future=X_future)
+```
+
+With several GPUs, one `fit` splits the windows between them in equal shares, and each GPU holds the inputs, targets and forecasts
+of its own windows. So data that is too large for one GPU can fit on several. The GPUs add up their histograms for every split, on
+the first of them, which then chooses it. Preparing the data still happens on the CPU and needs as much memory as with one GPU.
+As the shares are equal, the slowest GPU sets the pace and the smallest one the limit. `Thief`, `Ensembler` and `tune` train their
+models one after another, each on all the GPUs of `device`.
+
+Few windows do not gain from more GPUs, and can train slower: the GPUs wait for each other, and copy histograms between them for
+every split.
+
+<!-- times on two GPUs: from the Kaggle run -->
+
+The same data, `seed` and GPUs give the same model every time. Another number of GPUs adds up the values of the leaves in another
+order, so they can differ in the last bits, and later trees can then differ too.
 
 ## When it pays off
 
@@ -69,7 +103,7 @@ python benchmarks/compare_devices.py --windows 100000
 
 The GPU rounds gradients to 18 bits, relative to the largest one. This can change the choice between two splits that are almost
 equally good, so forecasts can differ a little from those of the CPU, without being better or worse on average.
-Two trainings on the GPU with the same data and `seed` give the same model.
+Two trainings on the same GPUs with the same data and `seed` give the same model.
 
 A model does not remember where its trees come from: `predict`, `explain`, `save` and `load` run on the CPU, and work on machines
 without a GPU or `hboost-cuda`.
@@ -80,13 +114,15 @@ hBoost never changes to the CPU by itself. `fit` raises an error and leaves the 
 
 - `ImportError` if `hboost-cuda` is missing or has another version than `hboost`.
   `pip install --upgrade hboost hboost-cuda` installs the newest version of both.
-- `RuntimeError` if there is no driver or GPU, or if the GPU fails or runs out of memory during training. It holds
+- `RuntimeError` if there is no driver or GPU, if `device` names one that is not there, or if a GPU fails or runs out of memory
+  during training. A GPU holds, for its windows,
 
     - the series, with 5 bytes per value,
     - the targets, their weights and the forecasts, with 4 bytes each, and with `neighbors` six times the forecasts,
     - 8 bytes for each of `sketch_dim + 2` numbers per window, or with `strategy="step"` per window and step,
       and with `"recursive"` per [window of one step](strategies.md#recursive-forecasts).
       The default `sketch_dim="auto"` counts as 8 for trees of up to 8 outputs and as 4 for others,
-    - the sums of every leaf of a tree: with 576 inputs and otherwise default parameters, about 2 MB per leaf.
+    - the sums of every leaf of a tree: with 576 inputs and otherwise default parameters, about 2 MB per leaf. Of
+      [several GPUs](#several-gpus), only the first keeps these for every leaf. The others hold those of one leaf at a time.
 
 `examples/gpu.py` shows how to use the CPU instead [if there is no GPU](examples.md#training-on-a-gpu).

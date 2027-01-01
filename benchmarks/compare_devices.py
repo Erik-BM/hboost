@@ -1,6 +1,6 @@
 """Train the same models on the CPU and on an NVIDIA GPU, and check that they come out the same.
 
-    python benchmarks/compare_devices.py [--windows N] [--rounds R] [--only CASE ...]
+    python benchmarks/compare_devices.py [--device cuda|cuda:0,1|...] [--windows N] [--rounds R] [--only CASE ...]
 
 Every case trains on synthetic hourly series, as in device.py, and forecasts the latest windows, which training
 did not see. The columns are
@@ -19,6 +19,7 @@ difference is above its limit, or if the GPU does not give the same model twice.
 import argparse
 import sys
 import time
+from collections.abc import Iterator, Sequence
 
 import numpy as np
 from device import HORIZON, LOOKBACK, cpu, gpu, series
@@ -55,29 +56,18 @@ def train(kind: type[HBoost], params: dict, train_set: tuple, inputs: tuple) -> 
     return ends[-1] - ends[0], model.evals_result_["train"][-1], forecast, model.__getstate__()["_model"]
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--windows", type=int, default=100_000)
-    parser.add_argument("--rounds", type=int, default=50, help="a tenth of it for causal, which grows 24 trees in each")
-    parser.add_argument("--only", nargs="+", choices=CASES, default=list(CASES), metavar="CASE")
-    args = parser.parse_args()
-    if args.windows < 1000:
-        parser.error("--windows must be at least 1000")
-    if args.rounds < 20:
-        parser.error("--rounds must be at least 20")
-
-    n_test = args.windows // 10
-    past, known = series(args.windows + HORIZON + n_test)
+def cases(
+    n_windows: int, rounds: int, names: Sequence[str]
+) -> Iterator[tuple[str, type[HBoost], dict, tuple, tuple, np.ndarray]]:
+    """The model, its parameters, the data to train on, the inputs to forecast and their targets, for every case."""
+    n_test = n_windows // 10
+    past, known = series(n_windows + HORIZON + n_test)
     w = make_windows(past, LOOKBACK, HORIZON, targets=[0, 1], future=known)
-    first, last = slice(args.windows), slice(-n_test, None)  # Without targets in common.
+    first, last = slice(n_windows), slice(-n_test, None)  # Without targets in common.
     inputs = w.X[last], w.X_future[last]
     levels = np.quantile(w.y[first][..., 0], [1 / 3, 2 / 3])
-
-    print(f"{args.windows} windows, {args.rounds} rounds\nCPU: {cpu()}\nGPU: {gpu()}\n")
-    print(f"{'':22}{'cpu s':>8}{'gpu s':>8}{'faster':>8}{'loss':>10}{'error':>10}{'forecasts':>11}")
-    failed = False
-    for name in args.only:
-        params = {"n_estimators": args.rounds, **CASES[name]}
+    for name in names:
+        params = {"n_estimators": rounds, **CASES[name]}
         if params.get("strategy") == "causal":
             params["n_estimators"] //= 10
         kind, targets = HBoost, w.y[..., 0]
@@ -87,10 +77,28 @@ def main() -> None:
             targets = np.sort(w.y, axis=-1)
         # The forecasts of classes are their probabilities.
         y = np.eye(3)[targets[last]] if kind is HBoostClassifier else targets[last]
-        train_set = w.X[first], targets[first], w.X_future[first]
+        yield name, kind, params, (w.X[first], targets[first], w.X_future[first]), inputs, y
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--device", default="cuda", help="the GPUs that are compared with the CPU")
+    parser.add_argument("--windows", type=int, default=100_000)
+    parser.add_argument("--rounds", type=int, default=50, help="a tenth of it for causal, which grows 24 trees in each")
+    parser.add_argument("--only", nargs="+", choices=CASES, default=list(CASES), metavar="CASE")
+    args = parser.parse_args()
+    if args.windows < 1000:
+        parser.error("--windows must be at least 1000")
+    if args.rounds < 20:
+        parser.error("--rounds must be at least 20")
+
+    print(f"{args.windows} windows, {args.rounds} rounds\nCPU: {cpu()}\nGPU: {gpu()}\n")
+    print(f"{'':22}{'cpu s':>8}{'gpu s':>8}{'faster':>8}{'loss':>10}{'error':>10}{'forecasts':>11}")
+    failed = False
+    for name, kind, params, train_set, inputs, y in cases(args.windows, args.rounds, args.only):
         cpu_s, cpu_loss, cpu_forecast, _ = train(kind, params, train_set, inputs)
-        gpu_s, gpu_loss, gpu_forecast, trees = train(kind, params | {"device": "cuda"}, train_set, inputs)
-        again = train(kind, params | {"device": "cuda"}, train_set, inputs)[-1]
+        gpu_s, gpu_loss, gpu_forecast, trees = train(kind, params | {"device": args.device}, train_set, inputs)
+        again = train(kind, params | {"device": args.device}, train_set, inputs)[-1]
 
         def error(forecast: np.ndarray, quantiles: bool = "quantiles" in params, y: np.ndarray = y) -> float:
             middle = forecast[..., forecast.shape[-1] // 2] if quantiles else forecast
