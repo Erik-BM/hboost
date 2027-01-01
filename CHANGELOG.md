@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+`sketch_dim` is now `"auto"` by default: trees of up to 8 outputs search their splits exactly, with up to 8 dimensions instead of 4, and larger trees use 4 as before. The outputs of a tree are the quantiles or classes of every target, and with `strategy="trajectory"` of every step. So forecasts change where that is 5 to 8, such as with 5 quantiles and one step, or 5 to 8 classes, and training these takes longer. Pass `sketch_dim=4` for the old forecasts. Others are the same as before, and saved models keep their number.
+
 New: `calibrate` corrects quantile forecasts by their errors on the latest windows, so that a range that should hold 80% of the targets does so on new data too.
 
 New: `fit(..., calibrate=n)` holds out the latest `n` windows and corrects all later forecasts by what was seen there: the quantiles of a quantile model, or the class probabilities of `HBoostClassifier` and `HBoostExceedance`. Without it, models and forecasts are unchanged.

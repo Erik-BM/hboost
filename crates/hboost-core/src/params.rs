@@ -132,7 +132,8 @@ pub struct Params {
     /// Noise in the comparison of splits, relative to the spread of the gradients. It fades as the
     /// model grows.
     pub random_strength: f64,
-    /// Gradient dimensions used for split search (1, 2, 4, 8 or 16).
+    /// Gradient dimensions used for split search (1, 2, 4, 8 or 16). 0 picks 8 for trees of up to
+    /// 8 outputs, which searches them exactly, and 4 for others.
     pub sketch_dim: usize,
     /// Lags (0 = last observed step) usable in splits; `None` means all of them.
     pub lags: Option<Vec<usize>>,
@@ -324,7 +325,7 @@ impl Params {
             "line_trim must be in [0, 0.5)"
         );
         ensure!(
-            matches!(self.sketch_dim, 1 | 2 | 4 | 8 | 16),
+            matches!(self.sketch_dim, 0 | 1 | 2 | 4 | 8 | 16),
             "sketch_dim must be 1, 2, 4, 8 or 16"
         );
         // Both make later trees depend on values that stopping would take away.

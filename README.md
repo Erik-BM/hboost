@@ -66,8 +66,8 @@ on x86, a GPU from 2018 (Turing) or newer and driver 525 or newer, but no CUDA t
   known future input, the forecast step, or the latest value at the same phase of a season.
 - **One tree covers the horizon.** With `strategy="trajectory"` each leaf stores a whole
   `(T_out, K)` trajectory. Splits are searched on a small random projection of the gradients
-  (`sketch_dim`), so the search does not get slower as the horizon grows. Leaf values use every
-  output.
+  (`sketch_dim`), so the search does not get slower as the horizon grows. Trees of up to 8 outputs,
+  such as 5 quantiles of one step, are searched exactly by default. Leaf values use every output.
 - **Overlapping windows are stored once.** `make_windows` returns views, and the model bins the
   underlying series instead of every copy of it.
 - **Order is respected.** Early stopping holds out the latest windows and drops training windows

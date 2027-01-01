@@ -184,7 +184,10 @@ class HBoost:
         Noise added when splits are compared, relative to the spread of the gradients. It fades as the model
         grows.
     sketch_dim
-        Gradient dimensions used to search splits (1, 2, 4, 8 or 16). Leaf values always use every output.
+        Gradient dimensions used to search splits: 1, 2, 4, 8, 16 or ``"auto"``, which is 8 for trees of up
+        to 8 outputs, so that their splits are searched exactly, and 4 for trees with more. The outputs of a tree
+        are the quantiles or classes of every target, and with ``strategy="trajectory"`` of every step. Leaf
+        values always use every output.
     drop_rate
         Dropout of trees (DART), in [0, 1). The trees of every round are fitted without a random share of the
         earlier rounds, each left out with this chance, so that later trees lean less on particular ones. The new
@@ -255,7 +258,7 @@ class HBoost:
         colsample_split: float = 1.0,
         colsample_gain: float = 1.0,
         random_strength: float = 0.0,
-        sketch_dim: int = 4,
+        sketch_dim: int | str = "auto",
         lags: Sequence[int] | None = None,
         rolling_windows: Sequence[int] = (),
         rolling_stats: Sequence[str] = ("mean", "std"),
@@ -832,14 +835,21 @@ class HBoost:
         if balance is None:
             balance = n_series > 1 and not self._labels and self.objective != "mape"
 
+        sketch = self.sketch_dim
+        if isinstance(sketch, str) and sketch == "auto":
+            sketch = 0  # The core picks.
+        elif isinstance(sketch, str) or sketch == 0:
+            raise ValueError(f"sketch_dim must be 'auto', 1, 2, 4, 8 or 16, got {sketch!r}")
+
         same = (
             "strategy n_estimators learning_rate grow_policy max_leaves max_depth min_samples_leaf "
             "min_leaf_weight lambda_l1 lambda_l2 min_split_gain max_bins subsample subsample_block "
-            "bagging_temperature colsample colsample_split colsample_gain random_strength sketch_dim "
+            "bagging_temperature colsample colsample_split colsample_gain random_strength "
             "early_stopping_rounds early_stopping_per_output seed extrapolate linear_leaves line_trim drop_rate max_drop"
         ).split()
         params = {name: _plain(getattr(self, name)) for name in same}
         return params | {
+            "sketch_dim": _plain(sketch),
             "objective": objective,
             "baseline": baseline,
             "boost_from": self._core_start(),
