@@ -529,6 +529,7 @@ fn repeat(series: &Series, cases: &[Case]) {
         shared: 4 << 10,
         searchers: 64,
         tallies: 20 << 10,
+        ..Tuning::default()
     };
     for (name, params) in cases {
         let run = |tuning| series.train(params, Some(tuning)).unwrap().0.to_json();

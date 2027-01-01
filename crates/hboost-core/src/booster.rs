@@ -1,5 +1,7 @@
 use crate::binning::Binner;
 use crate::channels::{aligned, BinnedChannel, BIN_SAMPLE};
+#[cfg(feature = "cuda")]
+use crate::cuda::Gpus;
 use crate::cuda::{Kept, Start, Trainer, Tuning};
 use crate::data::Windows;
 use crate::dropout::{scale, scaled, Dropout};
@@ -176,15 +178,27 @@ pub fn fit(
     })
 }
 
-/// Like `fit`, on the first NVIDIA GPU. The model may differ slightly, but is the same every time.
+/// How to train on the GPUs that `gpus` names, as `Gpus::of` reads it.
+#[cfg(feature = "cuda")]
+fn on_gpus(gpus: Option<&[u32]>) -> std::result::Result<Tuning, Failure> {
+    let gpus = Gpus::of(gpus).map_err(|e| Failure::Invalid(Error(e)))?;
+    Ok(Tuning {
+        gpus,
+        ..Tuning::default()
+    })
+}
+
+/// Like `fit`, on NVIDIA GPUs: the first one if `gpus` is `None`, all of them if it is empty, and
+/// otherwise those of these numbers. The model may differ slightly, but is the same every time.
 #[cfg(feature = "cuda")]
 pub fn fit_on_gpu(
     params: &Params,
     train: &FitData,
     eval: Option<&FitData>,
     on_round: &mut dyn FnMut(Progress) -> bool,
+    gpus: Option<&[u32]>,
 ) -> std::result::Result<Model, Failure> {
-    fit_with(params, train, eval, on_round, Some(Tuning::default()))
+    fit_with(params, train, eval, on_round, Some(on_gpus(gpus)?))
 }
 
 /// Like `fit`, from inputs that were prepared before. `train` and `eval` must hold those inputs.
@@ -210,8 +224,9 @@ pub fn fit_prepared_on_gpu(
     train: &FitData,
     eval: Option<&FitData>,
     on_round: &mut dyn FnMut(Progress) -> bool,
+    gpus: Option<&[u32]>,
 ) -> std::result::Result<Model, Failure> {
-    let gpu = Some(Tuning::default());
+    let gpu = Some(on_gpus(gpus)?);
     fit_prepared_with(params, prepared, train, eval, on_round, gpu)
 }
 

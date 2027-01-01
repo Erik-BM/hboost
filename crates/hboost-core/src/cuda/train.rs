@@ -6,7 +6,7 @@ use super::device::{
     address, blocks, connect, download, failed, launch, maybe, room, scale, upload, Slot, CHUNK,
 };
 use super::leaves::{Job, LeafKernels};
-use super::{Start, Tuning};
+use super::{Gpus, Start, Tuning};
 use crate::binning::Binner;
 use crate::booster::{Model, FOLDS};
 use crate::grower::{better, Column, Draw, Grower, Node, Place, Split, Table, Tree};
@@ -434,6 +434,9 @@ fn best(found: &[Found], draw: &Draw) -> Option<(Split, usize)> {
 
 impl Trainer {
     pub fn new(start: Start, tuning: Tuning) -> Result<Self, String> {
+        if tuning.gpus != Gpus::These(1) {
+            return Err("training on several GPUs is not there yet".into());
+        }
         let mut kept = start.kept.lock();
         let held = match kept.take() {
             Some(held) => held,

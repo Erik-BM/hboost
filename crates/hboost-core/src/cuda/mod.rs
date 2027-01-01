@@ -29,6 +29,33 @@ use crate::booster::Model;
 use crate::grower::Table;
 use crate::targets::Targets;
 
+/// The GPUs that train.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Gpus {
+    All,
+    /// Bit `i` stands for GPU `i`.
+    These(u64),
+}
+
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+impl Gpus {
+    /// The first one without a list, and all of them for an empty one.
+    pub fn of(numbers: Option<&[u32]>) -> Result<Self, String> {
+        match numbers {
+            None => Ok(Self::These(1)),
+            Some([]) => Ok(Self::All),
+            Some(numbers) => numbers
+                .iter()
+                .try_fold(0, |bits, &n| match 1u64.checked_shl(n) {
+                    Some(bit) => Ok(bits | bit),
+                    None => Err(format!("device can name GPUs up to 63, got {n}")),
+                })
+                .map(Self::These),
+        }
+    }
+}
+
 /// How the GPU does its work.
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 #[derive(Debug, Clone, Copy)]
@@ -39,6 +66,10 @@ pub(crate) struct Tuning {
     pub searchers: usize,
     /// Memory for finding quantiles in bytes. Those that do not fit in come later.
     pub tallies: usize,
+    pub gpus: Gpus,
+    /// The parts of the rows on each GPU. Only tests make it more than one.
+    #[allow(dead_code)] // Until T6.
+    pub parts: usize,
 }
 
 impl Default for Tuning {
@@ -47,6 +78,8 @@ impl Default for Tuning {
             shared: 8 << 10,
             searchers: 256,
             tallies: 64 << 20,
+            gpus: Gpus::These(1),
+            parts: 1,
         }
     }
 }

@@ -433,6 +433,7 @@ class HBoost:
         """
         end = None if budget is None else _budget.deadline(budget)
         core = _device.core(self.device)
+        gpus = _device.gpus(self.device)
         table = np.ndim(X) == 2
         if table and X_future is not None:
             raise ValueError("a table has no X_future; add its columns to X")
@@ -475,7 +476,8 @@ class HBoost:
                 params[signs] += [0] * (width - len(params[signs]))
 
         def train_core(changed: dict[str, Any], on_round: Callable[..., bool]) -> _core.Model:
-            return core.fit(json.dumps(params | changed), ready.core, self._threads(), on_round)
+            args = (json.dumps(params | changed), ready.core, self._threads(), on_round)
+            return core.fit(*args) if gpus is None else core.fit(*args, gpus)
 
         chosen: dict[str, Any] = {}
         another = lambda: True  # noqa: E731
