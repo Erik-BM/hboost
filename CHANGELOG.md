@@ -1,10 +1,10 @@
 # Changelog
 
-## Unreleased
-
-New: `tune(..., reuse=True)` prepares every split once and keeps the result, on a GPU too, for runs that differ only in parameters such as the learning rate or the size of trees. It saves the most where fits are short, and takes memory for every split. It is off by default, and the scores are the same with it.
+## 0.6.0
 
 `sketch_dim` is now `"auto"` by default: trees of up to 8 outputs search their splits exactly, with up to 8 dimensions instead of 4, and larger trees use 4 as before. The outputs of a tree are the quantiles or classes of every target, and with `strategy="trajectory"` of every step. So forecasts change where that is 5 to 8, such as with 5 quantiles and one step, or 5 to 8 classes, and training these takes longer. Pass `sketch_dim=4` for the old forecasts. Others are the same as before, and saved models keep their number.
+
+New: `tune(..., reuse=True)` prepares every split once and keeps the result, on a GPU too, for runs that differ only in parameters such as the learning rate or the size of trees. It saves the most where fits are short, and takes memory for every split. It is off by default, and the scores are the same with it.
 
 New: `tune(..., screen=0.1, finalists=10)` runs all trials on a share of the windows, then the best of them on all, and only those can win. Every entry of `trials_` now says its `share`. Without `screen`, the search and its results are the same as before.
 
