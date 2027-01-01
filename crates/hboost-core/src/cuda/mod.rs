@@ -15,7 +15,11 @@ mod leaves;
 #[cfg(feature = "cuda")]
 mod train;
 #[cfg(feature = "cuda")]
-pub(crate) use train::{Kept, Trainer};
+mod trainer;
+#[cfg(feature = "cuda")]
+pub(crate) use train::Kept;
+#[cfg(feature = "cuda")]
+pub(crate) use trainer::Trainer;
 
 #[cfg(not(feature = "cuda"))]
 mod absent;

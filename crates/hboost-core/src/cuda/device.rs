@@ -142,6 +142,14 @@ pub(super) fn download<T: DeviceRepr>(
     })
 }
 
+/// Drops what is on the GPU of `stream`. cudarc frees a buffer on the stream of the context that the thread has,
+/// so with several GPUs that has to be the buffer's own, or it is freed before the kernels that use it are done.
+pub(super) fn bound<T>(stream: &CudaStream, value: T) {
+    // Nothing is left to do about a failure.
+    let _ = stream.context().bind_to_thread();
+    drop(value);
+}
+
 /// The address of a buffer. It stays the same while the buffer lives, and there is only one stream.
 pub(super) fn address<T>(buffer: &impl DevicePtr<T>, stream: &CudaStream) -> u64 {
     buffer.device_ptr(stream).0

@@ -65,7 +65,6 @@ pub(crate) struct Table {
 
 /// The rows of some windows of a table, with only the inputs that they read.
 #[cfg(any(test, feature = "cuda"))]
-#[allow(dead_code)] // Until T3.
 pub(crate) struct TablePart {
     /// Its `bins` and `raw` are empty, and its anchors are only those of the first two windows:
     /// it is there for `line` and `n_rows`.
@@ -190,7 +189,6 @@ impl Table {
 
     /// The part of the table that holds `windows`, whose first row becomes row 0.
     #[cfg(any(test, feature = "cuda"))]
-    #[allow(dead_code)] // Until T3.
     pub fn part(&self, windows: Range<usize>) -> TablePart {
         let rows_per_window = self.rows_per_window;
         // A table of one window has no second one to tell the stride, and needs none.

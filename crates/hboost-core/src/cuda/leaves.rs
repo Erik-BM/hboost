@@ -5,7 +5,7 @@ use super::clock::{self, Cpu};
 use super::device::{
     address, blocks, download, failed, launch, maybe, room, scale, upload, Slot, CHUNK,
 };
-use super::train::{Targets, Trainer};
+use super::train::{Part, Targets};
 use crate::booster::Model;
 use crate::grower::{split_inputs, Line, Node, Reach, Table};
 use crate::leaves::{best_line, LeafFit, MIN_LINE_ROWS};
@@ -270,7 +270,7 @@ fn means(sums: &[f64], at: usize) -> Vec<f32> {
     sums.as_chunks::<3>().0.iter().map(mean).collect()
 }
 
-impl Trainer {
+impl Part {
     /// What the leaves of a grown tree hold, and the weights of their rows.
     pub(super) fn fit_leaves(
         &mut self,
@@ -281,6 +281,9 @@ impl Trainer {
         nodes: &[Node],
         leaves: &[Range<usize>],
     ) -> Result<(Vec<LeafFit>, Vec<f64>), String> {
+        // A copy, as the part is changed meanwhile. It is small: a part has its bins on the GPU only.
+        let own = self.table.clone();
+        let table = own.as_ref().unwrap_or(table);
         let (params, dims, steps) = (&model.params, self.dims, self.steps);
         let zeros = vec![0.0; leaves.len() * dims];
         let mut jobs = Jobs {
