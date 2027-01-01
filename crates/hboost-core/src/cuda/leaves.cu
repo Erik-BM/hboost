@@ -301,6 +301,14 @@ extern "C" __global__ void tally(const float *raw, const Job *jobs, const Unit *
     }
 }
 
+// Adds the `n` tallies that another part made.
+extern "C" __global__ void add_tallies(const u32 *from, u32 n, u32 *to) {
+    const u32 i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        to[i] += from[i];
+    }
+}
+
 // Of each of `n` quantiles the next digit. `goals` has the share of the weight that numbers up to it have, and
 // what to add to that.
 extern "C" __global__ void pick(const u32 *tallies, const double *goals, u32 n, u32 round, State *states) {

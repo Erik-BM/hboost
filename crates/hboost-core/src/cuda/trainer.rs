@@ -2,6 +2,7 @@
 //! the splits. Work is started on all parts before any is waited for, so that they do it at the same time.
 
 use super::device::{address, bound, connect, download, failed, scale, CHUNK};
+use super::leaves::fit_leaves;
 use super::train::{question, Found, Held, Hist, Part};
 use super::{Gpus, Start, Tuning};
 use crate::binning::Binner;
@@ -97,12 +98,20 @@ impl Trainer {
         };
         let (nodes, leaves) = tree.grow_in(&mut place);
         self.parts[0].end_speculation();
-        let targets = self.parts[0].targets(draw.stage, of);
-        let fitted = self.attempt(|t| {
-            let lead = &mut t.parts[0];
-            match n_rows {
-                0 => Ok((vec![(vec![0.0; lead.dims], None)], vec![0.0])),
-                _ => lead.fit_leaves(model, tree.table, draw.stage, &targets, &nodes, &leaves),
+        let fitted = self.attempt(|t| match n_rows {
+            0 => Ok((vec![(vec![0.0; t.parts[0].dims], None)], vec![0.0])),
+            // The only part has all rows of every leaf.
+            _ => {
+                let leaves = std::slice::from_ref(&leaves);
+                fit_leaves(
+                    &mut t.parts,
+                    model,
+                    tree.table,
+                    draw.stage,
+                    of,
+                    &nodes,
+                    leaves,
+                )
             }
         });
         let (fits, weights) = fitted?;

@@ -10,6 +10,8 @@
 mod clock;
 #[cfg(feature = "cuda")]
 mod device;
+#[cfg(any(test, feature = "cuda"))]
+mod fold;
 #[cfg(feature = "cuda")]
 mod leaves;
 #[cfg(feature = "cuda")]
