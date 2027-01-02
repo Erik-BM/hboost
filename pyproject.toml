@@ -37,8 +37,12 @@ Changelog = "https://github.com/Erik-BM/hboost/blob/main/CHANGELOG.md"
 
 [dependency-groups]
 dev = ["pytest", "scikit-learn>=1.2", "optuna>=3", { include-group = "lint" }]
-lint = ["ruff==0.15.22"]  # Pinned, as later versions check more by default.
+lint = ["ruff==0.17.8"]
 bench = ["catboost", "lightgbm", "xgboost", "pandas"]
+
+[tool.ruff.lint]
+# Named here, as later versions of ruff check much more by default.
+select = ["E4", "E7", "E9", "F"]
 
 [tool.maturin]
 python-source = "python"
