@@ -34,7 +34,7 @@ _FREE = frozenset(
     (
         "n_estimators learning_rate grow_policy max_leaves max_depth min_samples_leaf min_leaf_weight lambda_l1 "
         "lambda_l2 min_split_gain subsample bagging_temperature colsample colsample_split colsample_gain "
-        "random_strength sketch_dim line_trim drop_rate max_drop early_stopping_per_output rounds_per_output n_jobs"
+        "random_strength sketch_dim line_trim drop_rate max_drop early_stopping_per_output tol rounds_per_output n_jobs"
     ).split()
 )
 
@@ -272,6 +272,10 @@ class HBoost:
         ``n_estimators``, and after its own rounds the trees add nothing to an output. With the rounds that
         ``early_stopping_per_output`` found, training on the same data gives the same model again. It cannot
         be used with ``early_stopping_rounds``, ``budget``, ``neighbors``, a chain of targets or ``drop_rate``.
+    tol
+        With ``early_stopping_rounds``, a round only counts as the best one if it lowers the loss or metric on the
+        evaluation data by more than this, in the units of ``evals_result_["eval"]``. Training stops, and the model
+        is cut, by the last round that did.
     early_stopping_per_output
         With ``early_stopping_rounds``, every target and quantile stops at its own best round, judged by its
         loss over the whole horizon; the classes of a target stop together. Training goes on while any of them
@@ -371,6 +375,7 @@ class HBoost:
         drop_rate: float = 0.0,
         max_drop: int = 50,
         early_stopping_rounds: int = 0,
+        tol: float = 0.0,
         early_stopping_per_output: bool = False,
         rounds_per_output: Any = None,
         eval_metric: str | None = None,
@@ -503,7 +508,9 @@ class HBoost:
                 params[signs] += [0] * (width - len(params[signs]))
 
         def train_core(changed: dict[str, Any], on_round: Callable[..., bool]) -> _core.Model:
-            args = (json.dumps(params | changed), ready.core, self._threads(), on_round)
+            # The core compares losses in its own units, and ``tol`` is in those of ``evals_result_``.
+            settings = params | {"tol": params["tol"] / units[1]} | changed
+            args = (json.dumps(settings), ready.core, self._threads(), on_round)
             return core.fit(*args) if gpus is None else core.fit(*args, gpus)
 
         chosen: dict[str, Any] = {}
@@ -936,6 +943,7 @@ class HBoost:
         new |= {"drop_rate": 0.0, "max_drop": 50}
         new["early_stopping_per_output"] = False
         new["rounds_per_output"] = None
+        new["tol"] = 0.0
         new["eval_metric"] = None
         new["_calibration"] = None
         new["bid_smoothing"] = 0.15
@@ -1053,7 +1061,7 @@ class HBoost:
             "strategy n_estimators learning_rate grow_policy max_leaves max_depth min_samples_leaf "
             "min_leaf_weight lambda_l1 lambda_l2 min_split_gain max_bins subsample subsample_block "
             "bagging_temperature colsample colsample_split colsample_gain random_strength "
-            "early_stopping_rounds early_stopping_per_output seed extrapolate linear_leaves line_trim drop_rate max_drop"
+            "early_stopping_rounds tol early_stopping_per_output seed extrapolate linear_leaves line_trim drop_rate max_drop"
         ).split()
         params = {name: _plain(getattr(self, name)) for name in same}
         return params | {

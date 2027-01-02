@@ -58,8 +58,10 @@ model.n_rounds_
 ```
 
 Early stopping watches one number: the weighted mean loss over all quantiles, steps and targets of the evaluation
-data, or a [metric of your choice](#stopping-on-a-metric). Any improvement of it, however small, starts the patience
-anew, and the best round is kept. There is no setting for a tolerance, which could only stop training sooner.
+data, or a [metric of your choice](#stopping-on-a-metric). By default any improvement of it, however small, starts the
+patience anew, and the best round is kept. With `tol`, a round only counts if it lowers the number by more than `tol`,
+in the units of `evals_result_["eval"]`. That stops training sooner and gives a smaller model, which ends at the last
+round that counted, so it can be a little worse than the best one.
 
 The patience, `early_stopping_rounds`, needs to be long enough: the loss can stay flat for a while and then fall
 again, and a patience of 50 can end training on such a plateau. Compare it with 200 on windows kept aside. If the loss
