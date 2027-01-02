@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.8.0
 
 New: `eval_metric` chooses what early stopping watches on the evaluation data, such as `"mae"`, while training still minimises the `objective`. `evals_result_["eval"]` then holds the metric. `tune` ranks models by it unless `scoring` says otherwise, and can then compare different objectives. The default, None, changes nothing. [The documentation](https://hboost.readthedocs.io/en/latest/tuning/#stopping-on-a-metric) lists the metrics.
 
