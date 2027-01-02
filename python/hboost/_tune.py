@@ -114,8 +114,10 @@ def tune(
         its own best round.
 
         Metrics are ``"mae"``, ``"mse"``, ``"rmse"``, ``"mape"``, ``"smape"`` and ``"wape"``; ``"pinball"`` for
-        quantiles; ``"log_loss"``, ``"brier"`` and ``"error_rate"`` for classes, the first two also for
-        thresholds. They skip missing targets and use ``sample_weight``; a function has to do so itself.
+        quantiles; ``"lost_revenue"``, the share of an oracle's revenue that forecasts miss as bids (see
+        ``revenue_share``), for numbers, and the only one for ``objective="bid"``; ``"log_loss"``, ``"brier"``
+        and ``"error_rate"`` for classes, the first two also for thresholds. They skip
+        missing targets and use ``sample_weight``; a function has to do so itself.
 
         With a list, or a dictionary of names, the first one is minimised and ``trials_`` reports the others.
     cv

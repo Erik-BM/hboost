@@ -1,5 +1,6 @@
 from importlib.metadata import version
 
+from ._bid import revenue_share
 from ._calibrate import calibrate
 from ._classifier import HBoostClassifier
 from ._ensembler import Ensembler
@@ -23,6 +24,7 @@ __all__ = [
     "WindowSet",
     "calibrate",
     "make_windows",
+    "revenue_share",
     "rolling_origin_splits",
     "tune",
 ]
