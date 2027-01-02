@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+New: `tol`, how much a round has to lower the loss or metric on the evaluation data for early stopping to count it. Training stops, and the model is cut, by the last round that did. The default, 0, changes nothing.
+
 New: `eval_metric` chooses what early stopping watches on the evaluation data, such as `"mae"`, while training still minimises the `objective`. `evals_result_["eval"]` then holds the metric. `tune` ranks models by it unless `scoring` says otherwise, and can then compare different objectives. The default, None, changes nothing. [The documentation](https://hboost.readthedocs.io/en/latest/tuning/#stopping-on-a-metric) lists the metrics.
 
 New: the metric `"crps"` for quantiles, for `tune(scoring="crps")` and `eval_metric="crps"`.

@@ -1210,7 +1210,7 @@ impl Model {
                     Some(score) => score.all,
                     None => self.judged(judge, e, p),
                 });
-                if eval_loss < best.1 {
+                if eval_loss < best.1.map(|loss| loss - params.tol) {
                     best = (round, eval_loss);
                     best_factors.clone_from(&dropout.factors);
                 }
@@ -1223,7 +1223,7 @@ impl Model {
                     for ((group, (loss, _)), better) in
                         groups.iter_mut().zip(losses).zip(&mut better)
                     {
-                        if loss < group.1 {
+                        if loss < group.1 - params.tol {
                             (group.0, group.1) = (round, loss);
                             *better = true;
                         }

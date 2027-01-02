@@ -220,6 +220,9 @@ pub struct Params {
     pub max_drop: usize,
     /// 0 disables early stopping.
     pub early_stopping_rounds: usize,
+    /// How much lower than the best the evaluation loss or metric must be for a round to count as the best one.
+    #[serde(default)]
+    pub tol: f64,
     /// Every target and quantile stops at its own best round, or every target for classes: later trees
     /// add nothing to it. Only with `early_stopping_rounds`.
     #[serde(default)]
@@ -281,6 +284,7 @@ impl Default for Params {
             drop_rate: 0.0,
             max_drop: default_max_drop(),
             early_stopping_rounds: 0,
+            tol: 0.0,
             early_stopping_per_output: false,
             eval_metric: None,
             rounds_per_output: vec![],
@@ -380,6 +384,11 @@ impl Params {
             "eval_metric does not fit the objective"
         );
         // Both make later trees depend on values that stopping would take away.
+        ensure!(
+            self.tol >= 0.0 && self.tol.is_finite(),
+            "tol must be a finite number from 0, got {}",
+            self.tol
+        );
         ensure!(
             !self.early_stopping_per_output || self.neighbors == (0, 0),
             "early_stopping_per_output cannot be used with neighbors"
