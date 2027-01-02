@@ -4,8 +4,6 @@ updates:
     directory: /
     schedule:
       interval: weekly
-    # Leave the minimum versions in Cargo.toml alone when a release already satisfies them.
-    versioning-strategy: increase-if-necessary
     groups:
       # rust-numpy is tied to one version of PyO3, so they only build when updated together.
       pyo3:
