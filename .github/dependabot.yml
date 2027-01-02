@@ -1,0 +1,36 @@
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    # Leave the minimum versions in Cargo.toml alone when a release already satisfies them.
+    versioning-strategy: increase-if-necessary
+    groups:
+      # rust-numpy is tied to one version of PyO3, so they only build when updated together.
+      pyo3:
+        patterns: ["pyo3*", "numpy"]
+      cargo:
+        patterns: ["*"]
+        update-types: [minor, patch]
+
+  - package-ecosystem: pip
+    directories: ["/", "/docs", "/packages/cuda"]
+    schedule:
+      interval: weekly
+    # hboost is a library: do not raise the oldest version of numpy and others that users may have.
+    versioning-strategy: increase-if-necessary
+    groups:
+      # Ruff is left out, as a later version can check more and fail on its own.
+      python:
+        patterns: ["*"]
+        exclude-patterns: [ruff]
+        update-types: [minor, patch]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
