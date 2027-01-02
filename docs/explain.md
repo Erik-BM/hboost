@@ -72,6 +72,7 @@ picks the days and draws the figures.
 |---|---|
 | By default | the forecast |
 | `transform` | the transformed forecast. Apply the inverse to get the forecast. |
+| `objective="bid"` | the logarithm of the [bid](bids.md). `np.exp` of it is the bid. |
 | `HBoostClassifier`, `HBoostExceedance` | a score for every class. Their softmax is what `predict_proba` returns. |
 | `nonnegative_gaps` | the forecast. What was cut off to keep the targets in order is the last input, of the kind `"gap"`. |
 

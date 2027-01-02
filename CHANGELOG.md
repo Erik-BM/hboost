@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+New: `objective="bid"`, for offers that are paid what they ask. `y` is the highest price that would have been accepted, and `predict` returns the bid that earns the most on average, not a forecast of `y`. `bid_smoothing` sets how much the acceptance of a bid is smoothed in training. [The documentation](https://hboost.readthedocs.io/en/latest/bids/) says how to use it and where it falls short.
+
+New: `revenue_share`, the share of an oracle's revenue that bids earn, and the metric `"lost_revenue"` in `tune`. Forecasts of other objectives and saved models are unchanged.
+
 ## 0.7.0
 
 New: one model can train on several NVIDIA GPUs. `device="cuda:0,1"` or `"cuda:all"` splits the windows between them, so that training on many windows can be faster, and data that is too large for one GPU can fit. `"cuda:1"` chooses another GPU than the first. `"cuda"` is still the first one alone, and forecasts of `"cpu"` and `"cuda"` and saved models are unchanged. Forecasts from several GPUs can differ slightly from those from one. [The documentation](https://hboost.readthedocs.io/en/latest/gpu/#several-gpus) says more.

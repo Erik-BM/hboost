@@ -31,6 +31,9 @@ pub enum Objective {
         loss: ClassLoss,
         weights: Vec<f32>,
     },
+    /// Minus what a pay-as-bid offer earns. Targets and forecasts are logarithms of prices; the
+    /// width of the sigmoid that stands for its acceptance.
+    Bid(f32),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -406,6 +409,10 @@ impl Params {
             "neighbors must be below the horizon {h}"
         );
         match &self.objective {
+            Objective::Bid(s) => ensure!(
+                *s > 0.0 && *s < 1.0,
+                "the smoothing of bids must be between 0 and 1"
+            ),
             Objective::Huber(delta) => {
                 ensure!(
                     *delta > 0.0 && delta.is_finite(),
@@ -493,6 +500,10 @@ impl Params {
             ensure!(
                 !matches!(self.objective, Objective::Mape | Objective::Classes { .. }),
                 "balancing needs a loss that depends on the size of the target, unlike mape"
+            );
+            ensure!(
+                !matches!(self.objective, Objective::Bid(_)),
+                "targets of bids are logarithms, which dividing by a size would spoil"
             );
         }
         ensure!(

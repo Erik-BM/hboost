@@ -82,16 +82,19 @@ def translated(
     model: Any, encoders: Encoders | None, data: Samples, history: Sequence[int], *, check: bool = False
 ) -> Samples:
     """``data`` with numbers for categories, and with the target and its past, the features ``history`` of ``X``,
-    transformed. With ``check`` the functions of the transform are tried on the target first."""
+    on the scale that the trees learn. With ``check`` the functions of the transform are tried on the target first.
+    Bids are logarithms, whose floor the inverse does not undo, and only a ``baseline`` reads their past."""
     X, y, X_future = data[:3]
     if encoders is not None:
         X, X_future = encoders.apply(X, X_future)
-    if model.transform is not None:
-        if check:
-            y = _transform.target(model.transform, y)
+    scale, bid = model._scale, model.objective == "bid"
+    if scale is not None:
+        if check and not bid:
+            y = _transform.target(scale, y)
         elif y is not None:
-            y = _transform.apply(model.transform[0], y, "transform")
-        X = _transform.history(model.transform, X, history)
+            y = _transform.apply(scale[0], y, "transform")
+        if not bid or model.baseline != "none":
+            X = _transform.history(scale, X, history)
     return data._replace(X=X, y=y, X_future=X_future)
 
 

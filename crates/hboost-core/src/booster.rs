@@ -800,13 +800,13 @@ impl Model {
         let (width, y_width) = (self.row_outputs(), self.row_outputs() / nq);
         let outputs = &targets.outputs[stage][..];
         let weight = |r: usize, t: usize| targets.weight(stage, &draw.bag, r, t);
-        let classes = objective.is_classes();
+        let has_terms = objective.has_terms();
         (0..n_rows)
             .into_par_iter()
             .with_min_len(256)
             .map(|r| {
                 let mut out = [0.0; W];
-                if classes {
+                if has_terms {
                     let mut terms = vec![(0.0, 0.0); nq];
                     for t in 0..y_dims {
                         let y = train.y[targets.y_at(r, stage, t)];
@@ -814,7 +814,7 @@ impl Model {
                             continue;
                         }
                         let (w, p) = (weight(r, t), targets.pred_at(r, stage, t));
-                        objective.class_terms(&pred[p..][..nq], y, &mut terms);
+                        objective.terms(&pred[p..][..nq], y, targets.unit, &mut terms);
                         for ((g, _), axis) in terms.iter().zip(&draw.projection[t * nq..]) {
                             (0..W).for_each(|k| out[k] += w * g * axis[k]);
                         }
@@ -1147,7 +1147,8 @@ impl Model {
                     None => self.loss(train, &pred),
                 };
                 let last_loss = std::mem::replace(&mut train_loss, loss);
-                let moved = train_loss < last_loss * (1.0 - 1e-6);
+                // The loss of bids is negative.
+                let moved = train_loss < last_loss * (1.0 - 1e-6 * last_loss.signum());
                 if !grew && saw_all && exact && !moved && params.drop_rate == 0.0 {
                     self.trees.truncate((round - 1) * stages);
                     return None; // Every later round would repeat this one.
