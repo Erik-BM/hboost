@@ -111,6 +111,7 @@ Every topic has a page in the [documentation](https://hboost.readthedocs.io/en/l
 | Categorical inputs | [Preparing the data](https://hboost.readthedocs.io/en/latest/data/#categorical-inputs) | [categorical.py](https://github.com/Erik-BM/hboost/blob/main/examples/categorical.py) |
 | Where training starts: `boost_from` and `init_score` | [Preparing the data](https://hboost.readthedocs.io/en/latest/data/#choosing-where-training-starts) | [starting_point.py](https://github.com/Erik-BM/hboost/blob/main/examples/starting_point.py) |
 | Quantiles and their calibration | [Quantiles](https://hboost.readthedocs.io/en/latest/quantiles/) | [quantiles.py](https://github.com/Erik-BM/hboost/blob/main/examples/quantiles.py) |
+| Offers that are paid as bid: `objective="bid"` | [Bids](https://hboost.readthedocs.io/en/latest/bids/) | [bids.py](https://github.com/Erik-BM/hboost/blob/main/examples/bids.py) |
 | `Thief` and `Ensembler` | [Combined models](https://hboost.readthedocs.io/en/latest/combined/) | [combined_models.py](https://github.com/Erik-BM/hboost/blob/main/examples/combined_models.py) |
 | `HBoostClassifier` and `HBoostExceedance` | [Forecasting classes](https://hboost.readthedocs.io/en/latest/classes/) | [classes.py](https://github.com/Erik-BM/hboost/blob/main/examples/classes.py) |
 | Training for a given time, tuning the parameters | [Training time and tuning](https://hboost.readthedocs.io/en/latest/tuning/) | [tuning.py](https://github.com/Erik-BM/hboost/blob/main/examples/tuning.py) |
@@ -127,7 +128,7 @@ The [API reference](https://hboost.readthedocs.io/en/latest/api/) comes from the
 
 <!-- --8<-- [start:more] -->
 L2, L1, Huber, MAPE and multi-quantile losses (`objective="quantile", quantiles=[0.1, 0.5, 0.9]`, sorted
-so they never cross), missing inputs and targets, weights for every target, callbacks, `n_jobs` to limit the threads,
+so they never cross), a loss for offers that are paid as bid (`objective="bid"`), missing inputs and targets, weights for every target, callbacks, `n_jobs` to limit the threads,
 `save`/`load` as JSON, and pickling. `feature_importances_` has one number per input feature and
 `feature_importances()` one per lag, and `explain` splits every forecast into what the inputs contributed. MAPE divides by the size of the target, or by 1 for smaller ones, so
 targets should be well above 1.

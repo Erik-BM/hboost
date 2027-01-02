@@ -63,6 +63,12 @@ the last one here.
 --8<-- "examples/quantiles.py"
 ```
 
+## Bids
+
+```python title="examples/bids.py"
+--8<-- "examples/bids.py"
+```
+
 ## Combined models
 
 ```python title="examples/combined_models.py"

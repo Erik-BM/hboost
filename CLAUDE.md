@@ -30,6 +30,8 @@ it once, so the models of its levels must not repeat it; `whole` in `_new_models
 - `strategy="recursive"` is only known to Python, in `_recursive.py`. `one_step` cuts the data into windows of one step after the
   hold-out and before `normalize`, so the core trains a `trajectory` with a horizon of 1, on either device. `roll` feeds the forecasts
   back for `predict` and `explain`.
+- `objective="bid"` (`_bid.py`) trains on the logarithm of the price: `_scale` is then `SCALE` in place of `transform`, and what the
+  core forecasts is the logarithm of the bid.
 - `HBoostClassifier` extends `HBoost`, and `HBoostExceedance` extends that. They override hooks such as
   `_core_objective`, `_core_start` and `_last_axis`.
 - `Thief` and `Ensembler` are not subclasses. They train several `HBoost` models and take no classifiers.

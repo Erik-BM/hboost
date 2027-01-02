@@ -86,8 +86,9 @@ It needs `pip install scikit-learn optuna`: scikit-learn for the default split a
 
 | Model | Metrics |
 |---|---|
-| `HBoost` | `"mae"`, `"mse"`, `"rmse"`, `"mape"`, `"smape"`, `"wape"` |
-| `HBoost` with quantiles | `"pinball"` |
+| `HBoost` | `"mae"`, `"mse"`, `"rmse"`, `"mape"`, `"smape"`, `"wape"`, `"lost_revenue"` |
+| `HBoost` with quantiles | `"pinball"`, `"lost_revenue"` |
+| `HBoost` with `objective="bid"` | `"lost_revenue"` |
 | `HBoostClassifier` | `"log_loss"`, `"brier"`, `"error_rate"` |
 | `HBoostExceedance` | `"log_loss"`, `"brier"` |
 
@@ -102,6 +103,9 @@ tune(model, X, y, n_trials=50, scoring=[cost, "mae"])
 ```
 
 The metrics skip missing targets and use `sample_weight`; a function of your own has to do so itself.
+
+`"lost_revenue"` is the share of an oracle's revenue that forecasts miss if they are [bid](bids.md#how-much-they-earn); every
+quantile counts as a bid of its own.
 
 **Split.** By default this is `TimeSeriesSplit` of scikit-learn with 5 splits, without the training windows whose
 targets overlap the test windows. `cv` takes a number of splits, another splitter or pairs of training and test
