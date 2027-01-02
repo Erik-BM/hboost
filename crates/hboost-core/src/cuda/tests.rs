@@ -660,7 +660,7 @@ fn outputs_that_stop_on_their_own_are_judged_on_the_gpu_as_on_the_cpu() {
     let [series, eval] = uneven_pair(2);
     let stop = |p: &mut Params| {
         (p.early_stopping_rounds, p.early_stopping_per_output) = (3, true);
-        (p.n_estimators, p.learning_rate) = (40, 0.5);
+        (p.n_estimators, p.learning_rate, p.tol) = (40, 0.5, 1e-4);
     };
     for (name, mut params, metrics) in judged_cases() {
         if params.chain || params.drop_rate > 0.0 {
