@@ -1,6 +1,6 @@
 //! Stands in for the GPU in builds without the feature `cuda`. There is never a `Trainer`.
 
-use super::{Start, Tuning};
+use super::{Score, Start, Tuning};
 use crate::binning::Binner;
 use crate::booster::Model;
 use crate::grower::{Grower, Node, Table, Tree};
@@ -41,7 +41,27 @@ impl Trainer {
         match *self {}
     }
 
-    pub fn loss(&mut self) -> f64 {
+    pub fn has_eval(&self) -> bool {
+        match *self {}
+    }
+
+    pub fn add_eval(&mut self, _: &Table, _: &Tree, _: usize) {
+        match *self {}
+    }
+
+    pub fn judge(&mut self) -> Option<Score> {
+        match *self {}
+    }
+
+    pub fn keep(&mut self, _: &[bool]) {
+        match *self {}
+    }
+
+    pub fn judge_kept(&mut self) -> Option<f64> {
+        match *self {}
+    }
+
+    pub fn loss(&mut self) -> (f64, Option<Score>) {
         match *self {}
     }
 

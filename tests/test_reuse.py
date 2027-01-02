@@ -181,6 +181,7 @@ def test_every_parameter_that_is_not_free_changes_the_key():
         "chain_targets": False,
         "nonnegative_gaps": True,
         "early_stopping_rounds": 5,
+        "eval_metric": "mae",
         "validation_fraction": 0.2,
         "seed": 1,
         "device": "cuda",

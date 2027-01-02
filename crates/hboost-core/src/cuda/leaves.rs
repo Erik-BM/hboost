@@ -13,11 +13,9 @@ use crate::grower::{split_inputs, Line, Node, Reach, Table};
 use crate::leaves::{best_line, LeafFit, MIN_LINE_ROWS};
 use crate::objective::{level_of, quantile_goal, slope_of};
 use crate::params::Objective;
-use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream, DeviceRepr, DriverError};
+use cudarc::driver::{CudaFunction, CudaModule, CudaSlice, CudaStream, DeviceRepr, DriverError};
 use std::ops::Range;
 use std::sync::Arc;
-
-const PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/leaves.ptx"));
 
 /// `LANES` and `DIGITS` in leaves.cu.
 const LANES: usize = 4;
@@ -88,8 +86,7 @@ pub(super) struct LeafKernels {
 }
 
 impl LeafKernels {
-    pub fn load(context: &Arc<CudaContext>) -> Result<Self, DriverError> {
-        let module = context.load_module(PTX.into())?;
+    pub fn new(module: &Arc<CudaModule>) -> Result<Self, DriverError> {
         Ok(Self {
             extent: module.load_function("extent")?,
             middle: module.load_function("middle")?,

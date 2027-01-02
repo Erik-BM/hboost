@@ -1,14 +1,18 @@
 //! These need an NVIDIA GPU.
 
 use super::clock::{Clock, Cpu};
+use super::code;
 use super::*;
 use crate::booster::{fit_prepared_with, fit_with, Progress};
 use crate::data::Windows;
 use crate::grower::Node;
 use crate::params::ClassLoss;
 use crate::rng::Rng;
-use crate::{Failure, FitData, GrowPolicy, Model, Objective, Params, Prepared, Strategy};
+use crate::{
+    EvalUnits, Failure, FitData, GrowPolicy, Metric, Model, Objective, Params, Prepared, Strategy,
+};
 use cudarc::driver::CudaContext;
+use std::sync::Arc;
 use std::time::Instant;
 
 /// Windows of an hourly series with something to learn: a target, another input and a known series.
@@ -461,6 +465,214 @@ fn fits_from_one_prepared_equal_separate_fits_on_the_gpu() {
         }
         assert_eq!(prepared.gpu.holds_inputs(), params.neighbors == (0, 0));
     }
+}
+
+/// Trains on the GPU with evaluation data, and compares what it says of the last round, or of what early
+/// stopping kept, with the CPU on the same trees.
+fn judged_as_on_the_cpu(
+    name: &str,
+    series: &Series,
+    eval: &Series,
+    params: &Params,
+    units: Option<EvalUnits>,
+) {
+    let (train, held_out) = (series.data(), eval.data());
+    let mut prepared = Prepared::new(params, &train, Some(&held_out)).unwrap();
+    if let Some(units) = units.clone() {
+        prepared.judge_in(units).unwrap();
+    }
+    let mut last = f64::NAN;
+    let mut on_round = |p: Progress| {
+        last = p.eval_loss.unwrap();
+        true
+    };
+    let gpu = Some(Tuning::default());
+    let model = fit_prepared_with(
+        params,
+        &prepared,
+        &train,
+        Some(&held_out),
+        &mut on_round,
+        gpu,
+    )
+    .unwrap();
+    let (cpu, _) = model.judged_on_cpu(&held_out, units.as_ref());
+    let found = match params.early_stopping_rounds {
+        0 => last,
+        _ => model.kept_loss().unwrap(),
+    };
+    assert!(
+        (found - cpu).abs() <= 1e-5 * cpu.abs(),
+        "{name}, {:?}: {found} on the GPU and {cpu} on the CPU",
+        params.eval_metric
+    );
+}
+
+/// Training and evaluation data of several targets with weights and missing ones.
+fn uneven_pair(n_targets: usize) -> [Series; 2] {
+    [3000, 700].map(|n| Series::new(n, 48, 6).uneven(n_targets))
+}
+
+/// Without a metric, and with every one of `metrics`.
+fn every_metric(params: &Params, metrics: &[Metric]) -> Vec<Params> {
+    let with = |eval_metric| Params {
+        eval_metric,
+        ..params.clone()
+    };
+    let all = std::iter::once(None).chain(metrics.iter().copied().map(Some));
+    all.map(with).collect()
+}
+
+const OF_NUMBERS: [Metric; 6] = [
+    Metric::Mae,
+    Metric::Mse,
+    Metric::Rmse,
+    Metric::Mape,
+    Metric::Smape,
+    Metric::Wape,
+];
+const OF_QUANTILES: [Metric; 2] = [Metric::Pinball, Metric::Crps];
+const OF_CLASSES: [Metric; 3] = [Metric::LogLoss, Metric::Brier, Metric::ErrorRate];
+
+/// For targets that are numbers, each with the metrics that fit it.
+fn judged_cases() -> Vec<(&'static str, Params, Vec<Metric>)> {
+    let numbers = OF_NUMBERS.to_vec();
+    let mape = Objective::Mape;
+    vec![
+        ("plain", with(|_| ()), numbers.clone()),
+        ("l1", with(|p| p.objective = Objective::L1), numbers.clone()),
+        (
+            "huber",
+            with(|p| p.objective = Objective::Huber(0.5)),
+            numbers.clone(),
+        ),
+        ("mape", with(|p| p.objective = mape), numbers.clone()),
+        ("balanced step", step(|p| p.balance = 2), numbers.clone()),
+        (
+            "balanced causal chain",
+            causal(|p| (p.balance, p.chain) = (2, true)),
+            numbers.clone(),
+        ),
+        (
+            "dropout",
+            with(|p| (p.drop_rate, p.max_drop) = (0.3, 4)),
+            numbers,
+        ),
+        (
+            "quantiles",
+            with(|p| (p.objective, p.balance) = (quantiles(), 2)),
+            OF_QUANTILES.to_vec(),
+        ),
+    ]
+}
+
+#[test]
+fn the_gpu_judges_as_the_cpu_does() {
+    let [series, eval] = uneven_pair(2);
+    for (name, params, metrics) in judged_cases() {
+        for params in every_metric(&params, &metrics) {
+            judged_as_on_the_cpu(name, &series, &eval, &params, None);
+        }
+    }
+}
+
+#[test]
+fn the_gpu_judges_classes_and_thresholds_as_the_cpu_does() {
+    let [series, eval] = uneven_pair(2).map(Series::classes);
+    for (name, params) in of_classes() {
+        for params in every_metric(&params, &OF_CLASSES) {
+            judged_as_on_the_cpu(name, &series, &eval, &params, None);
+        }
+        let units = EvalUnits {
+            events: vec![vec![false, true, true], vec![false, false, true]],
+            ..EvalUnits::default()
+        };
+        for params in every_metric(&params, &OF_CLASSES[..2]).split_off(1) {
+            judged_as_on_the_cpu(name, &series, &eval, &params, Some(units.clone()));
+        }
+    }
+}
+
+#[test]
+fn the_gpu_judges_in_the_units_of_the_user_as_the_cpu_does() {
+    let [series, eval] = uneven_pair(2);
+    let windows = eval.x.n_samples * eval.n_targets;
+    for order in [1, -1] {
+        let units = EvalUnits {
+            y: eval.y.iter().map(|y| 3.0 * y + 1.0).collect(),
+            weight: eval.weight.clone(),
+            center: (0..windows).map(|i| (i % 7) as f64).collect(),
+            scale: (0..windows).map(|i| 1.0 + (i % 3) as f64).collect(),
+            order,
+            events: vec![],
+        };
+        let numbers = (with(|p| p.balance = 2), OF_NUMBERS.to_vec());
+        let spread = (with(|p| p.objective = quantiles()), OF_QUANTILES.to_vec());
+        for (params, metrics) in [numbers, spread] {
+            for params in every_metric(&params, &metrics).split_off(1) {
+                judged_as_on_the_cpu("units", &series, &eval, &params, Some(units.clone()));
+            }
+        }
+    }
+}
+
+#[test]
+fn outputs_that_stop_on_their_own_are_judged_on_the_gpu_as_on_the_cpu() {
+    let [series, eval] = uneven_pair(2);
+    let stop = |p: &mut Params| {
+        (p.early_stopping_rounds, p.early_stopping_per_output) = (3, true);
+        (p.n_estimators, p.learning_rate) = (40, 0.5);
+    };
+    for (name, mut params, metrics) in judged_cases() {
+        if params.chain || params.drop_rate > 0.0 {
+            continue;
+        }
+        stop(&mut params);
+        for params in every_metric(&params, &metrics) {
+            judged_as_on_the_cpu(name, &series, &eval, &params, None);
+        }
+    }
+    let [series, eval] = uneven_pair(2).map(Series::classes);
+    let (_, mut params) = of_classes().swap_remove(0);
+    stop(&mut params);
+    for params in every_metric(&params, &OF_CLASSES) {
+        judged_as_on_the_cpu("classes", &series, &eval, &params, None);
+    }
+}
+
+#[test]
+fn evaluation_inputs_stay_on_the_gpu_for_the_next_fit() {
+    let [series, eval] = uneven_pair(2);
+    let (train, held_out) = (series.data(), eval.data());
+    let gpu = Some(Tuning::default());
+    for params in [with(|_| ()), step(|p| p.neighbors = (1, 1))] {
+        let prepared = Prepared::new(&params, &train, Some(&held_out)).unwrap();
+        let mut losses = [vec![], vec![]];
+        for losses in &mut losses {
+            let mut on_round = |p: Progress| {
+                losses.push(p.eval_loss);
+                true
+            };
+            let eval = Some(&held_out);
+            fit_prepared_with(&params, &prepared, &train, eval, &mut on_round, gpu).unwrap();
+        }
+        assert_eq!(losses[0], losses[1]);
+        // With `neighbors` the CPU judges.
+        assert_eq!(prepared.gpu.holds_eval_inputs(), params.neighbors == (0, 0));
+    }
+}
+
+#[test]
+fn separate_fits_share_the_loaded_code() {
+    let series = Series::new(1000, 24, 6);
+    let after_a_fit = || {
+        series
+            .train(&with(|_| ()), Some(Tuning::default()))
+            .unwrap();
+        code::kernels(&CudaContext::new(0).unwrap(), 1).unwrap()
+    };
+    let (first, second) = (after_a_fit(), after_a_fit());
+    assert!(Arc::ptr_eq(&first.0, &second.0) && Arc::ptr_eq(&first.1, &second.1));
 }
 
 #[test]

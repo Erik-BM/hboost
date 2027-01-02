@@ -18,6 +18,15 @@ needed. With several GPUs, `device="cuda"` is the first one; [others can be chos
 `HBoostClassifier`, `HBoostExceedance`, `Thief`, `Ensembler` and `tune` train on the GPU too if their model says so, and every
 loss, strategy and parameter works.
 
+## The first fit of a process
+
+The package has compiled code for the GPUs of the Turing, Ampere, Ada and Hopper generations. For newer ones the driver
+compiles it when it is first used, which takes a while, and caches the result on disk. In a container without a lasting
+home folder, set `CUDA_CACHE_PATH` to a folder that persists, or every new container compiles again.
+
+The loaded code and the connection to the GPU stay there until the process ends, so that later fits need not load them
+again. They take some of its memory.
+
 ## Several GPUs
 
 `device` says which GPUs train:
@@ -67,10 +76,15 @@ order, so they can differ in the last bits, and later trees can then differ too.
 
 Every boosting round runs on the GPU, whatever the loss, strategy and parameters are. The binned inputs, targets and forecasts are
 copied there once. The CPU only chooses among the best splits of each input and puts the trees together.
-With [`tune(..., reuse=True)`](tuning.md#tuning-the-parameters), the binned inputs and the values behind them also stay on the GPU
-from one run of a split to the next, as long as at least half of its memory is free and without `neighbors`.
+With [`tune(..., reuse=True)`](tuning.md#tuning-the-parameters), the binned inputs and the values behind them, also those of the
+evaluation data, stay on the GPU from one run of a split to the next, as long as at least half of its memory is free and without
+`neighbors`.
 
-Preparing the data stays on the CPU, and so does the loss of the data that early stopping watches. On the first machine below,
+The data that early stopping watches is judged on the GPU too, on the first one with several: its loss or
+[`eval_metric`](tuning.md#stopping-on-a-metric) is computed there after every round. With `neighbors` it stays on the CPU, as
+the forecasts change its inputs every round.
+
+Preparing the data stays on the CPU. On the first machine below,
 `trajectory` was faster on the GPU from 1000 windows on. Next to a faster CPU, small data may train faster without it.
 
 Training on 100 000 windows of 576 inputs with a horizon of 24 steps, in a Kaggle notebook:
@@ -115,6 +129,8 @@ python benchmarks/compare_devices.py --windows 100000
 The GPU rounds gradients to 18 bits, relative to the largest one. This can change the choice between two splits that are almost
 equally good, so forecasts can differ a little from those of the CPU, without being better or worse on average.
 Two trainings on the same GPUs with the same data and `seed` give the same model.
+The loss or metric of the evaluation data is added up in another order than on the CPU, so it can differ in the last bits, and
+where two rounds are almost equally good, early stopping can keep another one.
 
 A model does not remember where its trees come from: `predict`, `explain`, `save` and `load` run on the CPU, and work on machines
 without a GPU or `hboost-cuda`.
@@ -133,6 +149,9 @@ hBoost never changes to the CPU by itself. `fit` raises an error and leaves the 
     - 8 bytes for each of `sketch_dim + 2` numbers per window, or with `strategy="step"` per window and step,
       and with `"recursive"` per [window of one step](strategies.md#recursive-forecasts).
       The default `sketch_dim="auto"` counts as 8 for trees of up to 8 outputs and as 4 for others,
+    - for the [evaluation data](tuning.md#stopping-on-a-metric), on the first GPU: its series with 5 bytes per value, and 4 bytes
+      each for its targets, their weights and the forecasts, and with an `eval_metric` for the forecasts once more, or twice more
+      with `early_stopping_per_output`,
     - the sums of every leaf of a tree: with 576 inputs and otherwise default parameters, about 2 MB per leaf. Of
       [several GPUs](#several-gpus), only the first keeps these for every leaf. The others hold those of one leaf at a time.
 

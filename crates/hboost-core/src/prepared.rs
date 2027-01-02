@@ -4,6 +4,7 @@ use crate::booster::{FitData, Model};
 use crate::cuda::Kept;
 use crate::data::Windows;
 use crate::grower::Table;
+use crate::metric::EvalUnits;
 use crate::params::{Objective, Params, Strategy};
 use crate::{ensure, Result};
 
@@ -17,6 +18,8 @@ pub struct Prepared {
     pub(crate) model: Model,
     pub(crate) train: Table,
     pub(crate) eval: Option<Table>,
+    /// What `eval_metric` needs to judge in the units of the user.
+    pub(crate) units: Option<EvalUnits>,
     /// What trainings on the GPU share.
     pub(crate) gpu: Kept,
 }
@@ -41,9 +44,32 @@ impl Prepared {
             eval_shape: eval.map(Shape::of),
             train: train_table,
             eval: eval_table,
+            units: None,
             model,
             gpu: Kept::default(),
         })
+    }
+
+    /// Makes `eval_metric` judge in these units instead of those of the evaluation data.
+    pub fn judge_in(&mut self, units: EvalUnits) -> Result<()> {
+        let shape = self.eval_shape.as_ref();
+        ensure!(shape.is_some(), "there is no evaluation data to judge");
+        let shape = shape.unwrap();
+        let windows = shape.x[1] * shape.n_targets;
+        let targets = windows * shape.horizon;
+        let fits = |n: usize, want: usize| n == 0 || n == want;
+        ensure!(
+            fits(units.y.len(), targets)
+                && units
+                    .weight
+                    .as_ref()
+                    .is_none_or(|w| w.len() == units.y.len())
+                && fits(units.center.len(), windows)
+                && units.scale.len() == units.center.len(),
+            "the units do not have the shape of the evaluation data"
+        );
+        self.units = Some(units);
+        Ok(())
     }
 
     /// Refuses parameters and data that would have been prepared differently. The values of the

@@ -2,7 +2,7 @@
 
 #[cfg(feature = "cuda")]
 use hboost_core::{fit_prepared_on_gpu as core_fit, Failure};
-use hboost_core::{FitData, Model, Params, Prepared, Progress, Windows};
+use hboost_core::{EvalUnits, FitData, Model, Params, Prepared, Progress, Windows};
 use numpy::{IntoPyArray, PyArray1, PyReadonlyArray1};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -99,6 +99,35 @@ fn with_threads<T: Send>(
     })
 }
 
+/// `(y, weight, center, scale, order, events)`, see `EvalUnits`.
+type RawUnits<'py> = (
+    Option<PyReadonlyArray1<'py, f32>>,
+    Option<PyReadonlyArray1<'py, f32>>,
+    Option<PyReadonlyArray1<'py, f64>>,
+    Option<PyReadonlyArray1<'py, f64>>,
+    i8,
+    Vec<Vec<bool>>,
+);
+
+fn units(raw: &RawUnits) -> PyResult<EvalUnits> {
+    let (y, weight, center, scale, order, events) = raw;
+    let doubles = |v: &Option<PyReadonlyArray1<f64>>| {
+        let copy = |v: &PyReadonlyArray1<f64>| Ok::<_, PyErr>(v.as_slice()?.to_vec());
+        v.as_ref()
+            .map(copy)
+            .transpose()
+            .map(Option::unwrap_or_default)
+    };
+    Ok(EvalUnits {
+        y: optional(y)?.unwrap_or_default(),
+        weight: optional(weight)?,
+        center: doubles(center)?,
+        scale: doubles(scale)?,
+        order: *order,
+        events: events.clone(),
+    })
+}
+
 struct Owned {
     x: Windows,
     future: Option<Windows>,
@@ -151,6 +180,8 @@ struct PyPrepared {
 /// Bins the inputs. `fit` trains from the result, any number of times, with parameters that agree
 /// with these in all that shapes the bins.
 #[pyfunction]
+#[pyo3(signature = (params, train, eval, horizon, n_targets, n_jobs, judged=None))]
+#[allow(clippy::too_many_arguments)]
 fn prepare(
     py: Python<'_>,
     params: &str,
@@ -159,6 +190,7 @@ fn prepare(
     horizon: usize,
     n_targets: usize,
     n_jobs: usize,
+    judged: Option<RawUnits>,
 ) -> PyResult<PyPrepared> {
     let params = parse(params)?;
     let train = Owned::new(&train)?;
@@ -173,8 +205,12 @@ fn prepare(
             )
         })
     })?;
+    let mut core = core.map_err(invalid)?;
+    if let Some(raw) = &judged {
+        core.judge_in(units(raw)?).map_err(invalid)?;
+    }
     Ok(PyPrepared {
-        core: core.map_err(invalid)?,
+        core,
         train,
         eval,
         horizon,

@@ -1,6 +1,7 @@
 //! What everything on the GPU needs: a connection to it, buffers, and a way to start kernels.
 
 use super::clock::{self, Cpu};
+use super::code;
 use super::Gpus;
 use crate::grower::{Column, Table};
 use cudarc::driver::sys;
@@ -73,8 +74,15 @@ pub(super) fn connect(gpus: Gpus) -> Result<Vec<Arc<CudaContext>>, String> {
         ));
     }
     let one = |n: usize| {
-        let context = CudaContext::new(n).map_err(none)?;
-        let (major, minor) = context.compute_capability().map_err(failed)?;
+        // A GPU that fails here is broken, so what is loaded on it is given up.
+        let forget = |e| {
+            code::forget(n);
+            e
+        };
+        let context = CudaContext::new(n).map_err(forget).map_err(none)?;
+        let (major, minor) = (context.compute_capability())
+            .map_err(forget)
+            .map_err(failed)?;
         if (major, minor) < (7, 5) {
             let name = context.name().map_err(failed)?;
             return Err(format!(

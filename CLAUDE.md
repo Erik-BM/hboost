@@ -51,7 +51,8 @@ targets belong to which tree of a round, and `objective.rs` holds the losses.
 - Splits are searched on a random projection of the gradients, whose width `W` (`sketch_dim`) is a const generic. Leaf
   values use every output.
 - With the feature `cuda`, `Trainer` in `cuda/trainer.rs` does whole rounds on the GPU, for every loss and strategy. `train.cu`, `histogram.cu` and `leaves.cu` repeat the
-  gradients, split search, leaves and `add_stage` of the CPU: change both together. A new loss, parameter or kind of column needs its place there too, and a
+  gradients, split search, leaves, `add_stage` and, for the evaluation data (`cuda/eval.rs`), `losses` and `metric.rs` of the CPU:
+  change both together. A new loss, parameter or kind of column needs its place there too, and a
   line in the cases of `cuda/tests.rs`. The structs in `common.h` and the `.cu` files mirror those in Rust. Without the feature, `cuda/absent.rs` stands in. CI has no GPU.
 - `Trainer` splits the windows into one `Part` (`cuda/train.rs`) on every GPU. Histograms are added up on the first, sums of floats on the CPU.
   Start the work of all parts before waiting for any, and bind the context of a part before anything of it is dropped. Tests with

@@ -49,6 +49,41 @@ pub enum ClassLoss {
     WrongSide(f32),
 }
 
+/// What early stopping watches on the evaluation data, measured on forecasts as `predict` gives
+/// them, with the weights of the data alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Metric {
+    Mae,
+    Mse,
+    Rmse,
+    /// The absolute error divided by the target's size, or by one for targets below one.
+    Mape,
+    Smape,
+    /// The sum of the absolute errors over the sum of the sizes of the targets.
+    Wape,
+    /// The mean over quantiles of the pinball loss.
+    Pinball,
+    /// Twice the pinball losses, each weighted by the share of the levels that its quantile stands for.
+    Crps,
+    LogLoss,
+    Brier,
+    ErrorRate,
+}
+
+impl Metric {
+    fn fits(self, objective: &Objective) -> bool {
+        match self {
+            Self::Pinball | Self::Crps => matches!(objective, Objective::Quantile(_)),
+            Self::LogLoss | Self::Brier | Self::ErrorRate => objective.is_classes(),
+            _ => !matches!(
+                objective,
+                Objective::Quantile(_) | Objective::Classes { .. }
+            ),
+        }
+    }
+}
+
 /// How a tree takes shape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -186,6 +221,9 @@ pub struct Params {
     /// add nothing to it. Only with `early_stopping_rounds`.
     #[serde(default)]
     pub early_stopping_per_output: bool,
+    /// What the evaluation data is judged by instead of the loss.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eval_metric: Option<Metric>,
     /// The rounds of every output, in the order of `Model::best_rounds`, without early stopping:
     /// later trees add nothing to it. Empty gives every output all rounds.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -241,6 +279,7 @@ impl Default for Params {
             max_drop: default_max_drop(),
             early_stopping_rounds: 0,
             early_stopping_per_output: false,
+            eval_metric: None,
             rounds_per_output: vec![],
             seed: 0,
         }
@@ -332,6 +371,10 @@ impl Params {
         ensure!(
             matches!(self.sketch_dim, 0 | 1 | 2 | 4 | 8 | 16),
             "sketch_dim must be 1, 2, 4, 8 or 16"
+        );
+        ensure!(
+            self.eval_metric.is_none_or(|m| m.fits(&self.objective)),
+            "eval_metric does not fit the objective"
         );
         // Both make later trees depend on values that stopping would take away.
         ensure!(

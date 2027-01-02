@@ -105,6 +105,15 @@ class HBoostExceedance(HBoostClassifier):
             raise ValueError(f"thresholds must differ from each other, got {self.thresholds!r}")
         return np.sort(-cuts[cuts < 0]), np.sort(cuts[cuts > 0])
 
+    def _events(self) -> list[list[bool]]:
+        down, up = self._sides()
+        out = []
+        for threshold in np.asarray(self.thresholds, float):
+            sign, cuts = (1, up) if threshold > 0 else (-1, down)
+            # Interval ``n`` on a side passes its ``n - 1`` nearest thresholds.
+            out.append((sign * self.classes_ >= np.searchsorted(cuts, sign * threshold) + 2).tolist())
+        return out
+
     def _absent(self, y: np.ndarray) -> np.ndarray:
         return np.isnan(y)  # The number of an interval may equal ``missing``.
 

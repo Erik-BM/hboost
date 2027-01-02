@@ -2,12 +2,13 @@ use crate::binning::Binner;
 use crate::channels::{aligned, BinnedChannel, BIN_SAMPLE};
 #[cfg(feature = "cuda")]
 use crate::cuda::Gpus;
-use crate::cuda::{Kept, Start, Trainer, Tuning};
+use crate::cuda::{EvalStart, Kept, Start, Trainer, Tuning};
 use crate::data::Windows;
 use crate::dropout::{scale, scaled, Dropout};
 use crate::features::{Channel, Stat};
 use crate::grower::{step_bins, Cell, Column, Grower, Layout, Node, Table, Tree};
 use crate::leaves::{LeafFit, LeafFitter};
+use crate::metric::{EvalUnits, Judge};
 use crate::monotone::enforce;
 use crate::objective::softmax;
 use crate::params::{Params, Strategy};
@@ -234,6 +235,7 @@ pub fn fit_prepared_on_gpu(
 struct Tables<'a> {
     train: Cow<'a, Table>,
     eval: Option<Cow<'a, Table>>,
+    units: Option<&'a EvalUnits>,
     kept: &'a Kept,
 }
 
@@ -250,6 +252,7 @@ pub(crate) fn fit_with(
     let tables = Tables {
         train: Cow::Owned(prepared.train),
         eval: prepared.eval.map(Cow::Owned),
+        units: None,
         kept: &prepared.gpu,
     };
     prepared
@@ -273,6 +276,7 @@ pub(crate) fn fit_prepared_with(
     let tables = Tables {
         train: Cow::Borrowed(&prepared.train),
         eval: prepared.eval.as_ref().map(Cow::Borrowed),
+        units: prepared.units.as_ref(),
         kept: &prepared.gpu,
     };
     let model = prepared.model.clone();
@@ -302,6 +306,9 @@ impl Model {
         if params.balance > 0 {
             model.sizes = model.fit_sizes(train);
         }
+        // A metric judges the evaluation data as it was before balancing.
+        let judge = params.eval_metric.zip(eval);
+        let judge = judge.map(|(metric, e)| Judge::new(metric, e, tables.units));
         let (mut y, mut eval_y) = (vec![], vec![]);
         let train = &model.balanced(train, &mut y);
         let eval = eval.map(|e| model.balanced(e, &mut eval_y));
@@ -314,17 +321,27 @@ impl Model {
                 e.init.is_some() == train.init.is_some(),
                 "starting values are needed for both training and evaluation data, or for neither"
             );
-            // Without a score, no round would count as the best one.
-            ensure!(
-            params.early_stopping_rounds == 0 || !model.loss(e, &model.start(e.x, e.init)).is_nan(),
-            "every evaluation target is missing or has zero weight, but early stopping needs some"
-        );
-            if params.early_stopping_rounds > 0 && params.early_stopping_per_output {
-                let losses = model.group_losses(e, &model.start(e.x, e.init));
+            if params.early_stopping_rounds > 0 {
+                let start = model.start(e.x, e.init);
+                let judge = judge.as_ref();
+                // Without a score, no round would count as the best one.
+                let score = model.judged(judge, e, &start);
                 ensure!(
-                    losses.iter().all(|(loss, _)| !loss.is_nan()),
-                    "early_stopping_per_output needs evaluation data for every target"
+                    !score.is_nan(),
+                    "every evaluation target is missing or has zero weight, but early stopping needs some"
                 );
+                // Only wape, whose sum of targets can be 0, has no finite score to start from.
+                ensure!(
+                    judge.is_none_or(|_| score.is_finite()),
+                    "wape needs an evaluation target other than 0 to stop early"
+                );
+                if params.early_stopping_per_output {
+                    let parts = model.judged_groups(judge, e, &start);
+                    ensure!(
+                        parts.iter().all(|(loss, _)| judge.map_or(!loss.is_nan(), |_| loss.is_finite())),
+                        "early_stopping_per_output needs evaluation data for every target, and wape one other than 0"
+                    );
+                }
             }
         }
         ensure!(
@@ -338,11 +355,11 @@ impl Model {
             dim => dim,
         };
         match sketch.min(outputs.next_power_of_two()) {
-            1 => model.boost::<1>(train, eval, tables, on_round, gpu),
-            2 => model.boost::<2>(train, eval, tables, on_round, gpu),
-            4 => model.boost::<4>(train, eval, tables, on_round, gpu),
-            8 => model.boost::<8>(train, eval, tables, on_round, gpu),
-            _ => model.boost::<16>(train, eval, tables, on_round, gpu),
+            1 => model.boost::<1>(train, eval, judge, tables, on_round, gpu),
+            2 => model.boost::<2>(train, eval, judge, tables, on_round, gpu),
+            4 => model.boost::<4>(train, eval, judge, tables, on_round, gpu),
+            8 => model.boost::<8>(train, eval, judge, tables, on_round, gpu),
+            _ => model.boost::<16>(train, eval, judge, tables, on_round, gpu),
         }
         .map_err(Failure::Gpu)?;
         Ok(self)
@@ -921,6 +938,7 @@ impl Model {
         &mut self,
         train: &FitData,
         eval: Option<&FitData>,
+        judge: Option<Judge>,
         tables: Tables,
         on_round: &mut dyn FnMut(Progress) -> bool,
         gpu: Option<Tuning>,
@@ -929,8 +947,10 @@ impl Model {
         let Tables {
             train: mut table,
             eval: eval_table,
+            units: _,
             kept,
         } = tables;
+        let judge = judge.as_ref();
         let targets = Targets::new(self, train);
         let (dims, steps, stages) = (targets.dims, targets.steps, targets.own.len());
         let all_columns = self.columns();
@@ -945,7 +965,12 @@ impl Model {
         let folds = if params.neighbors == (0, 0) { 0 } else { FOLDS };
         let (sum, total) = self.losses(train, &pred);
         let mut train_loss = sum / total;
-        // With a GPU, `pred` and `without` stay as they are, and it has the current ones.
+        let mut held_out = eval
+            .zip(eval_table)
+            .map(|(e, table)| (e, table, self.start(e.x, e.init)));
+        let per_output = params.early_stopping_rounds > 0 && params.early_stopping_per_output;
+        // With a GPU, `pred`, `without` and the forecasts of `held_out` stay as they are, and it has the current
+        // ones. `neighbors` change the inputs of the evaluation data every round, so it stays on the CPU with them.
         let on_gpu = |tuning| {
             let start = Start {
                 model: self,
@@ -957,22 +982,44 @@ impl Model {
                 total,
                 folds,
                 kept,
+                eval: (held_out.as_ref())
+                    .filter(|_| params.neighbors == (0, 0))
+                    .map(|(e, table, pred)| EvalStart {
+                        table,
+                        data: **e,
+                        judge,
+                        pred,
+                        per_output,
+                    }),
             };
             Trainer::new(start, tuning)
         };
         let mut trainer = gpu.map(on_gpu).transpose()?;
-        let mut held_out = eval
-            .zip(eval_table)
-            .map(|(e, table)| (e, table, self.start(e.x, e.init)));
-        self.start_loss = held_out.as_ref().map(|(e, _, p)| self.loss(e, p));
+        let judged_on_gpu = trainer.as_ref().is_some_and(Trainer::has_eval);
+        // Also the start is judged there, so that every round is compared with sums of the same kind.
+        let start_score = trainer.as_mut().and_then(Trainer::judge);
+        if let Some(error) = trainer.as_ref().and_then(Trainer::error) {
+            return Err(error);
+        }
+        self.start_loss = held_out.as_ref().map(|(e, _, p)| match &start_score {
+            Some(score) => score.all,
+            None => self.judged(judge, e, p),
+        });
         let mut best = (0, self.start_loss);
-        let per_output = params.early_stopping_rounds > 0 && params.early_stopping_per_output;
         // The best round of every group of outputs, its loss and its weight.
         let mut groups: Vec<(usize, f64, f64)> = match &held_out {
             Some((e, _, p)) if per_output => {
-                let losses = self.group_losses(e, p);
+                let losses = match start_score {
+                    Some(score) => score.groups,
+                    None => self.judged_groups(judge, e, p),
+                };
                 losses.into_iter().map(|(l, n)| (0, l, n)).collect()
             }
+            _ => vec![],
+        };
+        // With a metric, every output of the evaluation data as it was after its best round. On a GPU, it has them.
+        let mut stopped_at = match &held_out {
+            Some((_, _, p)) if per_output && judge.is_some() && !judged_on_gpu => p.clone(),
             _ => vec![],
         };
         // A stream per stage, so that no step depends on how many follow it.
@@ -1114,7 +1161,10 @@ impl Model {
                         None => self.add_stage(&table, &tree, stage, &mut pred),
                     }
                     if let Some((_, table, p)) = &mut held_out {
-                        self.add_stage(table, &tree, stage, p);
+                        match trainer.as_mut().filter(|_| judged_on_gpu) {
+                            Some(trainer) => trainer.add_eval(table, tree[0], stage),
+                            None => self.add_stage(table, &tree, stage, p),
+                        }
                     }
                 }
                 // The new trees were fitted to what the dropped ones explain too, so they share it. They have
@@ -1142,9 +1192,9 @@ impl Model {
                     .iter()
                     .for_each(|&r| dropout.factors[r] *= k * share);
                 dropout.factors.push(share);
-                let loss = match &mut trainer {
+                let (loss, score) = match &mut trainer {
                     Some(trainer) => trainer.loss(),
-                    None => self.loss(train, &pred),
+                    None => (self.loss(train, &pred), None),
                 };
                 let last_loss = std::mem::replace(&mut train_loss, loss);
                 let moved = train_loss < last_loss * (1.0 - 1e-6);
@@ -1155,15 +1205,36 @@ impl Model {
                 if params.neighbors != (0, 0) {
                     self.forecast_bins.push(binners);
                 }
-                let eval_loss = held_out.as_ref().map(|(e, _, p)| self.loss(e, p));
+                let eval_loss = held_out.as_ref().map(|(e, _, p)| match &score {
+                    Some(score) => score.all,
+                    None => self.judged(judge, e, p),
+                });
                 if eval_loss < best.1 {
                     best = (round, eval_loss);
                     best_factors.clone_from(&dropout.factors);
                 }
                 if let Some((e, _, p)) = held_out.as_ref().filter(|_| per_output) {
-                    for (group, (loss, _)) in groups.iter_mut().zip(self.group_losses(e, p)) {
+                    let losses = match score {
+                        Some(score) => score.groups,
+                        None => self.judged_groups(judge, e, p),
+                    };
+                    let mut better = vec![false; groups.len()];
+                    for ((group, (loss, _)), better) in
+                        groups.iter_mut().zip(losses).zip(&mut better)
+                    {
                         if loss < group.1 {
                             (group.0, group.1) = (round, loss);
+                            *better = true;
+                        }
+                    }
+                    match trainer.as_mut().filter(|_| judged_on_gpu) {
+                        Some(trainer) => trainer.keep(&better),
+                        None => {
+                            for (o, (kept, &now)) in stopped_at.iter_mut().zip(p).enumerate() {
+                                if better[self.group(o % self.outputs())] {
+                                    *kept = now;
+                                }
+                            }
                         }
                     }
                 }
@@ -1190,7 +1261,22 @@ impl Model {
             let (sum, n) = groups
                 .iter()
                 .fold((0.0, 0.0), |(sum, n), g| (sum + g.1 * g.2, n + g.2));
-            self.kept_loss = Some(sum / n);
+            // A metric need not add up over the groups, as forecasts are sorted, so it is measured anew.
+            self.kept_loss = match (judge, &held_out) {
+                (Some(j), Some((e, _, _))) => {
+                    Some(match trainer.as_mut().filter(|_| judged_on_gpu) {
+                        Some(trainer) => {
+                            let kept = trainer.judge_kept();
+                            match trainer.error() {
+                                Some(error) => return Err(error),
+                                None => kept.unwrap_or(f64::NAN),
+                            }
+                        }
+                        None => self.judged(Some(j), e, &stopped_at),
+                    })
+                }
+                _ => Some(sum / n),
+            };
         } else if params.early_stopping_rounds > 0 {
             self.kept_loss = best.1;
         }
@@ -1235,18 +1321,34 @@ impl Model {
             None => self.add_stage(table, &all, stage, pred),
         }
         if let Some((table, pred)) = held_out {
-            self.add_stage(table, &all, stage, pred);
+            match trainer.as_mut().filter(|t| t.has_eval()) {
+                Some(trainer) => all.iter().for_each(|t| trainer.add_eval(table, t, stage)),
+                None => self.add_stage(table, &all, stage, pred),
+            }
         }
     }
 
     /// The group that stops as one with output `o` of a window: a target and quantile, or a target
     /// for classes, whose scores only mean something together.
-    fn group(&self, o: usize) -> usize {
+    pub(crate) fn group(&self, o: usize) -> usize {
         let (nq, k) = (self.n_quantiles(), self.n_targets);
         match self.params.objective.is_classes() {
             true => o / nq % k,
             false => o % (k * nq),
         }
+    }
+
+    /// What early stopping watches: the metric if there is one, else the loss.
+    fn judged(&self, judge: Option<&Judge>, d: &FitData, pred: &[f32]) -> f64 {
+        judge.map_or_else(|| self.loss(d, pred), |j| self.metric(j, pred))
+    }
+
+    /// `judged` of every group, and its weight.
+    fn judged_groups(&self, judge: Option<&Judge>, d: &FitData, pred: &[f32]) -> Vec<(f64, f64)> {
+        judge.map_or_else(
+            || self.group_losses(d, pred),
+            |j| self.metric_groups(j, pred),
+        )
     }
 
     /// `loss` of every group, and its weight.
@@ -1277,6 +1379,28 @@ impl Model {
             }
         }
         sums.into_iter().map(|(sum, n)| (sum / n, n)).collect()
+    }
+
+    /// The loss or the metric of `eval`, of all outputs and of every group, from all trees on the CPU.
+    #[cfg(all(test, feature = "cuda"))]
+    pub(crate) fn judged_on_cpu(
+        &self,
+        eval: &FitData,
+        units: Option<&EvalUnits>,
+    ) -> (f64, Vec<(f64, f64)>) {
+        let judge = self.params.eval_metric.map(|m| Judge::new(m, eval, units));
+        let mut y = vec![];
+        let balanced = self.balanced(eval, &mut y);
+        let table = self.table(eval.x, eval.future, None);
+        let mut pred = self.start(eval.x, eval.init);
+        for (i, tree) in self.trees.iter().enumerate() {
+            self.add_stage(&table, &[tree], i % self.trees_per_round(), &mut pred);
+        }
+        let judge = judge.as_ref();
+        (
+            self.judged(judge, &balanced, &pred),
+            self.judged_groups(judge, &balanced, &pred),
+        )
     }
 
     /// Takes from every tree what it would add to a group after that group's best round.

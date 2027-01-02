@@ -24,10 +24,13 @@ _N_SPLITS = 5
 _PATIENCE = 50  # For models without early stopping of their own.
 # The loss of a model says nothing about that of another with a different value of these.
 _LOSS = (
-    "objective quantiles huber_delta transform balance_targets missing mu gamma classes class_weight thresholds"
+    "objective quantiles huber_delta transform balance_targets missing mu gamma classes class_weight thresholds "
+    "eval_metric"
 ).split()
 # With balanced targets, nor with these, which change where training starts.
 _START = "baseline boost_from normalize target_order target_features".split()
+# A metric is in the units of the target, but these change what it measures.
+_METRIC = "quantiles missing classes thresholds eval_metric".split()
 
 Score = str | Callable[[np.ndarray, np.ndarray], Any]
 
@@ -109,11 +112,11 @@ def tune(
     scoring
         What to minimise: the name of a metric or a function. The function gets the true targets of the test
         windows, as they are in ``y``, and what ``model.predict`` returns for them, and returns a number.
-        Default: the loss that the model trains with, with ``early_stopping_per_output`` that of every output at
-        its own best round.
+        Default: the ``eval_metric`` of the model, or else the loss that it trains with; with
+        ``early_stopping_per_output`` that of every output at its own best round.
 
-        Metrics are ``"mae"``, ``"mse"``, ``"rmse"``, ``"mape"``, ``"smape"`` and ``"wape"``; ``"pinball"`` for
-        quantiles; ``"log_loss"``, ``"brier"`` and ``"error_rate"`` for classes, the first two also for
+        Metrics are ``"mae"``, ``"mse"``, ``"rmse"``, ``"mape"``, ``"smape"`` and ``"wape"``; ``"pinball"`` and
+        ``"crps"`` for quantiles; ``"log_loss"``, ``"brier"`` and ``"error_rate"`` for classes, the first two also for
         thresholds. They skip missing targets and use ``sample_weight``; a function has to do so itself.
 
         With a list, or a dictionary of names, the first one is minimised and ``trials_`` reports the others.
@@ -174,6 +177,7 @@ def tune(
     data = {k: None if a is None else np.asarray(a) for k, a in data.items()}
     same_length(X=X, y=y, **data)
     ranges = _ranges(model, method, space)
+    model._check_metric()
     metrics = _named_metrics(model, scoring)
     if scoring is None:
         _check_loss(model, ranges, y.ndim == X.ndim and y.shape[-1] > 1)
@@ -490,7 +494,7 @@ def _tpe(ranges: dict[str, Any], own: dict[str, Any], seed: int) -> _Search:
 def _named_metrics(model: HBoost, scoring: Any) -> dict[str, Any]:
     """Every metric by its name, the one to minimise first; None stands for the loss of the model."""
     if scoring is None:
-        return {"loss": None}
+        return {model.eval_metric or "loss": None}
     if isinstance(scoring, str) or callable(scoring):
         scoring = [scoring]
     if not isinstance(scoring, Mapping):
@@ -511,7 +515,10 @@ def _named_metrics(model: HBoost, scoring: Any) -> dict[str, Any]:
 def _check_loss(model: HBoost, ranges: Mapping[str, Any], several: bool) -> None:
     """Refuse to compare losses that measure different things."""
     balanced = several and not model._labels and model.balance_targets is not False
-    changed = [name for name in ranges if name in _LOSS or balanced and name in _START]
+    if model.eval_metric is not None:
+        changed = [name for name in ranges if name in _METRIC]
+    else:
+        changed = [name for name in ranges if name in _LOSS or balanced and name in _START]
     strategies = {model.strategy, *ranges.get("strategy", ())}
     if len(strategies) > 1 and "recursive" in strategies:  # Whose loss is that of one step.
         changed.append("strategy")

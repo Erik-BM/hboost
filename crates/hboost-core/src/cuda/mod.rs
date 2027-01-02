@@ -8,10 +8,14 @@
 
 #[cfg(feature = "cuda")]
 mod clock;
+#[cfg(feature = "cuda")]
+mod code;
 #[cfg(any(test, feature = "cuda"))]
 mod cuts;
 #[cfg(feature = "cuda")]
 mod device;
+#[cfg(feature = "cuda")]
+mod eval;
 #[cfg(any(test, feature = "cuda"))]
 mod fold;
 #[cfg(feature = "cuda")]
@@ -33,8 +37,9 @@ pub(crate) use absent::{Kept, Trainer};
 #[cfg(all(test, feature = "cuda"))]
 mod tests;
 
-use crate::booster::Model;
+use crate::booster::{FitData, Model};
 use crate::grower::Table;
+use crate::metric::Judge;
 use crate::targets::Targets;
 
 /// The GPUs that train.
@@ -108,4 +113,28 @@ pub(crate) struct Start<'a> {
     pub folds: usize,
     /// What earlier trainings on the same table left on the GPU.
     pub kept: &'a Kept,
+    /// The evaluation data, if the GPU is to judge the forecasts of it.
+    pub eval: Option<EvalStart<'a>>,
+}
+
+/// What the evaluation on the GPU starts from.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) struct EvalStart<'a> {
+    pub table: &'a Table,
+    /// With balanced targets, as training has them.
+    pub data: FitData<'a>,
+    /// What it is judged by, if not by the loss.
+    pub judge: Option<&'a Judge<'a>>,
+    pub pred: &'a [f32],
+    /// Whether groups of outputs stop on their own.
+    pub per_output: bool,
+}
+
+/// What the evaluation data says after a round.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) struct Score {
+    /// The loss or the metric of all outputs.
+    pub all: f64,
+    /// That of every group that stops on its own, and its weight; empty if none do.
+    pub groups: Vec<(f64, f64)>,
 }

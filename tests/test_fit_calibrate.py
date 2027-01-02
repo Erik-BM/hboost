@@ -114,6 +114,20 @@ def test_wrong_calibration_is_refused(params, calibrate, message):
         HBoost(**params, **SMALL).fit(X, y, calibrate=calibrate)
 
 
+@pytest.mark.parametrize("flag", [True, False, np.True_, np.False_], ids=repr)
+@pytest.mark.parametrize("kind", [HBoost, HBoostClassifier, HBoostExceedance])
+def test_a_flag_instead_of_a_number_of_windows_is_refused(kind, flag):
+    X, y = table()
+    if kind is HBoost:
+        model = quantile_model()
+    elif kind is HBoostClassifier:
+        model, y = kind(**SMALL), (y > 0).astype(int)
+    else:
+        model = kind(thresholds=[1.0], **SMALL)
+    with pytest.raises(ValueError, match="number of windows, such as 90"):
+        model.fit(X, y, calibrate=flag)
+
+
 def test_windows_that_overlap_the_calibration_ones_are_left_out():
     from hboost import make_windows
 

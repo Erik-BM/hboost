@@ -18,7 +18,7 @@ from ._calibrate import class_factors, quantile_shifts
 from . import _budget, _core, _device, _recursive, _transform
 from ._encode import Categorical, Encoders
 from ._explain import Explanation, grouped
-from ._prepare import Samples, fit_scaler, read, same_length, samples, scaled, translated, windows
+from ._prepare import Samples, fit_scaler, flat, read, same_length, samples, scaled, translated, windows
 from ._scale import KINDS, Levels, Scaler
 
 _OBJECTIVES = ("l2", "l1", "huber", "mape", "quantile")
@@ -267,6 +267,14 @@ class HBoost:
         loss over the whole horizon; the classes of a target stop together. Training goes on while any of them
         improves. The trees are those of ordinary training, and after its best round they add nothing to an
         output. It cannot be used with ``neighbors`` or with a chain of targets.
+    eval_metric
+        What early stopping watches on the evaluation data, instead of the loss; training still minimises
+        ``objective``. ``"mae"``, ``"mse"``, ``"rmse"``, ``"mape"``, ``"smape"`` or ``"wape"``; ``"pinball"``
+        or ``"crps"`` for quantiles; ``"log_loss"``, ``"brier"`` or ``"error_rate"`` for classes, the first two
+        also for thresholds. It is measured as ``tune`` does: on forecasts in the units of the target, as
+        ``predict`` gives them before ``calibrate`` shifts them, with ``sample_weight`` as the only weights.
+        ``evals_result_["eval"]`` then holds it. Not with ``transform`` or ``strategy="recursive"``. None, the
+        default, watches the loss.
     n_jobs
         Threads for training and forecasting; 0 or -1 uses all cores. The model does not depend on it.
     device
@@ -354,6 +362,7 @@ class HBoost:
         early_stopping_rounds: int = 0,
         early_stopping_per_output: bool = False,
         rounds_per_output: Any = None,
+        eval_metric: str | None = None,
         validation_fraction: float = 0.1,
         seed: int = 0,
         n_jobs: int = 0,
@@ -425,13 +434,13 @@ class HBoost:
         ``budget_params_`` holds the chosen parameters, which give the same model again.
 
         ``verbose=n`` prints the loss every ``n`` rounds, and ``callback(round, train_loss, eval_loss)`` may
-        raise to abort.
+        raise to abort. With ``eval_metric``, ``eval_loss`` is the metric.
 
         ``calibrate=n`` holds out the latest ``n`` windows, after those of early stopping, and corrects later
         forecasts by what was seen there: every quantile of a target is shifted by that quantile of its errors,
         and the probabilities of classes are rescaled until their mean is the share of each class. The
         correction is that of all steps together and stays fixed until the next ``fit``. It needs
-        ``objective="quantile"`` or a model of classes.
+        ``objective="quantile"`` or a model of classes. ``n`` is a number such as 90, not True.
         """
         end = None if budget is None else _budget.deadline(budget)
         core = _device.core(self.device)
@@ -444,6 +453,8 @@ class HBoost:
         squeeze = np.ndim(y) == (1 if table else 2)
         if self.rounds_per_output is not None and budget is not None:
             raise ValueError("rounds_per_output fixes the number of rounds, so it takes no budget")
+        if isinstance(calibrate, (bool, np.bool_)):  # True would hold out a single window.
+            raise ValueError(f"calibrate must be a number of windows, such as 90, not {calibrate}")
         if calibrate < 0 or calibrate != int(calibrate):
             raise ValueError(f"calibrate must be a number of windows, got {calibrate}")
         if calibrate and not (self._labels or self.objective == "quantile"):
@@ -454,6 +465,7 @@ class HBoost:
         if calibrate:
             data, latest = data.hold_out_last(int(calibrate))
         params = self._core_params(n_targets)
+        self._check_metric()
         history = params["target_features"]
         recursive = self.strategy == "recursive"
         if recursive:
@@ -467,7 +479,8 @@ class HBoost:
         if recursive:
             _recursive.check_monotone(params["monotone"], params["monotone_future"], history)
         def prepare() -> _Ready:
-            return self._prepare_inputs(core, params, data, eval_set, table, history, horizon, n_targets)
+            given = (X, y, X_future, sample_weight)
+            return self._prepare_inputs(core, params, data, given, eval_set, table, history, horizon, n_targets)
 
         # Once: a budget trains twice, and what it changes does not shape the bins.
         ready = prepare() if self._reuse is None else self._reuse.get(_key(self), prepare)
@@ -543,6 +556,7 @@ class HBoost:
         core: Any,
         params: dict[str, Any],
         data: Samples,
+        given: tuple,
         eval_set: tuple[np.ndarray, ...] | None,
         table: bool,
         history: list[int],
@@ -562,7 +576,9 @@ class HBoost:
                 raise ValueError(f"eval y has shape {held_out.y.shape}, expected (N, {horizon}, {n_targets})")
             held_out = translated(self, encoders, held_out, history)
         elif self.early_stopping_rounds:
+            end = len(data.X)  # ``data`` is the first windows of what is ``given``.
             data, held_out = data.hold_out(self.validation_fraction)
+            latest = slice(end - len(held_out.X), end)
 
         counts = [len(data.X), 0 if held_out is None else len(held_out.X)]
         steps = horizon  # That the core forecasts at once.
@@ -573,21 +589,66 @@ class HBoost:
                 held_out = _recursive.one_step(held_out, history, self.seed, share=share)
 
         scaler, units = None, [1.0, 1.0]
+        # What the metric judges by, before ``normalize`` changes it.
+        judged, original = self.eval_metric is not None and held_out is not None, held_out
+        eval_levels = None
         if self.normalize != "none":
             scaler, levels = fit_scaler(self, encoders, data, history)
             data, units[0] = self._scaled(scaler, levels, data, steps)
             if held_out is not None:
-                held_out, units[1] = self._scaled(scaler, scaler.levels(held_out.X), held_out, steps)
+                eval_levels = scaler.levels(held_out.X)
+                held_out, units[1] = self._scaled(scaler, eval_levels, held_out, steps)
+        measured = None
+        if judged:
+            units[1] = 1.0  # A metric is in the units of the target.
+            if not self._labels:  # As given, not in ``target_order``.
+                if eval_set is not None:
+                    original = self._read(table, "eval ", *eval_set[:5], ordered=False)
+                else:
+                    original = self._read(table, "", *given, ordered=False).part(latest)
+            measured = self._judged_in(original, scaler, eval_levels)
 
         widths = [a.shape[2] if a is not None else 0 for a in (data.X, data.X_future)]
         # The core checks the length of the constraints, so they get entries for the new features here too.
-        given = params | {
+        settings = params | {
             signs: params[signs] + [0] * (width - len(params[signs])) if params[signs] else []
             for signs, width in zip(("monotone", "monotone_future"), widths)
         }
         train_set, eval_data = data.packed(), None if held_out is None else held_out.packed()
-        prepared = core.prepare(json.dumps(given), train_set, eval_data, steps, n_targets, self._threads())
+        inputs = (json.dumps(settings), train_set, eval_data, steps, n_targets, self._threads())
+        prepared = core.prepare(*inputs) if measured is None else core.prepare(*inputs, measured)
         return _Ready(prepared, encoders, scaler, units, counts, widths)
+
+    def _judged_in(self, data: Samples, scaler: Scaler | None, levels: Levels | None) -> tuple | None:
+        """What the core needs beyond the evaluation data to judge the forecasts of ``data`` as ``predict`` would,
+        or None if nothing."""
+        events, order = self._events(), 0 if self._labels else _ORDERS[self.target_order]
+        if self._labels:
+            return None if events is None else (None, None, None, None, 0, events)
+        if scaler is None and not order:
+            return None
+        center = scale = None
+        if levels is not None:
+            center, scale = (np.ascontiguousarray(a[:, scaler.targets], float).reshape(-1) for a in levels)
+        weight = None if data.weight is None else flat(data.weight)
+        return flat(data.y), weight, center, scale, order, []
+
+    def _events(self) -> list[list[bool]] | None:
+        """Which classes pass each threshold, for models of thresholds."""
+        return None
+
+    def _check_metric(self) -> None:
+        if self.eval_metric is None:
+            return
+        from ._metrics import names  # Which imports the models.
+
+        valid = names(self)
+        if not isinstance(self.eval_metric, str) or self.eval_metric not in valid:
+            raise ValueError(f"eval_metric must be one of {valid} for this model, or None, got {self.eval_metric!r}")
+        if self.strategy == "recursive":
+            raise ValueError("eval_metric does not go with strategy='recursive', which is judged one step at a time")
+        if self.transform is not None:
+            raise ValueError("eval_metric does not go with transform, whose inverse only Python knows")
 
     @property
     def best_rounds_(self) -> np.ndarray | None:
@@ -714,12 +775,14 @@ class HBoost:
         horizon, n_targets = self._shape
         return _recursive.roll(data, horizon, self._history(n_targets), run, self._sorted)
 
-    def _read(self, table: bool, name: str, X, y, X_future=None, weight=None, init=None) -> Samples:
-        """What ``fit`` gets, with all axes and the targets in order."""
+    def _read(
+        self, table: bool, name: str, X, y, X_future=None, weight=None, init=None, *, ordered: bool = True
+    ) -> Samples:
+        """What ``fit`` gets, with all axes and, unless ``ordered`` is False, the targets in order."""
         code = None if self._labels else self.missing  # Classes come as their numbers.
         data = read(X, y, X_future, weight, missing=self.missing, code=code, table=table, name=name)
         init = self._starts(init, np.shape(y), data.y.shape)
-        y, weight = self._ordered(data.y, data.weight)
+        y, weight = self._ordered(data.y, data.weight) if ordered else (data.y, data.weight)
         return data._replace(y=y, weight=weight, init=init)
 
     def _history(self, n_targets: int) -> list[int]:
@@ -858,6 +921,7 @@ class HBoost:
         new |= {"drop_rate": 0.0, "max_drop": 50}
         new["early_stopping_per_output"] = False
         new["rounds_per_output"] = None
+        new["eval_metric"] = None
         new["_calibration"] = None
         state = new | {"boost_from": self._defaults()["boost_from"]} | state
         if "_model" in state:
@@ -967,6 +1031,7 @@ class HBoost:
         params = {name: _plain(getattr(self, name)) for name in same}
         return params | {
             "rounds_per_output": self._core_rounds(n_targets),
+            "eval_metric": _plain(self.eval_metric),
             "sketch_dim": _plain(sketch),
             "objective": objective,
             "baseline": baseline,

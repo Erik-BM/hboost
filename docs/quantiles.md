@@ -10,15 +10,34 @@ rounds make the training days look ever better. Small trees, `strategy="step"`, 
 early stopping help, but early stopping picks the rounds by the loss, not by how often the targets fall in the range.
 Check that on data the model has not seen.
 
+## CRPS
+
+`"crps"` scores all quantiles together: twice the sum of their pinball losses, each weighted by the share of the levels
+that its quantile stands for. With the levels sorted, that share reaches up to halfway to the neighbouring levels, and
+to 0 and 1 at the ends. For 0.05, 0.25, 0.5, 0.75 and 0.95 the weights are 0.15, 0.225, 0.25, 0.225 and 0.15; a single
+quantile has weight 1. It is in the units of the target.
+
+It is a metric for [`tune`](tuning.md#tuning-the-parameters), as in `scoring="crps"`, and for early stopping, as in
+`HBoost(..., eval_metric="crps")`. The default loss is the plain average of the pinball losses, so `"pinball"` picks
+about the same round as the default: they differ where quantiles cross, which the metric sorts, and with several
+balanced targets, which the metric counts by their size. `"crps"` differs from both by its weights where the levels are
+unevenly spaced.
+
 ## Calibrating in `fit`
 
 `fit(..., calibrate=90)` holds out the latest 90 windows from training and shifts every quantile of a target by
 what its errors on them say it was off by. `predict` applies the shift from then on, and `save` keeps it. With
 early stopping, its windows come before those.
 
-The number counts windows, the rows of `X`, not steps. Day-ahead windows of hourly data, with `stride=24`, make
-90 of them 90 days, or 2,160 targets. With `stride=1` they are 90 starting times, less than four days apart, so
-take far more. Windows that overlap the held-out ones are not trained on either. For a table they are rows.
+The number counts windows, the rows of `X`, not steps, and `True` is refused. Day-ahead windows of hourly data,
+with `stride=24`, make 90 of them 90 days, or 2,160 targets. With `stride=1` they are 90 starting times, less than
+four days apart, so take far more. Windows that overlap the held-out ones are not trained on either. For a table
+they are rows, so 90 days of hourly data are `calibrate=2160`.
+
+Start with 90 day-ahead windows, and take no fewer than about 30. Compare the coverage on windows kept aside with and
+without it: the latest windows are lost to training and say how wrong the model was then, so calibrating can hurt where
+levels move. If you refit often and keep the forecasts of windows that the model had not seen, use
+[rolling calibration](#rolling-calibration) instead, which holds nothing out of training.
 
 ```python
 model.fit(X, y, X_future=X_future, calibrate=90)

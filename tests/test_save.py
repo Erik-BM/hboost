@@ -50,6 +50,7 @@ MODELS = {
     "categories": (small(**CODES), same),
     "own encoding": (small(**CUSTOM), same),
     "held out": (small(early_stopping_rounds=2), same),
+    "watched": (small(early_stopping_rounds=2, eval_metric="mae", normalize="mean"), same),
     "stopped per output": (small(early_stopping_rounds=2, early_stopping_per_output=True), same),
     "rounds per output": (small(rounds_per_output=([2], [3])), same),
     "words": (small(HBoostClassifier, class_weight={"up": 2.0}), names(["down", "flat", "up"])),

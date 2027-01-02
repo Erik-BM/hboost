@@ -33,7 +33,7 @@ def names(model: HBoost) -> tuple[str, ...]:
         return _THRESHOLDS
     if isinstance(model, HBoostClassifier):
         return _CLASSES
-    return ("pinball",) if model.objective == "quantile" else tuple(_NUMBERS)
+    return ("pinball", "crps") if model.objective == "quantile" else tuple(_NUMBERS)
 
 
 def score(
@@ -76,9 +76,14 @@ def score(
             return mean(((forecast - passed) ** 2).mean(axis=-1))
         p = np.where(passed, forecast, 1 - forecast)
         return mean(-np.log(np.maximum(p, _TINY)).mean(axis=-1))
-    if name == "pinball":
+    if name in ("pinball", "crps"):
         error, q = y[:, None] - forecast, np.asarray(model.quantiles, float)
-        return mean(np.maximum(q * error, (q - 1) * error).mean(axis=-1))
+        pinball = np.maximum(q * error, (q - 1) * error)
+        if name == "pinball":
+            return mean(pinball.mean(axis=-1))
+        # Each quantile stands for the levels up to halfway to its neighbours, or to 0 and 1.
+        edges = np.concatenate([[0], (q[1:] + q[:-1]) / 2, [1]])
+        return mean(2 * pinball @ np.diff(edges))
     return _NUMBERS[name](y, forecast, mean)
 
 
