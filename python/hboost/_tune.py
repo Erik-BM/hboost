@@ -24,8 +24,8 @@ _N_SPLITS = 5
 _PATIENCE = 50  # For models without early stopping of their own.
 # The loss of a model says nothing about that of another with a different value of these.
 _LOSS = (
-    "objective quantiles huber_delta transform balance_targets missing mu gamma classes class_weight thresholds "
-    "eval_metric"
+    "objective quantiles huber_delta bid_smoothing transform balance_targets missing mu gamma classes class_weight "
+    "thresholds eval_metric"
 ).split()
 # With balanced targets, nor with these, which change where training starts.
 _START = "baseline boost_from normalize target_order target_features".split()
@@ -116,8 +116,10 @@ def tune(
         ``early_stopping_per_output`` that of every output at its own best round.
 
         Metrics are ``"mae"``, ``"mse"``, ``"rmse"``, ``"mape"``, ``"smape"`` and ``"wape"``; ``"pinball"`` and
-        ``"crps"`` for quantiles; ``"log_loss"``, ``"brier"`` and ``"error_rate"`` for classes, the first two also for
-        thresholds. They skip missing targets and use ``sample_weight``; a function has to do so itself.
+        ``"crps"`` for quantiles; ``"lost_revenue"``, the share of an oracle's revenue that forecasts miss as bids
+        (see ``revenue_share``), for numbers, and the only one for ``objective="bid"``; ``"log_loss"``,
+        ``"brier"`` and ``"error_rate"`` for classes, the first two also for thresholds. They skip missing targets
+        and use ``sample_weight``; a function has to do so itself.
 
         With a list, or a dictionary of names, the first one is minimised and ``trials_`` reports the others.
     cv

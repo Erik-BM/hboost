@@ -3,6 +3,70 @@ use crate::params::{ClassLoss, Objective};
 /// Steps towards the best constant for the Huber loss; a few suffice from the median.
 const HUBER_STEPS: usize = 50;
 
+/// Cells for the best constant bid per width of its sigmoid, and the most of them.
+const CELLS_PER_WIDTH: f64 = 16.0;
+const MOST_CELLS: f64 = 2048.0;
+/// Further from the threshold, in widths of the sigmoid, it does not change any more.
+const FAR: f64 = 50.0;
+
+fn sigmoid(z: f64) -> f64 {
+    1.0 / (1.0 + (-z).exp())
+}
+
+/// First and second derivative by `pred` of the loss of the bid `exp(pred)` at the threshold
+/// `exp(y)`. The second one is at least the bid, as the exact one can turn negative.
+pub(crate) fn bid_terms(pred: f32, y: f32, s: f32) -> (f32, f32) {
+    let (p, y, s) = (pred as f64, y as f64, s as f64);
+    let z = ((y - p) / s).clamp(-FAR, FAR);
+    let (b, sigma) = (p.exp(), sigmoid(z));
+    let q = sigma * sigmoid(-z);
+    let g = -b * (sigma - q / s);
+    let h = -b * (sigma - 2.0 * q / s + q * (1.0 - 2.0 * sigma) / (s * s));
+    (g as f32, (h.max(b) as f32).max(f32::MIN_POSITIVE))
+}
+
+/// The logarithm of the bid that earns the most from `(log threshold, weight)` pairs, with the total
+/// weight. Pairs that are close to each other count together.
+fn best_bid(s: f32, res: &[(f32, f32)]) -> (f64, f64) {
+    let seen = || {
+        let counted = res.iter().filter(|r| r.1 > 0.0);
+        counted.map(|&(v, w)| (v as f64, w as f64))
+    };
+    let (mut min, mut max, mut total) = (f64::INFINITY, f64::NEG_INFINITY, 0.0);
+    for (v, w) in seen() {
+        (min, max, total) = (min.min(v), max.max(v), total + w);
+    }
+    if total <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let s = s as f64;
+    let n = ((max - min) / (s / CELLS_PER_WIDTH))
+        .ceil()
+        .clamp(1.0, MOST_CELLS);
+    let (width, n) = ((max - min) / n, n as usize);
+    let mut cells = vec![(0.0, 0.0); n];
+    for (v, w) in seen() {
+        // A width of zero puts everything into the only cell.
+        let cell = &mut cells[(((v - min) / width) as usize).min(n - 1)];
+        (cell.0, cell.1) = (cell.0 + w, cell.1 + w * v);
+    }
+    cells.retain(|c| c.0 > 0.0);
+    cells.iter_mut().for_each(|c| c.1 /= c.0);
+    // The best bid on one threshold lies this far below it.
+    let below = s * ((1.0 - s) / s).ln();
+    let (mut best, mut most) = (0.0, f64::NEG_INFINITY);
+    for i in 0..n {
+        let p = min + (i as f64 + 0.5) * width - below;
+        let accepted = cells.iter().map(|&(w, v)| w * sigmoid((v - p) / s));
+        // Relative to the highest threshold, so that no bid overflows.
+        let revenue = (p - max).exp() * accepted.sum::<f64>();
+        if revenue > most {
+            (best, most) = (p, revenue);
+        }
+    }
+    (best, total)
+}
+
 /// Logarithm of the sum of the exponentials.
 fn normaliser(scores: &[f32]) -> f32 {
     let top = scores.iter().copied().fold(f32::MIN, f32::max);
@@ -26,6 +90,23 @@ impl Objective {
 
     pub(crate) fn is_classes(&self) -> bool {
         matches!(self, Objective::Classes { .. })
+    }
+
+    /// Whether the loss has second derivatives of its own, which `terms` gives.
+    pub(crate) fn has_terms(&self) -> bool {
+        matches!(self, Objective::Classes { .. } | Objective::Bid(_))
+    }
+
+    /// First and second derivative of the loss for one target, with respect to every score. Those
+    /// of a bid are divided by `unit`.
+    pub(crate) fn terms(&self, scores: &[f32], y: f32, unit: f32, out: &mut [(f32, f32)]) {
+        match *self {
+            Objective::Bid(s) => {
+                let (g, h) = bid_terms(scores[0], y, s);
+                out[0] = (g / unit, h / unit);
+            }
+            _ => self.class_terms(scores, y, out),
+        }
     }
 
     /// First and second derivative of the loss with respect to the score of every class. The
@@ -161,6 +242,10 @@ impl Objective {
                 (-q * r).max((1.0 - q) * r)
             }
             Objective::Classes { .. } => unreachable!("see class_loss"),
+            Objective::Bid(s) => {
+                let (p, y) = (pred as f64, y as f64);
+                -p.exp() * sigmoid((y - p) / *s as f64)
+            }
         }
     }
 
@@ -300,8 +385,10 @@ impl Objective {
     /// The constant with the least loss for `(target, weight)` pairs, with the total weight.
     /// `best_constant` finds it at once, except that for Huber it only takes one step from zero.
     pub(crate) fn center(&self, d: usize, res: &mut [(f32, f32)]) -> (f64, f64) {
-        let Objective::Huber(delta) = *self else {
-            return self.best_constant(d, res);
+        let delta = match *self {
+            Objective::Huber(delta) => delta,
+            Objective::Bid(s) => return best_bid(s, res),
+            _ => return self.best_constant(d, res),
         };
         let (mut center, total) = Objective::L1.best_constant(0, &mut res.to_vec());
         sort(res); // Rounding in the sums below depends on the order.
@@ -404,6 +491,11 @@ fn value_at(mut res: &mut [(f32, f32)], goal: f64) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::booster::FitData;
+    use crate::data::Windows;
+    use crate::params::Params;
+    use crate::prepared::Prepared;
+    use crate::targets::Targets;
 
     #[test]
     fn a_quantile_does_not_need_sorted_values() {
@@ -485,5 +577,133 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// `L = -b σ(z)` with `b = exp(p)` and `z = (y - p) / s`, with its two derivatives by `p`.
+    fn bid_formula(p: f32, y: f32, s: f32) -> (f64, f64, f64, f64) {
+        let (p, y, s) = (p as f64, y as f64, s as f64);
+        let b = p.exp();
+        let sigma = 1.0 / (1.0 + (-(y - p) / s).exp());
+        let q = sigma * (1.0 - sigma);
+        let g = -b * (sigma - q / s);
+        let h = -b * (sigma - 2.0 * q / s + q * (1.0 - 2.0 * sigma) / (s * s));
+        (b, -b * sigma, g, h)
+    }
+
+    #[test]
+    fn bid_derivatives_follow_the_formula() {
+        let y = 50.0_f32.ln();
+        for s in [0.1_f32, 0.15, 0.5] {
+            let objective = Objective::Bid(s);
+            let mut floored = 0;
+            for step in -60..=60 {
+                let p = y + step as f32 * 0.05;
+                let (b, loss, g, h) = bid_formula(p, y, s);
+                let (got_g, got_h) = bid_terms(p, y, s);
+                let (got_g, got_h) = (got_g as f64, got_h as f64);
+                let close =
+                    |got: f64, want: f64| (got - want).abs() <= 1e-3 * want.abs() + 1e-5 * b;
+                assert!(close(got_g, g), "g at {s} {step}: {got_g} {g}");
+                assert!(
+                    close(got_h, h.max(b)),
+                    "h at {s} {step}: {got_h} {}",
+                    h.max(b)
+                );
+                assert!(got_h >= b * (1.0 - 1e-6), "{got_h} below {b}");
+                floored += usize::from(h < b);
+                let got = objective.loss(p, y, 0);
+                assert!((got - loss).abs() <= 1e-5 * b, "{got} {loss}");
+                let (low, high) = (p - 1e-3, p + 1e-3);
+                let slope = (objective.loss(high, y, 0) - objective.loss(low, y, 0))
+                    / (high as f64 - low as f64);
+                assert!(
+                    (got_g - slope).abs() <= 2e-3 * b,
+                    "{s} {step}: {got_g} {slope}"
+                );
+            }
+            assert!(floored > 0, "the floor of h is never used");
+        }
+    }
+
+    #[test]
+    fn bid_derivatives_are_divided_by_the_mean_price() {
+        let s = 0.15;
+        for (p, y) in [(0.0, 1.0), (1.2, 1.0), (3.0, 3.1)] {
+            let (g, h) = bid_terms(p, y, s);
+            let mut out = [(0.0, 0.0)];
+            Objective::Bid(s).terms(&[p], y, 8.0, &mut out);
+            assert!((out[0].0 - g / 8.0).abs() <= 1e-6 * g.abs());
+            assert!((out[0].1 - h / 8.0).abs() <= 1e-6 * h.abs());
+        }
+
+        // Prices of 2, 4 and 8, and a missing one.
+        let y = [2.0_f32.ln(), 4.0_f32.ln(), f32::NAN, 8.0_f32.ln()];
+        let x = Windows::new(vec![0.0; 4], 1, 4, 1, 1).unwrap();
+        let unit = |objective: Objective, weight: Option<&[f32]>| {
+            let d = FitData {
+                x: &x,
+                future: None,
+                y: &y,
+                weight,
+                init: None,
+                horizon: 1,
+                n_targets: 1,
+            };
+            let params = Params {
+                objective,
+                ..Params::default()
+            };
+            let prepared = Prepared::new(&params, &d, None).unwrap();
+            Targets::new(&prepared.model, &d).unit
+        };
+        let weight = [1.0, 3.0, 5.0, 2.0];
+        let got = unit(Objective::Bid(s), Some(&weight));
+        assert!((got - 5.0).abs() < 1e-5, "{got}");
+        let got = unit(Objective::Bid(s), None);
+        assert!((got - 14.0 / 3.0).abs() < 1e-5, "{got}");
+        assert_eq!(unit(Objective::Bid(s), Some(&[0.0; 4])), 1.0);
+        assert_eq!(unit(Objective::L2, Some(&weight)), 1.0);
+    }
+
+    #[test]
+    fn the_best_constant_bid_is_found() {
+        for s in [0.1_f32, 0.15, 0.5] {
+            // One threshold has its best bid in closed form.
+            let y = 20.0_f32.ln();
+            let mut res = vec![(y, 2.0), (y, 1.0), (9.0, 0.0)];
+            let (got, total) = Objective::Bid(s).center(0, &mut res);
+            let s = s as f64;
+            let want = y as f64 - s * ((1.0 - s) / s).ln();
+            assert!((got - want).abs() < 1e-6, "{got} {want}");
+            assert_eq!(total, 3.0);
+        }
+
+        let mut rng = crate::rng::Rng::new(3);
+        // Two groups of thresholds: the mean of all of them earns much less than the best bid.
+        let mut res: Vec<(f32, f32)> = (0..600)
+            .map(|i| {
+                let median: f32 = if i % 3 == 0 { 20.0 } else { 2.0 };
+                let y = median.ln() + 0.3 * rng.normal() as f32;
+                (y, 0.5 + rng.below(4) as f32)
+            })
+            .collect();
+        res.push((20.0, 0.0)); // Does not count.
+        let revenue = |p: f64| -> f64 {
+            let one =
+                |&(y, w): &(f32, f32)| w as f64 * p.exp() / (1.0 + (-(y as f64 - p) / 0.15).exp());
+            res.iter().map(one).sum()
+        };
+        let grid = (-2000..5000).map(|i| i as f64 / 1000.0);
+        let best = grid
+            .max_by(|&a, &b| revenue(a).total_cmp(&revenue(b)))
+            .unwrap();
+        let (got, total) = Objective::Bid(0.15).center(0, &mut res.clone());
+        assert!((got - best).abs() < 0.02, "{got} {best}");
+        assert!(revenue(got) >= 0.999 * revenue(best), "{got} {best}");
+        let want: f64 = res.iter().map(|r| r.1 as f64).sum();
+        assert!((total - want).abs() < 1e-9);
+
+        let mut unseen = vec![(1.0, 0.0), (2.0, 0.0)];
+        assert_eq!(Objective::Bid(0.15).center(0, &mut unseen), (0.0, 0.0));
     }
 }

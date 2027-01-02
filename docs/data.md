@@ -19,7 +19,7 @@ With several targets, every one is therefore divided by its typical distance fro
 from; `balance_targets=False` turns that off. All then count the same, whatever their units, and forecasts come back
 in the original ones. The reported losses, and `huber_delta`, are then those of a target of average size. `Thief` and
 `Ensembler` balance the targets of every level.
-MAPE needs no balance and refuses `balance_targets=True`.
+MAPE and [bids](bids.md) need no balance and refuse `balance_targets=True`.
 
 ## Targets in order
 

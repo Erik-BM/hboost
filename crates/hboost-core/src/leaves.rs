@@ -159,8 +159,8 @@ pub(crate) struct LeafFitter<'a> {
     stage: usize,
     bag: &'a [f32],
     pred: &'a [f32],
-    /// For classes, what `point` returns for every row and output.
-    class_steps: Vec<(f32, f32)>,
+    /// For classes and bids, what `point` returns for every row and output.
+    steps: Vec<(f32, f32)>,
     l1: f64,
 }
 
@@ -175,8 +175,8 @@ impl<'a> LeafFitter<'a> {
     ) -> Self {
         let objective = &model.params.objective;
         let nq = targets.nq;
-        let mut class_steps = vec![];
-        if objective.is_classes() {
+        let mut steps = vec![];
+        if objective.has_terms() {
             // A Newton step: the loss is close to a squared error with the second derivative as
             // weight.
             let step = |r: usize, t: usize, terms: &mut [(f32, f32)]| {
@@ -185,13 +185,13 @@ impl<'a> LeafFitter<'a> {
                     return terms.fill((f32::NAN, 0.0));
                 }
                 let scores = &pred[targets.pred_at(r, stage, t)..][..nq];
-                objective.class_terms(scores, y, terms);
+                objective.terms(scores, y, targets.unit, terms);
                 let w = targets.weight(stage, bag, r, t);
                 terms.iter_mut().for_each(|t| *t = (-t.0 / t.1, w * t.1));
             };
-            class_steps = vec![(0.0, 0.0); table.n_rows() * targets.dims];
+            steps = vec![(0.0, 0.0); table.n_rows() * targets.dims];
             let y_dims = targets.y_dims();
-            class_steps
+            steps
                 .par_chunks_mut(nq)
                 .with_min_len(256)
                 .enumerate()
@@ -204,7 +204,7 @@ impl<'a> LeafFitter<'a> {
             stage,
             bag,
             pred,
-            class_steps,
+            steps,
             l1: objective.l1_penalty(model.params.lambda_l1),
         }
     }
@@ -219,9 +219,9 @@ impl<'a> LeafFitter<'a> {
             false => (v, w),
         };
         let mut out = vec![([0.0; L], [0.0; L]); rows.len()];
-        if !self.class_steps.is_empty() {
+        if !self.steps.is_empty() {
             for (&r, (lack, weight)) in rows.iter().zip(&mut out) {
-                let steps = &self.class_steps[r as usize * targets.dims..][..targets.dims];
+                let steps = &self.steps[r as usize * targets.dims..][..targets.dims];
                 for (l, &step) in steps[first..].iter().take(L).enumerate() {
                     (lack[l], weight[l]) = blank(step);
                 }

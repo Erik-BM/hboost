@@ -92,7 +92,8 @@ training is over. Without early stopping or an `eval_set`, it does nothing.
 With `early_stopping_per_output=True`, every quantile and target stops on its own part of the metric, judged before
 sorting. Where sorting changes nothing, the parts add up to the metric.
 
-`eval_metric` does not go with `transform` or `strategy="recursive"`. `Thief` judges every level by its own data, which
+`eval_metric` does not go with `transform`, `strategy="recursive"` or [`objective="bid"`](bids.md), and
+`"lost_revenue"` is only a metric for `tune`. `Thief` judges every level by its own data, which
 with `normalize` is on the common scale.
 
 ## Tuning the parameters
@@ -122,8 +123,9 @@ without `scoring`. It takes the name of a metric:
 
 | Model | Metrics |
 |---|---|
-| `HBoost` | `"mae"`, `"mse"`, `"rmse"`, `"mape"`, `"smape"`, `"wape"` |
-| `HBoost` with quantiles | `"pinball"`, `"crps"` |
+| `HBoost` | `"mae"`, `"mse"`, `"rmse"`, `"mape"`, `"smape"`, `"wape"`, `"lost_revenue"` |
+| `HBoost` with quantiles | `"pinball"`, `"crps"`, `"lost_revenue"` |
+| `HBoost` with `objective="bid"` | `"lost_revenue"` |
 | `HBoostClassifier` | `"log_loss"`, `"brier"`, `"error_rate"` |
 | `HBoostExceedance` | `"log_loss"`, `"brier"` |
 
@@ -138,6 +140,9 @@ tune(model, X, y, n_trials=50, scoring=[cost, "mae"])
 ```
 
 The metrics skip missing targets and use `sample_weight`; a function of your own has to do so itself.
+
+`"lost_revenue"` is the share of an oracle's revenue that forecasts miss if they are [bid](bids.md#how-much-they-earn); every
+quantile counts as a bid of its own.
 
 **Split.** By default this is `TimeSeriesSplit` of scikit-learn with 5 splits, without the training windows whose
 targets overlap the test windows. `cv` takes a number of splits, another splitter or pairs of training and test

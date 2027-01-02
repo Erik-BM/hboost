@@ -197,7 +197,7 @@ def test_crps_weighs_every_quantile_by_the_levels_it_stands_for():
     pinball = np.maximum(q * error, (q - 1) * error).mean(axis=1)
     want = 2 * (np.array([0.15, 0.225, 0.25, 0.225, 0.15]) @ pinball)
     assert _metrics.score("crps", est, {"X": X}, y, None) == pytest.approx(want, rel=1e-6)
-    assert _metrics.names(est) == ("pinball", "crps")
+    assert _metrics.names(est)[:2] == ("pinball", "crps")
 
     single = model(objective="quantile", quantiles=[0.3]).fit(X, y)
     got = {name: _metrics.score(name, single, {"X": X}, y, None) for name in QUANTILE}
@@ -212,6 +212,7 @@ def test_crps_weighs_every_quantile_by_the_levels_it_stands_for():
         (HBoostClassifier(eval_metric="mae"), "'log_loss', 'brier', 'error_rate'"),
         (HBoostExceedance([1], eval_metric="error_rate"), "'log_loss', 'brier'"),
         (HBoost(eval_metric=np.mean), "'mae'"),
+        (HBoost(eval_metric="lost_revenue"), "'mae'"),
     ],
 )
 def test_a_metric_that_does_not_fit_the_model_is_refused(estimator, valid):
@@ -223,7 +224,8 @@ def test_a_metric_that_does_not_fit_the_model_is_refused(estimator, valid):
 
 @pytest.mark.parametrize(
     "params,match",
-    [(dict(strategy="recursive"), "recursive"), (dict(transform=(np.arcsinh, np.sinh)), "transform")],
+    [(dict(strategy="recursive"), "recursive"), (dict(transform=(np.arcsinh, np.sinh)), "transform"),
+     (dict(objective="bid"), "bid")],
 )
 def test_a_metric_that_could_not_be_true_is_refused(params, match):
     X, y, _ = data()

@@ -21,6 +21,7 @@ static __device__ __forceinline__ bool goes_left(const u8 *bins, const Question 
 }
 
 // Objective::Classes in params.rs. `strength` is the gamma or mu of its loss.
+// For bids, `strength` is the smoothing.
 struct Classes {
     const float *weights;
     u32 kind;
@@ -96,6 +97,42 @@ extern "C" __global__ void class_terms(Targets t, Classes classes, u32 n, float 
             terms[2 * c] = weight * g;
             terms[2 * c + 1] = weight * (h > 1e-6f ? h : 1e-6f);
         }
+    }
+}
+
+// Further from the threshold, in widths of the sigmoid, it does not change any more.
+#define FAR 50.0
+
+static __device__ __forceinline__ double sigmoid(double z) {
+    return 1.0 / (1.0 + exp(-z));
+}
+
+// `bid_terms` in objective.rs for every target of a tree, divided by the unit as `Objective::terms` does.
+// Those of missing targets are zero.
+extern "C" __global__ void bid_terms(Targets t, float smoothing, float unit, u32 n, float *terms) {
+    const u32 row = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= n) {
+        return;
+    }
+    terms += (u64)row * t.dims * 2;
+    for (u32 d = 0; d < t.dims; d++, terms += 2) {
+        const float target = t.y[(u64)row * t.y_width + t.targets[d]];
+        if (target != target) {
+            terms[0] = 0.0f;
+            terms[1] = 0.0f;
+            continue;
+        }
+        const double p = t.pred[(u64)row * t.width + t.outputs[d]], y = target, s = smoothing;
+        double z = (y - p) / s;
+        z = z < -FAR ? -FAR : z > FAR ? FAR : z;
+        const double b = exp(p), sigma = sigmoid(z);
+        const double q = sigma * sigmoid(-z);
+        const double g = -b * (sigma - q / s);
+        const double h = -b * (sigma - 2.0 * q / s + q * (1.0 - 2.0 * sigma) / (s * s));
+        // The exact second derivative can turn negative, so it is at least the bid, and never zero.
+        const float floored = (float)(h > b ? h : b);
+        terms[0] = (float)g / unit;
+        terms[1] = (floored > 1.17549435e-38f ? floored : 1.17549435e-38f) / unit;
     }
 }
 
@@ -775,6 +812,7 @@ extern "C" __global__ void add_tree(const u8 *bins, const float *raw, const Node
 #define HUBER 2
 #define QUANTILE 3
 #define CLASSES 4
+#define BID 5
 
 // `Objective::class_loss`, with the weight of the class.
 static __device__ __forceinline__ double class_loss(const float *scores, u32 k, u32 y, const Classes &classes) {
@@ -821,6 +859,9 @@ extern "C" __global__ void loss(Targets t, Classes classes, u32 kind, u32 n, u32
                 } else if (kind == QUANTILE) {
                     const double share = t.quantiles[q];
                     loss = r > 0.0 ? (1.0 - share) * r : -share * r;
+                } else if (kind == BID) {
+                    const double p = pred[q], s = classes.strength;
+                    loss = -exp(p) * sigmoid((y - p) / s);
                 }
                 own[0] += w * loss;
             }
@@ -831,17 +872,17 @@ extern "C" __global__ void loss(Targets t, Classes classes, u32 kind, u32 n, u32
 
 // What the sums of the evaluation data add up, as `kind` in eval.rs numbers them. The first losses are those
 // above, and MAPE is one more.
-#define RELATIVE 5
-#define MEAN_ABSOLUTE 6
-#define MEAN_SQUARED 7
-#define MEAN_RELATIVE 8
-#define SYMMETRIC 9
-#define WEIGHTED_ABSOLUTE 10
-#define PINBALL 11
-#define CRPS 12
-#define CLASS_LOG_LOSS 13
-#define BRIER 14
-#define ERROR_RATE 15
+#define RELATIVE 6
+#define MEAN_ABSOLUTE 7
+#define MEAN_SQUARED 8
+#define MEAN_RELATIVE 9
+#define SYMMETRIC 10
+#define WEIGHTED_ABSOLUTE 11
+#define PINBALL 12
+#define CRPS 13
+#define CLASS_LOG_LOSS 14
+#define BRIER 15
+#define ERROR_RATE 16
 
 // Keeps the logarithm of a probability of 0 finite.
 #define TINY 1e-15
@@ -868,6 +909,7 @@ struct EvalJob {
     u32 n_events;
     // 1 if forecasts come with ascending targets, -1 with descending ones, 0 as they are.
     int order;
+    // Where the Huber loss turns linear, or the smoothing of bids.
     float delta;
     u32 unused;
 };
@@ -994,6 +1036,8 @@ static __device__ __forceinline__ void score_of(const EvalJob &e, float y, float
         } else if (e.kind == QUANTILE) {
             const double level = e.levels[q];
             *sum = fmax(-level * r, (1.0 - level) * r);
+        } else if (e.kind == BID) {
+            *sum = -exp((double)p) * sigmoid(((double)y - p) / limit);
         } else if (e.kind == RELATIVE) {
             *sum = size * (double)(1.0f / fmaxf(fabsf(y), 1.0f));
         }

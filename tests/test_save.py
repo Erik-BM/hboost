@@ -45,6 +45,7 @@ MODELS = {
     "recursive": (small(strategy="recursive", normalize="mean", lags=(0, 23)), same),
     "ordered": (small(strategy="step", target_order="descending", neighbors=1), same),
     "quantiles": (small(objective="quantile", quantiles=(0.1, 0.9), normalize="median"), same),
+    "bids": (small(objective="bid", bid_smoothing=0.2), same),
     "scaled": (small(normalize="mean", normalize_future={KEY[0]: KEY[1]}), first),
     "start": (small(boost_from=2.5, line_trim=0.1, missing=-1.0), first),
     "categories": (small(**CODES), same),

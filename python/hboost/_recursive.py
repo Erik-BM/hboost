@@ -17,6 +17,11 @@ def check(model: Any, data: Samples, history: Sequence[int], table: bool) -> Non
     """Refuse what makes no sense if forecasts are fed back."""
     if model._labels:
         raise ValueError("strategy 'recursive' feeds forecasts back as inputs, which must be numbers, not classes")
+    if model.objective == "bid":
+        raise ValueError(
+            "strategy 'recursive' does not work with objective 'bid': bids are no forecasts of the price, so they "
+            "cannot take the place of its past"
+        )
     if table:
         raise ValueError("strategy 'recursive' needs windows with a past, not a table")
     if model.objective == "quantile":

@@ -146,6 +146,7 @@ pub(super) struct Kernels {
     add_windows: CudaFunction,
     add_sums: CudaFunction,
     class_terms: CudaFunction,
+    bid_terms: CudaFunction,
     gradients: CudaFunction,
     measure: CudaFunction,
     quantize: CudaFunction,
@@ -178,6 +179,7 @@ impl Kernels {
             add_windows: histogram.load_function(&format!("add_windows_{width}"))?,
             add_sums: histogram.load_function("add_sums")?,
             class_terms: plain("class_terms")?,
+            bid_terms: plain("bid_terms")?,
             gradients: by_width("gradients")?,
             measure: by_width("measure")?,
             quantize: by_width("quantize")?,
@@ -435,8 +437,10 @@ pub(super) struct Part {
     loss: u32,
     pub(super) classes: Classes,
     _class_weights: CudaSlice<f32>,
-    /// For classes, the derivatives of the loss for every row and output of the tree.
+    /// For classes and bids, the derivatives of the loss for every row and output of the tree.
     terms: Option<CudaSlice<f32>>,
+    /// What the derivatives of a bid are divided by.
+    unit: f32,
     pub(super) stages: Vec<Stage>,
     /// With `gap_sign`, what a change of each target is for the next one.
     across: CudaSlice<f32>,
@@ -564,6 +568,7 @@ impl Part {
                 ClassLoss::OppositePenalty(mu) => (2, mu),
                 ClassLoss::WrongSide(mu) => (3, mu),
             },
+            Objective::Bid(s) => (0, *s),
             _ => (0, 0.0),
         };
         let class_weights = match objective {
@@ -637,6 +642,7 @@ impl Part {
                 Objective::Huber(_) => 2,
                 Objective::Quantile(_) => 3,
                 Objective::Classes { .. } => 4,
+                Objective::Bid(_) => 5,
             },
             classes: Classes {
                 weights: address(&class_weights, &stream),
@@ -645,10 +651,11 @@ impl Part {
             },
             _class_weights: class_weights,
             // SAFETY: all of these are written before anything reads them.
-            terms: match objective.is_classes() {
+            terms: match objective.has_terms() {
                 true => Some(unsafe { room(&stream, n * targets.dims * 2) }?),
                 false => None,
             },
+            unit: targets.unit,
             grad: unsafe { room(&stream, n * (width + 1)) }?,
             values: unsafe { room(&stream, n * (width + 2)) }?,
             gathered: unsafe { room(&stream, n * (width + 2)) }?,
@@ -776,15 +783,28 @@ impl Part {
         let n = self.n as u32;
         if let Some(terms) = &mut self.terms {
             let classes = &self.classes;
-            launch!(
-                stream,
-                self.kernels.class_terms,
-                blocks(self.n),
-                &targets,
-                classes,
-                &n,
-                terms
-            )?;
+            if self.loss == 5 {
+                launch!(
+                    stream,
+                    self.kernels.bid_terms,
+                    blocks(self.n),
+                    &targets,
+                    &classes.strength,
+                    &self.unit,
+                    &n,
+                    terms
+                )?;
+            } else {
+                launch!(
+                    stream,
+                    self.kernels.class_terms,
+                    blocks(self.n),
+                    &targets,
+                    classes,
+                    &n,
+                    terms
+                )?;
+            }
         }
         let projection = upload(stream, draw.projection.as_flattened())?;
         launch!(

@@ -11,6 +11,8 @@ pub(crate) struct Targets<'a> {
     pub nq: usize,
     /// Outputs of a tree.
     pub dims: usize,
+    /// What the derivatives of a bid are divided by.
+    pub unit: f32,
     /// Tree rows per window.
     pub steps: usize,
     /// Tree `stage` of a round reads and corrects these targets of a row.
@@ -42,8 +44,24 @@ impl<'a> Targets<'a> {
             }
             _ => train.weight.map(Cow::Borrowed),
         };
+        // The mean price, as the derivatives of bids grow with the prices.
+        let unit = match model.params.objective {
+            Objective::Bid(_) => {
+                let known = train.y.iter().enumerate().filter(|(_, y)| !y.is_nan());
+                let (sum, total) = known.fold((0.0, 0.0), |(sum, total), (at, &y)| {
+                    let w = train.weight.map_or(1.0, |w| w[at]) as f64;
+                    (sum + w * (y as f64).exp(), total + w)
+                });
+                match total > 0.0 {
+                    true => (sum / total) as f32,
+                    false => 1.0,
+                }
+            }
+            _ => 1.0,
+        };
         Self {
             train: *train,
+            unit,
             weights,
             nq,
             dims,

@@ -212,6 +212,9 @@ class Thief:
     def _new_models(self) -> dict[str, HBoost]:
         if self.model._labels:
             raise ValueError("Thief adds up forecasts, which must be numbers, not classes")
+        # Whatever the levels say: this model also decides what happens to the data before they get it.
+        if self.model.objective == "bid":
+            raise ValueError("the bids of the levels do not add up; use HBoost")
         if len(self.blocks) != self.period or len(set(self.blocks)) < 2:
             raise ValueError(f"blocks needs a label for each of {self.period} steps, and at least two labels")
         if not 0 <= self.direct < 1:
@@ -236,6 +239,8 @@ class Thief:
                 raise ValueError("strategy 'recursive' needs the past of its targets, which the levels lack")
             if params["objective"] == "quantile":
                 raise ValueError("quantiles of the levels do not add up; use another objective")
+            if params["objective"] == "bid":
+                raise ValueError("the bids of the levels do not add up; use HBoost")
             if params["objective"] == "mape":
                 raise ValueError("mape needs the size of the target, which its parts lack; use l1")
             if params["baseline"] != "none":

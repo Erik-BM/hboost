@@ -16,12 +16,13 @@ import numpy as np
 
 from ._calibrate import class_factors, quantile_shifts
 from . import _budget, _core, _device, _recursive, _transform
+from ._bid import SCALE
 from ._encode import Categorical, Encoders
 from ._explain import Explanation, grouped
 from ._prepare import Samples, fit_scaler, flat, read, same_length, samples, scaled, translated, windows
 from ._scale import KINDS, Levels, Scaler
 
-_OBJECTIVES = ("l2", "l1", "huber", "mape", "quantile")
+_OBJECTIVES = ("l2", "l1", "huber", "mape", "quantile", "bid")
 _STRATEGIES = ("trajectory", "step", "causal", "recursive")
 _GROW_POLICIES = ("leafwise", "symmetric")
 _BASELINES = ("none", "last", "mean")
@@ -108,12 +109,18 @@ class HBoost:
     Parameters
     ----------
     objective
-        ``"l2"``, ``"l1"``, ``"huber"``, ``"mape"`` or ``"quantile"``. ``"mape"`` divides the absolute error
-        by the size of the target, or by 1 for targets smaller than that.
+        ``"l2"``, ``"l1"``, ``"huber"``, ``"mape"``, ``"quantile"`` or ``"bid"``. ``"mape"`` divides the absolute
+        error by the size of the target, or by 1 for targets smaller than that. ``"bid"`` is for offers that are
+        paid what they ask: a target is the highest price that would have been accepted, and the forecast is the
+        bid that earns the most on average, a bid above the threshold earning nothing. Prices below 0.01 count as
+        0.01. The loss is minus the revenue, with the acceptance smoothed.
     quantiles
         Increasing levels in (0, 1); required by ``"quantile"``.
     huber_delta
         Residual size at which the Huber loss turns linear.
+    bid_smoothing
+        For ``"bid"``, the width of the sigmoid that stands for the acceptance of a bid, relative to its price.
+        It must be between 0 and 1, both excluded; 0.1 to 0.2 is a good range.
     strategy
         ``"trajectory"`` grows one tree per round for the whole horizon, each leaf holding a ``(T_out, K)``
         trajectory. ``"step"`` treats every (window, step) pair as a row, which lets splits use the forecast
@@ -174,14 +181,17 @@ class HBoost:
         ``"l1"``. ``"mean"``, ``"median"`` and ``"mode"``, the most frequent value, are those of the training
         targets, ``"zero"`` and any other number are the same everywhere. With a ``baseline`` it is a
         deviation from that. ``normalize`` only goes with the first three. A start far from the level of the
-        targets takes more rounds to make up for.
+        targets takes more rounds to make up for. For ``"bid"`` a number is a price, but with a ``baseline`` it
+        is added to the logarithm of the multiple of that, and ``"zero"`` bids the price of the ``baseline``, or 1
+        without one. With an ``init_score`` only ``"auto"`` is allowed, which for ``"bid"`` takes the multiple of
+        it that earns the most.
     transform
         ``(function, inverse)``, for instance ``(np.arcsinh, np.sinh)``. The model learns the function of
         the target and of its own past in ``X``, and the inverse turns the forecast back. It comes before
         ``baseline`` and ``normalize``. Both functions take an array and return one of the same shape, and
         the first must rise with its input. The loss is that of the transformed target: with ``"l2"`` the
         forecast is no longer the mean, which matters for skewed targets, while a median or quantile stays
-        one.
+        one. ``"bid"`` takes the logarithm of the price itself and refuses a ``transform``.
     normalize
         ``"none"``, or put every window on a common scale: subtract the center of each past feature, divide
         by its spread, and turn the forecast back. ``"mean"`` takes the mean and standard deviation,
@@ -209,7 +219,7 @@ class HBoost:
         Divide every target by its typical distance from the forecast that training starts from, so that
         targets in different units count the same, which matters most for ``"l2"``. Forecasts keep their
         units. Losses and ``huber_delta`` are then those of a target of average size. Default: whenever
-        there are several targets, except for ``"mape"``, which has no need of it.
+        there are several targets, except for ``"mape"``, which has no need of it, and ``"bid"``, which refuses it.
     target_order
         ``"ascending"`` if every target is at least as large as the one before it, ``"descending"`` if at
         most as large. Forecasts always come in that order. ``fit`` sorts the targets of a step that are not
@@ -273,8 +283,8 @@ class HBoost:
         or ``"crps"`` for quantiles; ``"log_loss"``, ``"brier"`` or ``"error_rate"`` for classes, the first two
         also for thresholds. It is measured as ``tune`` does: on forecasts in the units of the target, as
         ``predict`` gives them before ``calibrate`` shifts them, with ``sample_weight`` as the only weights.
-        ``evals_result_["eval"]`` then holds it. Not with ``transform`` or ``strategy="recursive"``. None, the
-        default, watches the loss.
+        ``evals_result_["eval"]`` then holds it. Not with ``transform``, ``strategy="recursive"`` or
+        ``objective="bid"``. None, the default, watches the loss.
     n_jobs
         Threads for training and forecasting; 0 or -1 uses all cores. The model does not depend on it.
     device
@@ -313,6 +323,7 @@ class HBoost:
         objective: str = "l2",
         quantiles: Sequence[float] | None = None,
         huber_delta: float = 1.0,
+        bid_smoothing: float = 0.15,
         strategy: str = "trajectory",
         n_estimators: int = 300,
         learning_rate: float = 0.05,
@@ -417,7 +428,8 @@ class HBoost:
 
         ``init_score`` is a forecast of every target to start from. It is laid out like ``y``, plus a last
         axis for ``quantiles``, and ``predict`` needs one too. The model then learns what it lacks and has
-        no constant of its own.
+        no constant of its own. For ``"bid"`` it is the reference price, and the model does have a constant: the
+        multiple of that price which earns the most.
 
         ``sample_weight`` is laid out like ``y`` and says how much every target counts, 0 being the same as a
         missing one. One number per window, ``(N,)``, counts for all targets of the window.
@@ -640,9 +652,11 @@ class HBoost:
     def _check_metric(self) -> None:
         if self.eval_metric is None:
             return
-        from ._metrics import names  # Which imports the models.
+        from ._metrics import stopping  # Which imports the models.
 
-        valid = names(self)
+        if self.objective == "bid":
+            raise ValueError("eval_metric does not go with objective='bid', which stops on the revenue it trains on")
+        valid = stopping(self)
         if not isinstance(self.eval_metric, str) or self.eval_metric not in valid:
             raise ValueError(f"eval_metric must be one of {valid} for this model, or None, got {self.eval_metric!r}")
         if self.strategy == "recursive":
@@ -673,8 +687,8 @@ class HBoost:
             return (out if levels is None or self._labels else self._scaler.restore(out, levels),)
 
         (out,) = self._forecast(data, forecast)
-        if self.transform is not None:
-            out = _transform.restore(self.transform, out)
+        if self._scale is not None:
+            out = _transform.restore(self._scale, out)
         out = self._sorted(self._calibrated(out))
         return out.reshape(self._outer(full) + out.shape[3:])
 
@@ -699,10 +713,11 @@ class HBoost:
         """What every input adds to the forecasts that ``predict`` makes from the same arguments.
 
         The contributions are the Shapley values of the trees. ``base`` plus their sum is the forecast; with
-        ``transform`` that holds for the transformed target, and for classes the sum is a score, whose softmax
-        is the probability. ``by="feature"`` has one contribution for every feature of ``X`` and then of
-        ``X_future``, and ``by="lag"`` one for every entry of ``feature_importances()``, in that order but
-        without the forecast step. The latter can take much memory, so pass few windows at a time.
+        ``transform`` that holds for the transformed target, with ``"bid"`` the sum is the logarithm of the bid,
+        and for classes it is a score, whose softmax is the probability. ``by="feature"`` has one contribution for
+        every feature of ``X`` and then of ``X_future``, and ``by="lag"`` one for every entry of
+        ``feature_importances()``, in that order but without the forecast step. The latter can take much memory, so pass
+        few windows at a time.
 
         ``importance()`` of the result averages the size of the contributions over the windows, for every step
         of the horizon.
@@ -796,14 +811,14 @@ class HBoost:
         return (n, *steps) if self._squeeze else (n, *steps, n_targets)
 
     def _starts(self, given: Any, outer: tuple[int, ...], inner: tuple[int, ...]) -> np.ndarray | None:
-        """``init_score`` with all axes, on the scale of the transformed target."""
+        """``init_score`` with all axes, on the scale that the trees learn."""
         if given is None:
             return None
         given, last = np.asarray(given, float), tuple(self._last_axis())
         if given.shape != outer + last:
             raise ValueError(f"init_score has shape {given.shape}, expected {outer + last}")
-        if self.transform is not None:
-            given = _transform.apply(self.transform[0], given, "transform")
+        if self._scale is not None:
+            given = _transform.apply(self._scale[0], given, "transform")
         return self._sorted(given.reshape(inner + last))
 
     def _sorted(self, forecast: np.ndarray) -> np.ndarray:
@@ -923,6 +938,7 @@ class HBoost:
         new["rounds_per_output"] = None
         new["eval_metric"] = None
         new["_calibration"] = None
+        new["bid_smoothing"] = 0.15
         state = new | {"boost_from": self._defaults()["boost_from"]} | state
         if "_model" in state:
             state["_model"] = _core.Model.from_json(state["_model"])
@@ -954,6 +970,11 @@ class HBoost:
         """What a forecast has beyond ``(N, T_out, K)``."""
         return [len(self.quantiles)] if self.objective == "quantile" else []
 
+    @property
+    def _scale(self) -> _transform.Transform | None:
+        """What turns targets into what the trees learn, and back."""
+        return SCALE if self.objective == "bid" else self.transform
+
     def _core_objective(self) -> Any:
         if self.objective not in _OBJECTIVES:
             raise ValueError(f"objective must be one of {_OBJECTIVES}, got {self.objective!r}")
@@ -964,10 +985,16 @@ class HBoost:
             objective = {"quantile": [float(q) for q in self.quantiles]}
         elif objective == "huber":
             objective = {"huber": float(self.huber_delta)}
+        elif objective == "bid":
+            if self.transform is not None:
+                raise ValueError("objective 'bid' already takes the logarithm of the price; leave out transform")
+            objective = {"bid": float(self.bid_smoothing)}
         return objective
 
     def _core_start(self) -> Any:
-        transform = self.transform if self.baseline == "none" else None  # A deviation is on its scale.
+        # A deviation is on its scale, and so is the zero of bids, which have no price of 0.
+        deviation = self.baseline != "none" or self.objective == "bid" and self.boost_from == "zero"
+        transform = None if deviation else self._scale
         start = constant(self.boost_from, self.normalize, transform)
         return start if isinstance(start, str) else {"value": start}
 
@@ -1014,7 +1041,7 @@ class HBoost:
         n_series = self._n_series or n_targets
         balance = self.balance_targets
         if balance is None:
-            balance = n_series > 1 and not self._labels and self.objective != "mape"
+            balance = n_series > 1 and not self._labels and self.objective not in ("mape", "bid")
 
         sketch = self.sketch_dim
         if isinstance(sketch, str) and sketch == "auto":

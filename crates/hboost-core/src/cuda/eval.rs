@@ -20,18 +20,19 @@ fn kind(objective: &Objective, metric: Option<Metric>) -> u32 {
             Objective::Huber(_) => 2,
             Objective::Quantile(_) => 3,
             Objective::Classes { .. } => 4,
-            Objective::Mape => 5,
+            Objective::Bid(_) => 5,
+            Objective::Mape => 6,
         },
-        Some(Metric::Mae) => 6,
-        Some(Metric::Mse | Metric::Rmse) => 7,
-        Some(Metric::Mape) => 8,
-        Some(Metric::Smape) => 9,
-        Some(Metric::Wape) => 10,
-        Some(Metric::Pinball) => 11,
-        Some(Metric::Crps) => 12,
-        Some(Metric::LogLoss) => 13,
-        Some(Metric::Brier) => 14,
-        Some(Metric::ErrorRate) => 15,
+        Some(Metric::Mae) => 7,
+        Some(Metric::Mse | Metric::Rmse) => 8,
+        Some(Metric::Mape) => 9,
+        Some(Metric::Smape) => 10,
+        Some(Metric::Wape) => 11,
+        Some(Metric::Pinball) => 12,
+        Some(Metric::Crps) => 13,
+        Some(Metric::LogLoss) => 14,
+        Some(Metric::Brier) => 15,
+        Some(Metric::ErrorRate) => 16,
     }
 }
 
@@ -161,7 +162,10 @@ impl Eval {
             nq: nq as u32,
             n_events: events.len() as u32,
             order: units.map_or(0, |u| u.order.into()),
-            delta: objective.bound(),
+            delta: match objective {
+                Objective::Bid(smoothing) => *smoothing,
+                _ => objective.bound(),
+            },
             unused: 0,
         };
         let groups = match start.per_output {

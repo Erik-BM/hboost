@@ -154,6 +154,7 @@ def test_every_parameter_that_is_not_free_changes_the_key():
         "objective": "l1",
         "quantiles": [0.5],
         "huber_delta": 2.0,
+        "bid_smoothing": 0.2,
         "strategy": "step",
         "max_bins": 32,
         "subsample_block": 3,

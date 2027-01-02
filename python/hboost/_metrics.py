@@ -21,6 +21,7 @@ _NUMBERS: dict[str, Callable[[np.ndarray, np.ndarray, _Mean], float]] = {
     "mape": lambda y, f, mean: mean(np.abs(y - f) / np.maximum(np.abs(y), 1)),
     "smape": lambda y, f, mean: mean(_ratio(2 * np.abs(y - f), np.abs(y) + np.abs(f))),
     "wape": lambda y, f, mean: float(_ratio(mean(np.abs(y - f)), mean(np.abs(y)), np.inf)),
+    "lost_revenue": lambda y, f, mean: _lost(y, np.where(f <= y, f, 0), mean),
 }
 _CLASSES = ("log_loss", "brier", "error_rate")
 _THRESHOLDS = ("log_loss", "brier")
@@ -33,7 +34,14 @@ def names(model: HBoost) -> tuple[str, ...]:
         return _THRESHOLDS
     if isinstance(model, HBoostClassifier):
         return _CLASSES
-    return ("pinball", "crps") if model.objective == "quantile" else tuple(_NUMBERS)
+    if model.objective == "bid":  # Its forecasts are bids, which say nothing about the price itself.
+        return ("lost_revenue",)
+    return ("pinball", "crps", "lost_revenue") if model.objective == "quantile" else tuple(_NUMBERS)
+
+
+def stopping(model: HBoost) -> tuple[str, ...]:
+    """Those that the core can measure after every round, for ``eval_metric``."""
+    return tuple(name for name in names(model) if name != "lost_revenue")
 
 
 def score(
@@ -84,7 +92,15 @@ def score(
         # Each quantile stands for the levels up to halfway to its neighbours, or to 0 and 1.
         edges = np.concatenate([[0], (q[1:] + q[:-1]) / 2, [1]])
         return mean(2 * pinball @ np.diff(edges))
+    if name == "lost_revenue" and model.objective == "quantile":  # Every level is a bid of its own.
+        return _lost(y, np.where(forecast <= y[:, None], forecast, 0).mean(axis=-1), mean)
     return _NUMBERS[name](y, forecast, mean)
+
+
+def _lost(y: np.ndarray, earned: np.ndarray, mean: _Mean) -> float:
+    """The share of the revenue of an oracle, which bids every threshold ``y``, that is not ``earned``."""
+    best = mean(y)
+    return 1 - mean(earned) / best if best > 0 else np.inf
 
 
 def _ratio(a: Any, b: Any, empty: float = 0.0) -> np.ndarray:
