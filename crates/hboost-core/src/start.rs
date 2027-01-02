@@ -16,6 +16,14 @@ impl Model {
         let (nq, dims) = (self.n_quantiles(), self.row_outputs());
         let (y_dims, steps) = (dims / nq, self.rows_per_window());
         let base = self.baseline(d.x);
+        // A bid starts from the multiple of a reference price that earns the most: that of the
+        // baseline, or of an init score.
+        let bid = matches!(self.params.objective, Objective::Bid(_));
+        let multiple = bid && self.params.boost_from == BoostFrom::Auto;
+        let reference = match d.init {
+            Some(init) if multiple => init,
+            _ => &base[..],
+        };
         // For classes, the logarithm of their shares; none may be so rare that it cannot recover.
         let share = |o: usize| {
             let Objective::Classes { weights, .. } = &self.params.objective else {
@@ -62,10 +70,12 @@ impl Model {
                     .map(|at| {
                         let w = d.weight.map_or(1.0, |w| w[at]);
                         let counts = match self.params.boost_from {
+                            // The revenue of a multiple is in units of the reference price.
+                            BoostFrom::Auto if bid => reference[at].exp(),
                             BoostFrom::Auto => self.params.objective.importance(d.y[at]),
                             _ => 1.0,
                         };
-                        (d.y[at] - base[at], w * counts)
+                        (d.y[at] - reference[at], w * counts)
                     })
                     .collect();
                 match self.params.boost_from {
@@ -81,7 +91,7 @@ impl Model {
             fitted.iter().any(|b| b.1 > 0.0),
             "every target is missing or has zero weight"
         );
-        if d.init.is_some() {
+        if d.init.is_some() && !multiple {
             return Ok(vec![0.0; dims]);
         }
         if let BoostFrom::Value(v) = self.params.boost_from {
@@ -205,6 +215,11 @@ impl Model {
         if let Some(init) = init {
             let mut init = init.to_vec();
             self.resize(&mut init, self.n_quantiles(), |v, size| v / size);
+            if matches!(self.params.objective, Objective::Bid(_)) {
+                // The multiple of the init score, or nothing.
+                let bias = self.bias.iter().cycle();
+                init.iter_mut().zip(bias).for_each(|(v, b)| *v += b);
+            }
             self.keep_gaps(&mut init);
             return init;
         }
