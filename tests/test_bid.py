@@ -313,7 +313,8 @@ def test_tune_scores_by_lost_revenue(params):
 def test_losses_of_other_widths_are_not_compared():
     X = np.random.default_rng(23).normal(size=(200, 4, 1))
     y = thresholds(np.full((200, 1), 10.0), 24)
-    given = dict(method="grid", space={"bid_smoothing": [0.1, 0.3]}, cv=2, refit=False)
+    split = [(np.arange(100), np.arange(100, 200))]  # the default split needs scikit-learn
+    given = dict(method="grid", space={"bid_smoothing": [0.1, 0.3]}, cv=split, refit=False)
     with pytest.raises(ValueError, match="differ in bid_smoothing cannot be compared.*such as 'lost_revenue'"):
         tune(bids(n_estimators=2), X, y, **given)
     result = tune(bids(n_estimators=2), X, y, scoring="lost_revenue", **given)
