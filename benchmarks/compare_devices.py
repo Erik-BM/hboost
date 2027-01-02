@@ -31,6 +31,7 @@ CASES = {
     "trajectory, l1": {"objective": "l1"},
     "trajectory, mape": {"objective": "mape"},
     "trajectory, quantiles": {"objective": "quantile", "quantiles": [0.1, 0.5, 0.9]},
+    "bid": {"objective": "bid"},
     "trimmed lines": {"line_trim": 0.01},
     "symmetric trees": {"grow_policy": "symmetric"},
     "random samples": {"subsample": 0.7, "colsample": 0.5, "bagging_temperature": 1.0},
@@ -73,6 +74,8 @@ def cases(
         kind, targets = HBoost, w.y[..., 0]
         if name == "classes":
             kind, targets = HBoostClassifier, np.digitize(targets, levels)
+        elif name == "bid":
+            targets = np.exp(targets / targets.std())  # Prices, so positive and with spikes of moderate size.
         elif name == "chain of targets":
             targets = np.sort(w.y, axis=-1)
         # The forecasts of classes are their probabilities.

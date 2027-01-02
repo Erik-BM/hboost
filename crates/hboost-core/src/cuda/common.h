@@ -56,7 +56,7 @@ struct Targets {
     // Laid out like `y`, and one for every window. Null if all are equal.
     const float *weight;
     const float *bag;
-    // For classes, the first and second derivative for every row and output of the tree. Otherwise null.
+    // For classes and bids, the first and second derivative for every row and output of the tree. Otherwise null.
     const float *terms;
     // Where the outputs of the tree are among the forecasts of a row, and what targets they are for.
     const u32 *outputs;
