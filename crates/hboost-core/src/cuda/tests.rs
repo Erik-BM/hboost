@@ -80,6 +80,13 @@ impl Series {
         self
     }
 
+    /// The same with targets a tenth as large, as logarithms of prices, so that a spike stays a
+    /// price of moderate size.
+    fn prices(mut self) -> Self {
+        self.y.iter_mut().for_each(|y| *y /= 10.0);
+        self
+    }
+
     fn data(&self) -> FitData<'_> {
         FitData {
             x: &self.x,
@@ -331,6 +338,22 @@ fn of_classes() -> Vec<Case> {
     ]
 }
 
+/// For series of logarithms of prices.
+fn of_bids() -> Vec<Case> {
+    let bid = |p: &mut Params| p.objective = Objective::Bid(0.15);
+    vec![
+        ("bid", with(bid)),
+        (
+            "bid, step, samples",
+            step(|p| {
+                bid(p);
+                (p.subsample, p.bagging_temperature) = (0.6, 1.0);
+            }),
+        ),
+        ("bid, causal", causal(bid)),
+    ]
+}
+
 /// Trains on both devices, and returns whether the models part.
 fn compare(name: &str, series: &Series, params: &Params) -> bool {
     compare_with(name, series, params, Tuning::default())
@@ -420,6 +443,14 @@ fn the_gpu_does_the_same_with_classes() {
     compare_all(&series.classes(), &of_classes());
     let series = Series::new(3000, 48, 6).uneven(2);
     compare_all(&series.classes(), &of_classes());
+}
+
+#[test]
+fn the_gpu_does_the_same_with_bids() {
+    let series = Series::new(3000, 48, 6);
+    compare_all(&series.prices(), &of_bids());
+    let series = Series::new(3000, 48, 6).uneven(2);
+    compare_all(&series.prices(), &of_bids());
 }
 
 #[test]
