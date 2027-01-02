@@ -2,6 +2,7 @@
 //! What leaves hold is in leaves.rs, and trainer.rs puts the parts together.
 
 use super::clock::{self, Cpu};
+use super::code;
 use super::device::{address, blocks, bound, download, launch, maybe, room, upload, Slot, CHUNK};
 use super::leaves::{Job, LeafKernels};
 use super::{Start, Tuning};
@@ -12,14 +13,11 @@ use crate::params::{ClassLoss, Objective, Strategy};
 use crate::sampling;
 use cudarc::driver::sys::CUdevice_attribute;
 use cudarc::driver::{
-    CudaContext, CudaFunction, CudaSlice, CudaStream, CudaView, DeviceRepr, DriverError,
+    CudaContext, CudaFunction, CudaModule, CudaSlice, CudaStream, CudaView, DeviceRepr, DriverError,
 };
 use rayon::prelude::*;
 use std::ops::Range;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-
-const PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/train.ptx"));
-const HISTOGRAM: &str = include_str!(concat!(env!("OUT_DIR"), "/histogram.ptx"));
 
 /// Threads of a block that computes what leaves gain, one for each. A block stays on one processor of the
 /// GPU, so small ones keep more of them busy.
@@ -60,7 +58,7 @@ pub(super) struct Targets {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct Classes {
+pub(super) struct Classes {
     weights: u64,
     kind: u32,
     strength: f32,
@@ -141,7 +139,7 @@ unsafe impl DeviceRepr for DeviceNode {}
 unsafe impl DeviceRepr for Spread {}
 unsafe impl DeviceRepr for Folds {}
 
-struct Kernels {
+pub(super) struct Kernels {
     histogram: CudaFunction,
     count_windows: CudaFunction,
     gather: CudaFunction,
@@ -161,12 +159,17 @@ struct Kernels {
     loss: CudaFunction,
     read_forecasts: CudaFunction,
     bin_forecasts: CudaFunction,
+    pub(super) eval_forecasts: CudaFunction,
+    pub(super) eval_sums: CudaFunction,
+    pub(super) eval_keep: CudaFunction,
 }
 
 impl Kernels {
-    fn load(context: &Arc<CudaContext>, width: usize) -> Result<Self, DriverError> {
-        let train = context.load_module(PTX.into())?;
-        let histogram = context.load_module(HISTOGRAM.into())?;
+    pub(super) fn new(
+        train: &Arc<CudaModule>,
+        histogram: &Arc<CudaModule>,
+        width: usize,
+    ) -> Result<Self, DriverError> {
         let by_width = |name: &str| train.load_function(&format!("{name}_{width}"));
         let plain = |name: &str| train.load_function(name);
         Ok(Self {
@@ -189,6 +192,9 @@ impl Kernels {
             loss: plain("loss")?,
             read_forecasts: plain("read_forecasts")?,
             bin_forecasts: plain("bin_forecasts")?,
+            eval_forecasts: plain("eval_forecasts")?,
+            eval_sums: plain("eval_sums")?,
+            eval_keep: plain("eval_keep")?,
         })
     }
 }
@@ -207,6 +213,12 @@ impl Kept {
         self.lock().clear();
     }
 
+    /// Whether the inputs of the evaluation data are still on the lead.
+    #[cfg(test)]
+    pub(super) fn holds_eval_inputs(&self) -> bool {
+        self.lock().iter().any(|h| h.eval.is_some())
+    }
+
     /// Whether the inputs of every part are still on its GPU.
     #[cfg(test)]
     pub(super) fn holds_inputs(&self) -> bool {
@@ -216,7 +228,7 @@ impl Kept {
 }
 
 /// The bins of a table and the values behind them, as the GPU has them.
-type Inputs = (Arc<CudaSlice<u8>>, Arc<CudaSlice<f32>>);
+pub(super) type Inputs = (Arc<CudaSlice<u8>>, Arc<CudaSlice<f32>>);
 
 /// What stays on the GPU of one part between two fits. Dropping it binds the context to the thread, which may not be the one
 /// that trained, as freeing `inputs` needs that.
@@ -227,10 +239,9 @@ pub(super) struct Held {
     windows: Range<usize>,
     /// The table of the part, so that it is not cut again. None if the part is the whole table.
     table: Option<Table>,
-    /// For every width of the sketch that was asked for.
-    kernels: Vec<(usize, Arc<Kernels>)>,
-    leaf_kernels: Arc<LeafKernels>,
     inputs: Option<Inputs>,
+    /// Those of the evaluation data, on the lead.
+    eval: Option<Inputs>,
 }
 
 impl Drop for Held {
@@ -241,33 +252,20 @@ impl Drop for Held {
 }
 
 impl Held {
-    pub(super) fn new(
-        context: Arc<CudaContext>,
-        windows: Range<usize>,
-    ) -> Result<Self, DriverError> {
-        Ok(Self {
+    pub(super) fn new(context: Arc<CudaContext>, windows: Range<usize>) -> Self {
+        Self {
             ordinal: context.ordinal(),
             windows,
             table: None,
-            leaf_kernels: Arc::new(LeafKernels::load(&context)?),
-            kernels: vec![],
             inputs: None,
+            eval: None,
             context,
-        })
+        }
     }
 
     /// Whether this is for a part with these windows on this GPU.
     pub(super) fn is_for(&self, ordinal: usize, windows: &Range<usize>) -> bool {
         self.ordinal == ordinal && self.windows == *windows
-    }
-
-    fn kernels(&mut self, width: usize) -> Result<Arc<Kernels>, DriverError> {
-        if let Some((_, kernels)) = self.kernels.iter().find(|k| k.0 == width) {
-            return Ok(Arc::clone(kernels));
-        }
-        let kernels = Arc::new(Kernels::load(&self.context, width)?);
-        self.kernels.push((width, Arc::clone(&kernels)));
-        Ok(kernels)
     }
 
     /// The inputs, which are `bins` and `raw`, copied unless they are there. They stay for the next training if
@@ -279,20 +277,42 @@ impl Held {
         raw: &[f32],
         keep: bool,
     ) -> Result<Inputs, DriverError> {
-        let inputs = match self.inputs.take() {
-            Some(inputs) => inputs,
-            None => (
-                Arc::new(upload(stream, bins)?),
-                Arc::new(upload(stream, raw)?),
-            ),
-        };
-        let room = || {
-            let info = self.context.mem_get_info();
-            info.is_ok_and(|(free, total)| free >= total / 2)
-        };
-        self.inputs = (keep && room()).then(|| inputs.clone());
-        Ok(inputs)
+        copied(&self.context, &mut self.inputs, stream, bins, raw, keep)
     }
+
+    /// The same for the inputs of the evaluation data, which `neighbors` never write into here.
+    pub(super) fn eval_inputs(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        bins: &[u8],
+        raw: &[f32],
+    ) -> Result<Inputs, DriverError> {
+        copied(&self.context, &mut self.eval, stream, bins, raw, true)
+    }
+}
+
+/// See `Held::inputs`.
+fn copied(
+    context: &CudaContext,
+    held: &mut Option<Inputs>,
+    stream: &Arc<CudaStream>,
+    bins: &[u8],
+    raw: &[f32],
+    keep: bool,
+) -> Result<Inputs, DriverError> {
+    let inputs = match held.take() {
+        Some(inputs) => inputs,
+        None => (
+            Arc::new(upload(stream, bins)?),
+            Arc::new(upload(stream, raw)?),
+        ),
+    };
+    let room = || {
+        let info = context.mem_get_info();
+        info.is_ok_and(|(free, total)| free >= total / 2)
+    };
+    *held = (keep && room()).then(|| inputs.clone());
+    Ok(inputs)
 }
 
 /// What a tree of one stage of a round is fitted to, and how it moves the forecasts.
@@ -383,7 +403,7 @@ pub(super) struct Part {
     /// None if the part is the whole table, which is then the one that is given.
     pub(super) table: Option<Table>,
     pub(super) stream: Arc<CudaStream>,
-    kernels: Arc<Kernels>,
+    pub(super) kernels: Arc<Kernels>,
     pub(super) leaf_kernels: Arc<LeafKernels>,
     max_shared: usize,
     pub(super) tuning: Tuning,
@@ -415,7 +435,7 @@ pub(super) struct Part {
     quantiles: Option<CudaSlice<f32>>,
     /// Which loss it is, for the kernels, and what it is divided by.
     loss: u32,
-    classes: Classes,
+    pub(super) classes: Classes,
     _class_weights: CudaSlice<f32>,
     /// For classes and bids, the derivatives of the loss for every row and output of the tree.
     terms: Option<CudaSlice<f32>>,
@@ -570,7 +590,7 @@ impl Part {
         let models = 0..start.folds + 1;
         let (window_bins, step_bins) = (params.max_bins + 1, model.most_step_bins());
 
-        let kernels = held.kernels(width)?;
+        let (kernels, leaf_kernels) = code::kernels(&held.context, width)?;
         // `neighbors` write the bins of the forecasts into them.
         let (all_bins, all_raw) = match &cut {
             Some(part) => (&part.bins[..], &part.raw[..]),
@@ -587,7 +607,7 @@ impl Part {
             n_windows,
             table: own_table,
             kernels,
-            leaf_kernels: Arc::clone(&held.leaf_kernels),
+            leaf_kernels,
             max_shared: max_shared as usize,
             tuning,
             width,
@@ -1463,6 +1483,23 @@ impl Part {
         of: usize,
     ) -> Result<(), DriverError> {
         let table = self.table.as_ref().unwrap_or(table);
+        let pred = address(&self.preds[of], &self.stream);
+        self.add_into(table, tree, stage, &self.bins, &self.raw, pred, self.n)
+    }
+
+    /// Starts to add a tree of this stage to the forecasts at `pred`, of the `n` rows of `table`, whose
+    /// inputs are `bins` and `raw`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn add_into(
+        &self,
+        table: &Table,
+        tree: &Tree,
+        stage: usize,
+        bins: &CudaSlice<u8>,
+        raw: &CudaSlice<f32>,
+        pred: u64,
+        n: usize,
+    ) -> Result<(), DriverError> {
         let stream = &self.stream;
         let node = |node: &Node| DeviceNode {
             question: question(table, self.steps, node),
@@ -1492,20 +1529,25 @@ impl Part {
         launch!(
             stream,
             self.kernels.add_tree,
-            blocks(self.n),
-            &*self.bins,
-            &*self.raw,
+            blocks(n),
+            bins,
+            raw,
             &nodes,
             &n_nodes,
             &upload(stream, &lines)?,
             &upload(stream, &tree.values)?,
             &upload(stream, slopes)?,
-            &mut self.preds[of],
-            &(self.n as u32),
+            &pred,
+            &(n as u32),
             &(self.row_outputs as u32),
             &(self.dims as u32),
             &spread
         )
+    }
+
+    /// Where the levels of the quantiles are, 0 without any.
+    pub(super) fn levels(&self) -> u64 {
+        maybe(&self.quantiles, &self.stream)
     }
 
     /// Starts to add up the weighted losses over observed targets, one sum for each block of rows.

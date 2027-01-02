@@ -1,7 +1,16 @@
-//! With the feature `cuda`, compiles the GPU kernels to PTX.
+//! With the feature `cuda`, compiles the GPU kernels.
 
 use std::path::PathBuf;
 use std::process::Command;
+
+/// Machine code for Turing, Ampere, which Ada runs too, and Hopper. Drivers compile the PTX at the end for
+/// newer GPUs.
+const CODE: [&str; 4] = [
+    "arch=compute_75,code=sm_75",
+    "arch=compute_80,code=sm_80",
+    "arch=compute_90,code=sm_90",
+    "arch=compute_75,code=compute_75",
+];
 
 fn main() {
     const KERNELS: [&str; 3] = ["histogram", "train", "leaves"];
@@ -21,11 +30,12 @@ fn main() {
     let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     for name in KERNELS {
         let kernel = format!("src/cuda/{name}.cu");
-        // Drivers compile the PTX for GPUs that are newer than Turing. Without merging a multiplication and
-        // an addition, numbers are rounded as on the CPU.
+        // Without merging a multiplication and an addition, numbers are rounded as on the CPU.
         let status = Command::new(&nvcc)
-            .args(["-ptx", "-arch=compute_75", "--fmad=false", &kernel, "-o"])
-            .arg(out.join(format!("{name}.ptx")))
+            .args(["-fatbin", "--fmad=false"])
+            .args(CODE.iter().flat_map(|code| ["-gencode", code]))
+            .args([&kernel, "-o"])
+            .arg(out.join(format!("{name}.fatbin")))
             .status();
         match status {
             Ok(status) if status.success() => {}

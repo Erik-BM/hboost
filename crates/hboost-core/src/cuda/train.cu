@@ -870,6 +870,260 @@ extern "C" __global__ void loss(Targets t, Classes classes, u32 kind, u32 n, u32
     gather<1>(own, out + blockIdx.x);
 }
 
+// What the sums of the evaluation data add up, as `kind` in eval.rs numbers them. The first losses are those
+// above, and MAPE is one more.
+#define RELATIVE 6
+#define MEAN_ABSOLUTE 7
+#define MEAN_SQUARED 8
+#define MEAN_RELATIVE 9
+#define SYMMETRIC 10
+#define WEIGHTED_ABSOLUTE 11
+#define PINBALL 12
+#define CRPS 13
+#define CLASS_LOG_LOSS 14
+#define BRIER 15
+#define ERROR_RATE 16
+
+// Keeps the logarithm of a probability of 0 finite.
+#define TINY 1e-15
+
+// The evaluation data, of which an item is a step of a window: `k` targets with `nq` quantiles or classes each.
+// `y` and `weight` have `k` numbers for every item, and forecasts `k * nq`.
+struct EvalJob {
+    const float *y;
+    const float *weight;
+    const float *levels;
+    const double *shares;
+    // What `predict` needs: the sizes of balanced targets, what normalised windows were shifted and scaled by, and
+    // the classes that pass each threshold. Null if there is nothing to do.
+    const float *sizes;
+    const double *center;
+    const double *scale;
+    const u8 *events;
+    u32 kind;
+    u32 classes;
+    u32 n;
+    u32 horizon;
+    u32 k;
+    u32 nq;
+    u32 n_events;
+    // 1 if forecasts come with ascending targets, -1 with descending ones, 0 as they are.
+    int order;
+    // Where the Huber loss turns linear, or the smoothing of bids.
+    float delta;
+    u32 unused;
+};
+
+// Orders as `f32::total_cmp` does.
+static __device__ __forceinline__ int rank_of(float v) {
+    const int bits = __float_as_int(v);
+    return bits ^ (int)((u32)(bits >> 31) >> 1);
+}
+
+static __device__ __forceinline__ void sort(float *v, u32 n, u32 stride) {
+    for (u32 i = 1; i < n; i++) {
+        const float x = v[i * stride];
+        u32 j = i;
+        for (; j > 0 && rank_of(v[(j - 1) * stride]) > rank_of(x); j--) {
+            v[j * stride] = v[(j - 1) * stride];
+        }
+        v[j * stride] = x;
+    }
+}
+
+// `Model::as_predicted` in metric.rs: the forecasts as `predict` gives them, or unsorted without `ordered`.
+extern "C" __global__ void eval_forecasts(EvalJob e, const float *pred, u32 ordered, float *out) {
+    const u32 i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= e.n) {
+        return;
+    }
+    const u32 k = e.k, nq = e.nq, width = k * nq;
+    pred += (u64)i * width;
+    out += (u64)i * width;
+    if (e.classes) {
+        for (u32 t = 0; t < width; t += nq) {
+            const float total = normaliser(pred + t, nq);
+            for (u32 c = t; c < t + nq; c++) {
+                out[c] = expf(pred[c] - total);
+            }
+        }
+        return;
+    }
+    for (u32 o = 0; o < width; o++) {
+        out[o] = pred[o];
+    }
+    if (ordered && nq > 1) {
+        for (u32 t = 0; t < width; t += nq) {
+            sort(out + t, nq, 1);
+        }
+    }
+    if (e.sizes) {
+        for (u32 o = 0; o < width; o++) {
+            out[o] *= e.sizes[o / nq];
+        }
+    }
+    if (e.center) {
+        for (u32 o = 0; o < width; o++) {
+            const u64 own = (u64)(i / e.horizon) * k + o / nq;
+            out[o] = (float)((double)out[o] * e.scale[own] + e.center[own]);
+        }
+    }
+    if (ordered && e.order != 0) {
+        const float sign = (float)e.order;
+        for (u32 o = 0; o < width; o++) {
+            out[o] *= sign;
+        }
+        for (u32 q = 0; q < nq; q++) {
+            sort(out + q, k, nq);
+        }
+        for (u32 o = 0; o < width; o++) {
+            out[o] *= sign;
+        }
+    }
+}
+
+// `class_score` in metric.rs.
+static __device__ __forceinline__ double class_score(const EvalJob &e, u32 y, const float *p) {
+    if (e.n_events == 0) {
+        if (e.kind == CLASS_LOG_LOSS) {
+            return -log(fmax((double)p[y], TINY));
+        }
+        if (e.kind == BRIER) {
+            double sum = 0.0;
+            for (u32 c = 0; c < e.nq; c++) {
+                const double error = (double)p[c] - (c == y ? 1.0 : 0.0);
+                sum += error * error;
+            }
+            return sum;
+        }
+        u32 best = 0;
+        for (u32 c = 1; c < e.nq; c++) {
+            best = p[c] > p[best] ? c : best;
+        }
+        return best != y ? 1.0 : 0.0;
+    }
+    double total = 0.0;
+    for (u32 event = 0; event < e.n_events; event++) {
+        const u8 *passes = e.events + (u64)event * e.nq;
+        double beyond = 0.0;
+        for (u32 c = 0; c < e.nq; c++) {
+            if (passes[c]) {
+                beyond += p[c];
+            }
+        }
+        const double forecast = (double)(float)fmin(beyond, 1.0);
+        const double passed = passes[y] ? 1.0 : 0.0;
+        if (e.kind == CLASS_LOG_LOSS) {
+            total += -log(fmax(passes[y] ? forecast : 1.0 - forecast, TINY));
+        } else {
+            total += (forecast - passed) * (forecast - passed);
+        }
+    }
+    return total / e.n_events;
+}
+
+// What forecast `p` of quantile `q` adds to the sum and the denominator, before the weight of its target `y`.
+static __device__ __forceinline__ void score_of(const EvalJob &e, float y, float p, u32 q, double *sum, double *n) {
+    *n = 1.0;
+    if (e.kind < MEAN_ABSOLUTE) {
+        // `Objective::loss`.
+        const double r = p - y, size = fabs(r), limit = e.delta;
+        *sum = size;
+        if (e.kind == SQUARED) {
+            *sum = r * r;
+        } else if (e.kind == HUBER) {
+            *sum = size <= limit ? 0.5 * r * r : limit * (size - 0.5 * limit);
+        } else if (e.kind == QUANTILE) {
+            const double level = e.levels[q];
+            *sum = fmax(-level * r, (1.0 - level) * r);
+        } else if (e.kind == BID) {
+            *sum = -exp((double)p) * sigmoid(((double)y - p) / limit);
+        } else if (e.kind == RELATIVE) {
+            *sum = size * (double)(1.0f / fmaxf(fabsf(y), 1.0f));
+        }
+        return;
+    }
+    const double target = y, forecast = p, error = fabs(target - forecast);
+    *sum = error;
+    if (e.kind == PINBALL || e.kind == CRPS) {
+        const double level = e.levels[q], miss = target - forecast;
+        *sum = fmax(level * miss, (level - 1.0) * miss);
+        if (e.kind == CRPS) {
+            *sum = 2.0 * e.shares[q] * *sum;
+            *n = e.shares[q];
+        }
+    } else if (e.kind == MEAN_SQUARED) {
+        *sum = error * error;
+    } else if (e.kind == MEAN_RELATIVE) {
+        *sum = error / fmax(fabs(target), 1.0);
+    } else if (e.kind == SYMMETRIC) {
+        const double size = fabs(target) + fabs(forecast);
+        *sum = size > 0.0 ? 2.0 * error / size : 0.0;
+    } else if (e.kind == WEIGHTED_ABSOLUTE) {
+        *n = fabs(target);
+    }
+}
+
+// For every `chunk` of the items the weighted sum and denominator of one group of outputs, or of all outputs if
+// there is one group. A group is a target and quantile, or a target for classes; see `Model::group`.
+extern "C" __global__ void eval_sums(EvalJob e, Classes classes, const float *pred, u32 n_groups, u32 chunk,
+                                     double *out) {
+    const u32 first = blockIdx.x * chunk, group = blockIdx.y;
+    const u32 end = e.n - first < chunk ? e.n : first + chunk;
+    u32 t0 = 0, t1 = e.k, q0 = 0, q1 = e.nq;
+    if (n_groups > 1) {
+        t0 = e.classes ? group : group / e.nq;
+        t1 = t0 + 1;
+        if (!e.classes) {
+            q0 = group % e.nq;
+            q1 = q0 + 1;
+        }
+    }
+    double own[2] = {0.0, 0.0};
+    for (u32 i = first + threadIdx.x; i < end; i += blockDim.x) {
+        for (u32 t = t0; t < t1; t++) {
+            const u64 at = (u64)i * e.k + t;
+            const float y = e.y[at];
+            if (y != y) {
+                continue;
+            }
+            const double w = e.weight ? e.weight[at] : 1.0;
+            const float *p = pred + (u64)i * e.k * e.nq + t * e.nq;
+            if (e.classes) {
+                if (e.kind == CLASSES) {
+                    own[0] += w * class_loss(p, e.nq, (u32)y, classes);
+                    own[1] += w * classes.weights[(u32)y];
+                } else {
+                    own[0] += w * class_score(e, (u32)y, p);
+                    own[1] += w;
+                }
+                continue;
+            }
+            for (u32 q = q0; q < q1; q++) {
+                double sum, n;
+                score_of(e, y, p[q], q, &sum, &n);
+                own[0] += w * sum;
+                own[1] += w * n;
+            }
+        }
+    }
+    gather<2>(own, out + 2 * ((u64)group * gridDim.x + blockIdx.x));
+}
+
+// Copies the forecasts of the groups that are at their best.
+extern "C" __global__ void eval_keep(EvalJob e, const float *pred, const u32 *better, float *kept) {
+    const u32 i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= e.n) {
+        return;
+    }
+    const u32 width = e.k * e.nq;
+    for (u32 o = 0; o < width; o++) {
+        if (better[e.classes ? o / e.nq : o]) {
+            kept[(u64)i * width + o] = pred[(u64)i * width + o];
+        }
+    }
+}
+
 // Which of several models the forecasts of a row come from that `neighbors` read: the one that never saw its
 // targets.
 struct Folds {

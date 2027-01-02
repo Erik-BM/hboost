@@ -80,5 +80,5 @@ recent windows, is hard to beat. Always compare the two on windows that neither 
 [the example](examples.md#bids) does.
 
 `objective="bid"` does not go with `transform`, as it takes the logarithm itself, nor with `normalize`,
-`balance_targets=True`, `strategy="recursive"` or `fit(..., calibrate=n)`. `Thief` and `Ensembler` refuse it, as the
+`balance_targets=True`, `eval_metric`, `strategy="recursive"` or `fit(..., calibrate=n)`. `Thief` and `Ensembler` refuse it, as the
 bids of their levels do not add up.

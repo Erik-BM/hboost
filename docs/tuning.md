@@ -57,9 +57,44 @@ model.fit(X, y, X_future=X_future)
 model.n_rounds_
 ```
 
+Early stopping watches one number: the weighted mean loss over all quantiles, steps and targets of the evaluation
+data, or a [metric of your choice](#stopping-on-a-metric). Any improvement of it, however small, starts the patience
+anew, and the best round is kept. There is no setting for a tolerance, which could only stop training sooner.
+
 The patience, `early_stopping_rounds`, needs to be long enough: the loss can stay flat for a while and then fall
 again, and a patience of 50 can end training on such a plateau. Compare it with 200 on windows kept aside. If the loss
-falls, 50 was too short. If `n_rounds_` is near `n_estimators`, training ran into the limit, so raise it.
+falls, 50 was too short. A smaller `learning_rate` needs more patience. If `n_rounds_` is near `n_estimators`,
+training ran into the limit, so raise it.
+
+## Stopping on a metric
+
+`eval_metric` names what early stopping watches instead of the loss. Training still minimises the `objective`:
+
+```python
+model = HBoost(objective="huber", eval_metric="mae", early_stopping_rounds=100)
+model.fit(X, y, X_future=X_future)
+model.evals_result_["eval"]     # the mean absolute error after every round
+model.evals_result_["train"]    # the Huber loss
+```
+
+| Model | Metrics |
+|---|---|
+| `HBoost` | `"mae"`, `"mse"`, `"rmse"`, `"mape"`, `"smape"`, `"wape"` |
+| `HBoost` with quantiles | `"pinball"`, [`"crps"`](quantiles.md#crps) |
+| `HBoostClassifier` | `"log_loss"`, `"brier"`, `"error_rate"` |
+| `HBoostExceedance` | `"log_loss"`, `"brier"` |
+
+The metric is measured on the forecasts that `predict` gives for the evaluation data, in the units of the target, with
+quantiles and ordered targets sorted. It skips missing targets, and `sample_weight` gives its only weights: neither
+`class_weight` nor `balance_targets` counts. One thing it leaves out is `calibrate`, which shifts the forecasts once
+training is over. Without early stopping or an `eval_set`, it does nothing.
+
+With `early_stopping_per_output=True`, every quantile and target stops on its own part of the metric, judged before
+sorting. Where sorting changes nothing, the parts add up to the metric.
+
+`eval_metric` does not go with `transform`, `strategy="recursive"` or [`objective="bid"`](bids.md), and
+`"lost_revenue"` is only a metric for `tune`. `Thief` judges every level by its own data, which
+with `normalize` is on the common scale.
 
 ## Tuning the parameters
 
@@ -82,12 +117,14 @@ result.trials_            # parameters and scores of every run, ready for pandas
 
 It needs `pip install scikit-learn optuna`: scikit-learn for the default split and Optuna for `"tpe"`.
 
-**Score.** `scoring` is what to minimise, by default the loss that the model trains with. It takes the name of a metric:
+**Score.** `scoring` is what to minimise, by default the `eval_metric` of the model, or else the loss that it trains
+with. With an `eval_metric`, models that differ in `objective`, `huber_delta` or `balance_targets` can be compared
+without `scoring`. It takes the name of a metric:
 
 | Model | Metrics |
 |---|---|
 | `HBoost` | `"mae"`, `"mse"`, `"rmse"`, `"mape"`, `"smape"`, `"wape"`, `"lost_revenue"` |
-| `HBoost` with quantiles | `"pinball"`, `"lost_revenue"` |
+| `HBoost` with quantiles | `"pinball"`, `"crps"`, `"lost_revenue"` |
 | `HBoost` with `objective="bid"` | `"lost_revenue"` |
 | `HBoostClassifier` | `"log_loss"`, `"brier"`, `"error_rate"` |
 | `HBoostExceedance` | `"log_loss"`, `"brier"` |
@@ -151,7 +188,8 @@ the values as you would use them.
 
 In `trials_`, `share` tells the two stages apart, and a score of one stage is not comparable with one of the other.
 `n_trials` counts the screened trials, so there are up to `finalists` runs more. With a `budget`, screening gets half
-of it, and its first trial and the first finalist always finish.
+of it, and its first trial and the first finalist always finish. Time that the finalists leave over is not spent, so
+raise `finalists` if the search ends early.
 
 Screening can rank parameters differently from a full run, so the result may be worse than that of a full search. It
 saves the most time where training takes most of it, and little on small data. With

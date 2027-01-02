@@ -1535,3 +1535,28 @@ fn an_automatic_sketch_searches_up_to_eight_outputs_exactly() {
     assert_eq!(forecast(0, 3, 3), forecast(4, 3, 3));
     assert_ne!(forecast(0, 3, 3), forecast(8, 3, 3));
 }
+
+#[test]
+fn a_metric_takes_the_place_of_the_loss_on_the_evaluation_data() {
+    let (n, t) = (200, 4);
+    let x = Windows::new(noise(n * t, 15), 1, n, t, t).unwrap();
+    let (y, ey) = (noise(n, 16), noise(n, 17));
+    let p = Params {
+        n_estimators: 20,
+        early_stopping_rounds: 5,
+        eval_metric: Some(Metric::Mae),
+        ..Params::default()
+    };
+    let eval = data(&x, &ey, 1);
+    let model = fit(&p, &data(&x, &y, 1), Some(&eval), &mut quiet()).unwrap();
+    let pred = model.predict(&x, None).unwrap();
+    let mae = pred.iter().zip(&ey).map(|(p, y)| f64::from((p - y).abs()));
+    let mae = mae.sum::<f64>() / n as f64;
+    assert!((model.kept_loss().unwrap() / mae - 1.0).abs() < 1e-5);
+
+    let wrong = Params {
+        eval_metric: Some(Metric::Crps),
+        ..p
+    };
+    assert!(fit(&wrong, &data(&x, &y, 1), Some(&eval), &mut quiet()).is_err());
+}

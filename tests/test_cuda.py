@@ -10,6 +10,8 @@ import numpy as np
 import pytest
 from hboost import HBoost, HBoostClassifier, make_windows
 
+from test_eval_metric import LEVELS, assert_true, data, fitted, labels, model, scored
+
 pytest.importorskip("hboost_cuda")
 
 N, LOOKBACK, HORIZON = 10_000, 48, 6
@@ -95,6 +97,32 @@ def test_a_model_from_the_gpu_can_be_saved_and_explained(windows, tmp_path):
     for copy in (HBoost.load(tmp_path / "m.json"), pickle.loads(pickle.dumps(model))):
         np.testing.assert_array_equal(copy.predict(X, X_future=known), want)
     assert model.explain(X, X_future=known) is not None
+
+
+JUDGED = [
+    dict(eval_metric="mae", normalize="mean"),
+    dict(eval_metric="rmse", target_order="descending"),
+    dict(eval_metric="wape", strategy="step", drop_rate=0.2),
+    dict(eval_metric="crps", objective="quantile", quantiles=LEVELS, normalize="median"),
+]
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("params", JUDGED)
+def test_the_metric_from_the_gpu_is_that_of_the_fitted_model(params):
+    X, y, weight = data()
+    est = fitted(model(device="cuda", **params), X, y, weight)
+    assert_true(est, params["eval_metric"], X, y, weight)
+
+
+@pytest.mark.gpu
+def test_a_metric_of_classes_and_outputs_that_stop_on_their_own_are_judged_on_the_gpu():
+    X, y, weight = labels()
+    est = fitted(model(HBoostClassifier, eval_metric="brier", device="cuda"), X, y, weight)
+    assert_true(est, "brier", X, y, weight)
+    X, y, weight = data()
+    est = fitted(model(eval_metric="mae", early_stopping_per_output=True, device="cuda"), X, y, weight)
+    assert est._kept_loss == pytest.approx(scored("mae", est, X, y, weight), rel=1e-5)
 
 
 @pytest.mark.gpu

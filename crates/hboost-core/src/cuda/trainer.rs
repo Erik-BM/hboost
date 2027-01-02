@@ -1,11 +1,13 @@
 //! Whole boosting rounds on the GPU, over the parts of the rows. The first part is the lead, which searches
 //! the splits. Work is started on all parts before any is waited for, so that they do it at the same time.
 
+use super::code;
 use super::cuts::Cuts;
 use super::device::{address, bound, carry, connect, download, failed, scale, Bound, CHUNK};
+use super::eval::Eval;
 use super::leaves::fit_leaves;
 use super::train::{question, Found, Held, Hist, Part};
-use super::{Start, Tuning};
+use super::{Score, Start, Tuning};
 use crate::binning::Binner;
 use crate::booster::Model;
 use crate::grower::{Draw, Grower, Node, Place, Split, Table, Tree};
@@ -19,6 +21,8 @@ use std::sync::Arc;
 pub(crate) struct Trainer {
     /// In the order of their windows.
     parts: Vec<Part>,
+    /// The evaluation data, on the lead, if it is judged here.
+    eval: Option<Eval>,
     /// What the loss is divided by.
     total: f64,
     /// The rows that the last tree of every model started with. A part only gets new ones if they change.
@@ -29,6 +33,9 @@ pub(crate) struct Trainer {
 
 /// What goes wrong if the cuts of a leaf are not there, which they always should be.
 const LOST: &str = "the GPUs lost the rows of a leaf";
+
+/// What the data does wrong, which leaves the GPU as it was.
+const INFINITE: &str = "gradients and weights must be finite to train on a GPU";
 
 /// Waits for what every part launched, in the order of the parts, and frees each in its context. A part that
 /// launched nothing gives no numbers.
@@ -77,12 +84,24 @@ impl Trainer {
                 .position(|held| held.is_for(context.ordinal(), &windows));
             kept.push(match at {
                 Some(at) => old.swap_remove(at),
-                None => Held::new(Arc::clone(context), windows.clone()).map_err(failed)?,
+                None => Held::new(Arc::clone(context), windows.clone()),
             });
             let held = kept.last_mut().expect("it was just put there");
-            parts.push(Part::new(held, &start, windows, tuning).map_err(failed)?);
+            let part = Part::new(held, &start, windows, tuning).map_err(|e| {
+                contexts.iter().for_each(|c| code::forget(c.ordinal()));
+                failed(e)
+            })?;
+            parts.push(part);
         }
+        let eval = start.eval.as_ref().map(|eval| {
+            // The first one is that of the lead.
+            Eval::new(&parts[0], &mut kept[0], start.model, eval).map_err(|e| {
+                contexts.iter().for_each(|c| code::forget(c.ordinal()));
+                failed(e)
+            })
+        });
         Ok(Self {
+            eval: eval.transpose()?,
             parts,
             total: start.total,
             rows: vec![Arc::default(); start.folds + 1],
@@ -100,7 +119,17 @@ impl Trainer {
         if self.error.is_some() {
             return None;
         }
-        work(self).map_err(|e| self.error = Some(e)).ok()
+        match work(self) {
+            Ok(done) => Some(done),
+            Err(e) => {
+                if e != INFINITE {
+                    let ordinals = self.parts.iter().map(|p| p.stream.context().ordinal());
+                    ordinals.for_each(code::forget);
+                }
+                self.error = Some(e);
+                None
+            }
+        }
     }
 
     /// The nodes of the tree that `tree` grows from `rows` with these random choices, what its leaves hold
@@ -274,7 +303,7 @@ impl Trainer {
             }
         }
         if !all.iter().all(|v| v.is_finite()) {
-            return Err("gradients and weights must be finite to train on a GPU".into());
+            return Err(INFINITE.into());
         }
         self.parts[0].spread = (all[W + 2] / all[W + 1].max(f64::MIN_POSITIVE)).sqrt();
         // Weights of at most one that add up to the number of rows are all one, so the count is the weight.
@@ -300,14 +329,60 @@ impl Trainer {
         });
     }
 
-    /// Weighted mean loss over observed targets, NaN if something went wrong.
-    pub fn loss(&mut self) -> f64 {
-        let sum = self.attempt(|t| {
+    /// Whether the evaluation data is judged here.
+    pub fn has_eval(&self) -> bool {
+        self.eval.is_some()
+    }
+
+    /// Adds a tree of this stage to the forecasts of the evaluation data, which `table` has the inputs of.
+    pub fn add_eval(&mut self, table: &Table, tree: &Tree, stage: usize) {
+        self.attempt(|t| match &t.eval {
+            Some(eval) => eval.add(&t.parts[0], table, tree, stage).map_err(failed),
+            None => Ok(()),
+        });
+    }
+
+    /// What the evaluation data says now; None without it or if something went wrong.
+    pub fn judge(&mut self) -> Option<Score> {
+        self.attempt(|t| {
+            let Some(eval) = &t.eval else {
+                return Ok(None);
+            };
+            let out = eval.judge(&t.parts[0]).map_err(failed)?;
+            eval.score(out).map(Some).map_err(failed)
+        })?
+    }
+
+    /// Keeps the forecasts of the evaluation data for the groups that are at their best, if a metric needs them.
+    pub fn keep(&mut self, better: &[bool]) {
+        self.attempt(|t| match &mut t.eval {
+            Some(eval) => eval.keep(&t.parts[0], better).map_err(failed),
+            None => Ok(()),
+        });
+    }
+
+    /// The metric of what `keep` has kept; None if something went wrong.
+    pub fn judge_kept(&mut self) -> Option<f64> {
+        self.attempt(|t| match &t.eval {
+            Some(eval) => eval.judge_kept(&t.parts[0]).map_err(failed),
+            None => Ok(f64::NAN),
+        })
+    }
+
+    /// Weighted mean loss over observed targets, NaN if something went wrong, and what the evaluation data
+    /// says, if it is judged here.
+    pub fn loss(&mut self) -> (f64, Option<Score>) {
+        let done = self.attempt(|t| {
+            // Started before the training loss is waited for, so that there is no wait of its own.
+            let judged = t.eval.as_ref().map(|eval| eval.judge(&t.parts[0]));
+            let judged = judged.transpose().map_err(failed)?;
             let started = t.parts.iter_mut().map(|p| p.losses().map(Some)).collect();
             let sums = wait(&t.parts, started).map_err(failed)?;
-            Ok(sums.into_iter().flatten().sum::<f64>())
+            let sum = sums.into_iter().flatten().sum::<f64>();
+            let score = (t.eval.as_ref().zip(judged)).map(|(eval, out)| eval.score(out));
+            Ok((sum, score.transpose().map_err(failed)?))
         });
-        sum.map_or(f64::NAN, |sum| sum / self.total)
+        done.map_or((f64::NAN, None), |(sum, score)| (sum / self.total, score))
     }
 
     /// The forecasts of these rows by models that never saw their targets; None if something went wrong.

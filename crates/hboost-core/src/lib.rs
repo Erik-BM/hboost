@@ -13,6 +13,7 @@ mod explain;
 mod features;
 mod grower;
 mod leaves;
+mod metric;
 mod monotone;
 mod objective;
 mod params;
@@ -29,7 +30,8 @@ pub use booster::{fit_on_gpu, fit_prepared_on_gpu, Failure};
 pub use data::Windows;
 pub use explain::Explanation;
 pub use features::{Channel, Stat};
-pub use params::{Baseline, BoostFrom, ClassLoss, GrowPolicy, Objective, Params, Strategy};
+pub use metric::EvalUnits;
+pub use params::{Baseline, BoostFrom, ClassLoss, GrowPolicy, Metric, Objective, Params, Strategy};
 pub use prepared::Prepared;
 
 /// Invalid input or parameters.

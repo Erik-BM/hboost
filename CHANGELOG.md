@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+New: `eval_metric` chooses what early stopping watches on the evaluation data, such as `"mae"`, while training still minimises the `objective`. `evals_result_["eval"]` then holds the metric. `tune` ranks models by it unless `scoring` says otherwise, and can then compare different objectives. The default, None, changes nothing. [The documentation](https://hboost.readthedocs.io/en/latest/tuning/#stopping-on-a-metric) lists the metrics.
+
+New: the metric `"crps"` for quantiles, for `tune(scoring="crps")` and `eval_metric="crps"`.
+
+`fit(..., calibrate=True)` and `calibrate=False` now raise a `ValueError`. `True` was taken as 1 and held out a single window. Pass a number of windows, such as 90, and 0 to not calibrate.
+
+Fits on a GPU load the code for it once per process and GPU instead of once per fit, and with `reuse` instead of once per split. The code and the connection to the GPU stay there until the process ends, which takes some GPU memory.
+
+`hboost-cuda` comes with compiled code for Turing, Ampere, Ada and Hopper GPUs, so their drivers no longer compile it when a process first uses it. Newer GPUs still compile it then. The package is larger. This changes no forecasts or saved models.
+
+Fits on a GPU judge the evaluation data there instead of on the CPU, except with `neighbors`, so that a round has less to wait for. This takes more GPU memory, for the evaluation windows on the first GPU. The loss or metric can differ from that of the CPU in the last bits, so where two rounds are almost equally good, early stopping can keep another one, and then forecasts differ from those of earlier versions.
+
 New: `objective="bid"`, for offers that are paid what they ask. `y` is the highest price that would have been accepted, and `predict` returns the bid that earns the most on average, not a forecast of `y`. `bid_smoothing` sets how much the acceptance of a bid is smoothed in training. [The documentation](https://hboost.readthedocs.io/en/latest/bids/) says how to use it and where it falls short.
 
 New: `revenue_share`, the share of an oracle's revenue that bids earn, and the metric `"lost_revenue"` in `tune`. Forecasts of other objectives and saved models are unchanged.

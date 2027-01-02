@@ -36,7 +36,12 @@ def names(model: HBoost) -> tuple[str, ...]:
         return _CLASSES
     if model.objective == "bid":  # Its forecasts are bids, which say nothing about the price itself.
         return ("lost_revenue",)
-    return ("pinball", "lost_revenue") if model.objective == "quantile" else tuple(_NUMBERS)
+    return ("pinball", "crps", "lost_revenue") if model.objective == "quantile" else tuple(_NUMBERS)
+
+
+def stopping(model: HBoost) -> tuple[str, ...]:
+    """Those that the core can measure after every round, for ``eval_metric``."""
+    return tuple(name for name in names(model) if name != "lost_revenue")
 
 
 def score(
@@ -79,9 +84,14 @@ def score(
             return mean(((forecast - passed) ** 2).mean(axis=-1))
         p = np.where(passed, forecast, 1 - forecast)
         return mean(-np.log(np.maximum(p, _TINY)).mean(axis=-1))
-    if name == "pinball":
+    if name in ("pinball", "crps"):
         error, q = y[:, None] - forecast, np.asarray(model.quantiles, float)
-        return mean(np.maximum(q * error, (q - 1) * error).mean(axis=-1))
+        pinball = np.maximum(q * error, (q - 1) * error)
+        if name == "pinball":
+            return mean(pinball.mean(axis=-1))
+        # Each quantile stands for the levels up to halfway to its neighbours, or to 0 and 1.
+        edges = np.concatenate([[0], (q[1:] + q[:-1]) / 2, [1]])
+        return mean(2 * pinball @ np.diff(edges))
     if name == "lost_revenue" and model.objective == "quantile":  # Every level is a bid of its own.
         return _lost(y, np.where(forecast <= y[:, None], forecast, 0).mean(axis=-1), mean)
     return _NUMBERS[name](y, forecast, mean)
